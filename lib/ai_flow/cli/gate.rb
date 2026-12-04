@@ -18,7 +18,7 @@ module AiFlow
     class Gate
       extend T::Sig
 
-      USAGE = T.let(<<~USAGE.freeze, String)
+      USAGE = T.let(<<~USAGE, String)
         usage: ai-flow gate
 
         Runs under an Actions job on a pull request: GITHUB_EVENT_PATH names the
