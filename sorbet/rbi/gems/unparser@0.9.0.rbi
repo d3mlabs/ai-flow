@@ -240,7 +240,7 @@ class Unparser::AST::Enumerator
   # @api private
   #
   # pkg:gem/unparser#lib/unparser/ast.rb:112
-  def each(&_arg0); end
+  def each(&); end
 
   # pkg:gem/unparser#lib/unparser/ast.rb:95
   def node; end
@@ -378,7 +378,7 @@ class Unparser::AST::LocalVariableScopeEnumerator
   # @api private
   #
   # pkg:gem/unparser#lib/unparser/ast/local_variable_scope.rb:124
-  def each(node:, &_arg1); end
+  def each(node:, &); end
 
   private
 
@@ -410,7 +410,7 @@ class Unparser::AST::LocalVariableScopeEnumerator
     # Enumerate each node with its local variable scope
     #
     # pkg:gem/unparser#lib/unparser/ast/local_variable_scope.rb:110
-    def each(node:, stack:, &_arg2); end
+    def each(node:, stack:, &); end
   end
 end
 
@@ -594,7 +594,7 @@ module Unparser::Adamantium::ClassMethods
   # @api public
   #
   # pkg:gem/unparser#lib/unparser/adamantium.rb:79
-  def new(*_arg0); end
+  def new(*); end
 end
 
 # pkg:gem/unparser#lib/unparser/adamantium.rb:8
@@ -1149,12 +1149,11 @@ Unparser::Buffer::INDENT_SPACE = T.let(T.unsafe(nil), String)
 # pkg:gem/unparser#lib/unparser/buffer.rb:8
 Unparser::Buffer::NL = T.let(T.unsafe(nil), String)
 
-# pkg:gem/unparser#lib/unparser.rb:22
-class Unparser::Builder < ::Parser::Builders::Default
-  # mutant:disable
+# pkg:gem/unparser#lib/unparser.rb:34
+class Unparser::Builder < ::Prism::Translation::Parser::Builder
   # mutant:disable
   #
-  # pkg:gem/unparser#lib/unparser.rb:26
+  # pkg:gem/unparser#lib/unparser.rb:38
   def initialize; end
 end
 
@@ -1233,7 +1232,7 @@ class Unparser::CLI
     # mutant:disable
     #
     # pkg:gem/unparser#lib/unparser/cli.rb:80
-    def run(*_arg0); end
+    def run(*); end
   end
 end
 
@@ -1384,7 +1383,7 @@ class Unparser::Comments
   # @api private
   #
   # pkg:gem/unparser#lib/unparser/comments.rb:18
-  def source_range(*_arg0); end
+  def source_range(*); end
 
   # Take all remaining comments
   #
@@ -1764,7 +1763,7 @@ class Unparser::Either::Left < ::Unparser::Either
   # @return [Either::Left<Object>]
   #
   # pkg:gem/unparser#lib/unparser/either.rb:66
-  def bind(&_arg0); end
+  def bind(&); end
 
   # Evaluate left side of branch
   #
@@ -1779,7 +1778,7 @@ class Unparser::Either::Left < ::Unparser::Either
   # @return [Either::Left<Object>]
   #
   # pkg:gem/unparser#lib/unparser/either.rb:59
-  def fmap(&_arg0); end
+  def fmap(&); end
 
   # Unwrap value from left
   #
@@ -1848,7 +1847,7 @@ class Unparser::Either::Right < ::Unparser::Either
   # @return [Either::Right<Object>]
   #
   # pkg:gem/unparser#lib/unparser/either.rb:142
-  def lmap(&_arg0); end
+  def lmap(&); end
 end
 
 # Emitter base class
@@ -1876,7 +1875,7 @@ class Unparser::Emitter
   def comments; end
 
   # pkg:gem/unparser#lib/unparser/emitter.rb:93
-  def dispatch(*_arg0); end
+  def dispatch(*); end
 
   # pkg:gem/unparser#lib/unparser/emitter.rb:59
   def emit_mlhs; end
@@ -2014,7 +2013,7 @@ end
 # pkg:gem/unparser#lib/unparser/emitter/assignment.rb:7
 class Unparser::Emitter::Assignment < ::Unparser::Emitter
   # pkg:gem/unparser#lib/unparser/emitter/assignment.rb:48
-  def emit_left(*_arg0); end
+  def emit_left(*); end
 
   # pkg:gem/unparser#lib/unparser/emitter/assignment.rb:10
   def symbol_name; end
@@ -2406,7 +2405,7 @@ class Unparser::Emitter::Def < ::Unparser::Emitter
   private
 
   # pkg:gem/unparser#lib/unparser/emitter/def.rb:14
-  def body(*_arg0); end
+  def body(*); end
 
   # pkg:gem/unparser#lib/unparser/emitter/def.rb:17
   def dispatch; end
@@ -2415,7 +2414,7 @@ class Unparser::Emitter::Def < ::Unparser::Emitter
   def emit_arguments; end
 
   # pkg:gem/unparser#lib/unparser/emitter/def.rb:11
-  def emit_name(*_arg0); end
+  def emit_name(*); end
 end
 
 # Instance def emitter
@@ -4138,10 +4137,13 @@ module Unparser::NodeHelpers
   def n_xstr?(node); end
 end
 
-# pkg:gem/unparser#lib/unparser.rb:48
-class Unparser::PARSER_CLASS < ::Parser::Ruby33
-  # pkg:gem/unparser#lib/unparser.rb:49
+# pkg:gem/unparser#lib/unparser.rb:61
+class Unparser::PARSER_CLASS < ::Prism::Translation::Parser40
+  # pkg:gem/unparser#lib/unparser.rb:62
   def declare_local_variable(local_variable); end
+
+  # pkg:gem/unparser#lib/unparser.rb:66
+  def prism_options; end
 end
 
 # pkg:gem/unparser#lib/unparser/either.rb:4

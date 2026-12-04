@@ -12,7 +12,7 @@ module AiFlow
     class Dispatch
       extend T::Sig
 
-      USAGE = T.let(<<~USAGE.freeze, String)
+      USAGE = T.let(<<~USAGE, String)
         usage: ai-flow dispatch
 
         Runs under an Actions job: GITHUB_EVENT_NAME and GITHUB_EVENT_PATH name the

@@ -79,7 +79,7 @@ module Diff::LCS
   def lcs(other, &block); end
 
   # Attempts to patch `self` with the provided `patchset`. A new sequence based on `self`
-  # and the `patchset` will be created. See Diff::LCS.patch. Attempts to autodiscover the
+  # and the `patchset` will be created. See Diff::LCS.patch. Attempts to auto-discover the
   # direction of the patch.
   #
   # pkg:gem/diff-lcs#lib/diff/lcs.rb:94
@@ -87,14 +87,14 @@ module Diff::LCS
 
   # Attempts to patch `self` with the provided `patchset`. A new sequence based on `self`
   # and the `patchset` will be created. See Diff::LCS.patch!. Does no patch direction
-  # autodiscovery.
+  # auto-discovery.
   #
   # pkg:gem/diff-lcs#lib/diff/lcs.rb:100
   def patch!(patchset); end
 
   # Attempts to patch `self` with the provided `patchset`, using #patch!. If the sequence
   # this is used on supports #replace, the value of `self` will be replaced. See
-  # Diff::LCS.patch!. Does no patch direction autodiscovery.
+  # Diff::LCS.patch!. Does no patch direction auto-discovery.
   #
   # pkg:gem/diff-lcs#lib/diff/lcs.rb:110
   def patch_me(patchset); end
@@ -120,16 +120,16 @@ module Diff::LCS
   # pkg:gem/diff-lcs#lib/diff/lcs.rb:95
   def unpatch(patchset); end
 
-  # Attempts to unpatch `self` with the provided `patchset`. A new sequence based on
+  # Attempts to un-patch `self` with the provided `patchset`. A new sequence based on
   # `self` and the `patchset` will be created. See Diff::LCS.unpatch!. Does no patch
-  # direction autodiscovery.
+  # direction auto-discovery.
   #
   # pkg:gem/diff-lcs#lib/diff/lcs.rb:105
   def unpatch!(patchset); end
 
-  # Attempts to unpatch `self` with the provided `patchset`, using #unpatch!. If the
+  # Attempts to un-patch `self` with the provided `patchset`, using #unpatch!. If the
   # sequence this is used on supports #replace, the value of `self` will be replaced. See
-  # Diff::LCS#unpatch. Does no patch direction autodiscovery.
+  # Diff::LCS#unpatch. Does no patch direction auto-discovery.
   #
   # pkg:gem/diff-lcs#lib/diff/lcs.rb:121
   def unpatch_me(patchset); end
@@ -142,7 +142,7 @@ module Diff::LCS
     # implemented with Diff::LCS::ContextDiffCallbacks. If the `callbacks` object responds
     # to #finish, it will be called.
     #
-    # pkg:gem/diff-lcs#lib/diff/lcs.rb:160
+    # pkg:gem/diff-lcs#lib/diff/lcs.rb:162
     def diff(seq1, seq2, callbacks = T.unsafe(nil), &block); end
 
     # Returns an Array containing the longest common subsequence(s) between `seq` and
@@ -188,12 +188,12 @@ module Diff::LCS
     # patchset.empty? or patchset.flatten(1).all? { |change| change.unchanged? }
     # ```
     #
-    # ### Patchsets
+    # ### Patch Sets
     #
     # A `patchset` is always an enumerable sequence of changes, hunks of changes, or a mix
     # of the two. A hunk of changes is an enumerable sequence of changes:
     #
-    # ```
+    # ```ruby
     # [ # patchset
     #   # change
     #   [ # hunk
@@ -207,17 +207,17 @@ module Diff::LCS
     # objects. Prior to application, array representations of Diff::LCS::Change objects will
     # be reified.
     #
-    # pkg:gem/diff-lcs#lib/diff/lcs.rb:607
+    # pkg:gem/diff-lcs#lib/diff/lcs.rb:612
     def patch(src, patchset, direction = T.unsafe(nil)); end
 
-    # Given a patchset, convert the current version to the next version. Does no
+    # Given a `patchset`, convert the current version to the next version. Does no
     # auto-discovery.
     #
-    # pkg:gem/diff-lcs#lib/diff/lcs.rb:714
+    # pkg:gem/diff-lcs#lib/diff/lcs.rb:717
     def patch!(src, patchset); end
 
     # `sdiff` computes all necessary components to show two sequences and their minimized
-    # differences side by side, just like the Unix utility _sdiff_ does:
+    # differences side by side, just like the Unix utility `sdiff` does:
     #
     #
     # ```
@@ -247,7 +247,7 @@ module Diff::LCS
     # end
     # ```
     #
-    # pkg:gem/diff-lcs#lib/diff/lcs.rb:193
+    # pkg:gem/diff-lcs#lib/diff/lcs.rb:195
     def sdiff(seq1, seq2, callbacks = T.unsafe(nil), &block); end
 
     # #traverse_balanced is an alternative to #traverse_sequences. It uses a different
@@ -323,7 +323,7 @@ module Diff::LCS
     # Note that `i` and `j` may not be the same index position, even if `a` and `b` are
     # considered to be pointing to matching or changed elements.
     #
-    # pkg:gem/diff-lcs#lib/diff/lcs.rb:450
+    # pkg:gem/diff-lcs#lib/diff/lcs.rb:454
     def traverse_balanced(seq1, seq2, callbacks = T.unsafe(nil)); end
 
     # #traverse_sequences is the most general facility provided by this module; #diff and
@@ -400,13 +400,13 @@ module Diff::LCS
     # will be called after the end of the sequence is reached, if `a` has not yet reached
     # the end of `A` or `b` has not yet reached the end of `B`.
     #
-    # pkg:gem/diff-lcs#lib/diff/lcs.rb:269
+    # pkg:gem/diff-lcs#lib/diff/lcs.rb:271
     def traverse_sequences(seq1, seq2, callbacks = T.unsafe(nil)); end
 
-    # Given a patchset, convert the current version to the prior version. Does no
+    # Given a `patchset`, convert the current version to the prior version. Does no
     # auto-discovery.
     #
-    # pkg:gem/diff-lcs#lib/diff/lcs.rb:710
+    # pkg:gem/diff-lcs#lib/diff/lcs.rb:713
     def unpatch!(src, patchset); end
 
     private
@@ -472,178 +472,223 @@ end
 # Represents a simplistic (non-contextual) change. Represents the removal or addition of
 # an element from either the old or the new sequenced enumerable.
 #
-# pkg:gem/diff-lcs#lib/diff/lcs/change.rb:3
-class Diff::LCS::Change < ::Data
+# pkg:gem/diff-lcs#lib/diff/lcs/change.rb:7
+class Diff::LCS::Change
+  include ::Diff::LCS::FrozenValue
   include ::Comparable
 
-  # Returns the sequence element of the Change.
-  # :attr_reader: element
+  # :call-seq:
+  #   new(action, position, element) -> change
+  #   new(action:, position:, element:) -> change
   #
-  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:29
-  def initialize(action:, position:, element:); end
+  # Returns a new frozen Change. `action` must be one of VALID_ACTIONS and `position`
+  # must be an Integer.
+  #
+  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:39
+  def initialize(action = T.unsafe(nil), position = T.unsafe(nil), element = T.unsafe(nil)); end
 
-  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:64
+  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:85
   def <=>(other); end
 
-  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:57
+  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:78
   def ==(other); end
 
-  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:3
+  # Returns the action this Change represents.
+  #
+  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:25
   def action; end
 
-  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:71
+  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:92
   def adding?; end
 
-  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:77
+  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:98
   def changed?; end
 
-  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:40
+  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:55
   def deconstruct; end
 
-  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:42
+  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:57
   def deconstruct_keys(_); end
 
-  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:73
+  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:94
   def deleting?; end
 
-  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:3
+  # Returns the sequence element of the Change.
+  #
+  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:31
   def element; end
 
-  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:79
+  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:100
   def finished_a?; end
 
-  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:81
+  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:102
   def finished_b?; end
 
-  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:36
+  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:51
   def inspect(*_args); end
 
-  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:3
+  # Returns the position of the Change.
+  #
+  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:28
   def position; end
 
-  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:38
+  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:53
   def to_a; end
 
-  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:39
+  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:54
   def to_ary; end
 
-  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:75
+  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:96
   def unchanged?; end
 
+  protected
+
+  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:59
+  def values; end
+
+  private
+
+  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:63
+  def member_names; end
+
   class << self
-    # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:3
+    # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:8
     def [](*_arg0); end
 
-    # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:44
+    # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:65
     def from_a(arr); end
 
-    # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:3
-    def inspect; end
-
-    # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:3
+    # Returns the member names of a Change, in the order of its positional arguments.
+    #
+    # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:22
     def members; end
 
-    # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:3
-    def new(*_arg0); end
-
-    # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:15
+    # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:16
     def valid_action?(action); end
   end
 end
+
+# pkg:gem/diff-lcs#lib/diff/lcs/change.rb:18
+Diff::LCS::Change::MEMBERS = T.let(T.unsafe(nil), Array)
 
 # The only actions valid for changes are '+' (add), '-' (delete), '=' (no change), '!'
 # (changed), '<' (tail changes from first sequence), or '>' (tail changes from second
 # sequence). The last two ('<>') are only found with Diff::LCS::diff and
 # Diff::LCS::sdiff.
 #
-# pkg:gem/diff-lcs#lib/diff/lcs/change.rb:13
+# pkg:gem/diff-lcs#lib/diff/lcs/change.rb:14
 Diff::LCS::Change::VALID_ACTIONS = T.let(T.unsafe(nil), Array)
 
 # Represents a contextual change. Contains the position and values of the elements in the
 # old and the new sequenced enumerable values as well as the action taken.
 #
-# pkg:gem/diff-lcs#lib/diff/lcs/change.rb:4
-class Diff::LCS::ContextChange < ::Data
-  # Returns the new element being changed.
-  # :attr_reader: new_element
-  #
-  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:107
-  def initialize(action:, old_position:, old_element:, new_position:, new_element:); end
+# pkg:gem/diff-lcs#lib/diff/lcs/change.rb:107
+class Diff::LCS::ContextChange
+  include ::Diff::LCS::FrozenValue
 
-  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:149
+  # Returns a new frozen ContextChange. `action` must be one of Change::VALID_ACTIONS,
+  # and each position must be an Integer or `nil`.
+  #
+  # :call-seq:
+  #   new(action, old_position, old_element, new_position, new_element) -> context_change
+  #   new(action:, old_position:, old_element:, new_position:, new_element:) -> context_change
+  #
+  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:137
+  def initialize(action = T.unsafe(nil), old_position = T.unsafe(nil), old_element = T.unsafe(nil), new_position = T.unsafe(nil), new_element = T.unsafe(nil)); end
+
+  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:191
   def <=>(other); end
 
-  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:140
+  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:182
   def ==(other); end
 
-  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:4
+  # Returns the action this Change represents.
+  #
+  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:117
   def action; end
 
-  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:161
+  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:203
   def adding?; end
 
-  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:167
+  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:209
   def changed?; end
 
-  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:117
+  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:157
   def deconstruct; end
 
-  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:119
+  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:159
   def deconstruct_keys(_); end
 
-  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:163
+  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:205
   def deleting?; end
 
-  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:169
+  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:211
   def finished_a?; end
 
-  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:171
+  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:213
   def finished_b?; end
 
-  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:4
+  # Returns the new element being changed.
+  #
+  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:129
   def new_element; end
 
-  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:4
+  # Returns the new position being changed.
+  #
+  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:126
   def new_position; end
 
-  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:4
+  # Returns the old element being changed.
+  #
+  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:123
   def old_element; end
 
-  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:4
+  # Returns the old position being changed.
+  #
+  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:120
   def old_position; end
 
-  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:115
+  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:155
   def to_a; end
 
-  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:116
+  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:156
   def to_ary; end
 
-  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:165
+  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:207
   def unchanged?; end
 
+  protected
+
+  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:161
+  def values; end
+
+  private
+
+  # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:165
+  def member_names; end
+
   class << self
-    # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:4
+    # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:108
     def [](*_arg0); end
 
-    # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:121
+    # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:167
     def from_a(arr); end
 
-    # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:4
-    def inspect; end
-
-    # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:4
+    # Returns the member names of a ContextChange, in the order of its positional arguments.
+    #
+    # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:114
     def members; end
-
-    # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:4
-    def new(*_arg0); end
 
     # Simplifies a context change for use in some diff callbacks. '<' actions are converted
     # to '-' and '>' actions are converted to '+'.
     #
-    # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:125
+    # pkg:gem/diff-lcs#lib/diff/lcs/change.rb:171
     def simplify(event); end
   end
 end
+
+# pkg:gem/diff-lcs#lib/diff/lcs/change.rb:110
+Diff::LCS::ContextChange::MEMBERS = T.let(T.unsafe(nil), Array)
 
 # This will produce a compound array of contextual diff change objects. Each element in
 # the #diffs array is a "hunk" array, where each element in each "hunk" array is a single
@@ -862,118 +907,271 @@ class Diff::LCS::DiffCallbacks
   def finish_hunk; end
 end
 
+# The Data API (keyword or positional construction, `members`, `to_h`, `with`, `eql?`,
+# `hash`, frozen instances) for Diff::LCS::Change and Diff::LCS::ContextChange. They are
+# built for each element of a traversal, and a Data subclass validating in `initialize`
+# allocates three more objects per instance than a plain class (ruby-core#22437).
+#
+# An including class defines a class-level `members` returning a new Array, like Data, a
+# private `member_names` returning the same names without a copy, `values`,
+# `deconstruct_keys`, readers, and an `initialize` taking one positional argument per
+# member, each defaulting to NO_ARGUMENT, which calls `arguments_to_values` when its last
+# argument is NO_ARGUMENT, then freezes.
+#
+# pkg:gem/diff-lcs#lib/diff/lcs/frozen_value.rb:16
+module Diff::LCS::FrozenValue
+  # Psych only calls `encode_with` and `init_with` when they are public.
+  #
+  # pkg:gem/diff-lcs#lib/diff/lcs/frozen_value.rb:43
+  def encode_with(coder); end
+
+  # pkg:gem/diff-lcs#lib/diff/lcs/frozen_value.rb:34
+  def eql?(other); end
+
+  # pkg:gem/diff-lcs#lib/diff/lcs/frozen_value.rb:36
+  def hash; end
+
+  # Like `marshal_load`, goes through `initialize`, so loaded values are validated and
+  # frozen.
+  #
+  # pkg:gem/diff-lcs#lib/diff/lcs/frozen_value.rb:47
+  def init_with(coder); end
+
+  # pkg:gem/diff-lcs#lib/diff/lcs/frozen_value.rb:38
+  def inspect; end
+
+  # pkg:gem/diff-lcs#lib/diff/lcs/frozen_value.rb:24
+  def members; end
+
+  # pkg:gem/diff-lcs#lib/diff/lcs/frozen_value.rb:26
+  def to_h(&); end
+
+  # pkg:gem/diff-lcs#lib/diff/lcs/frozen_value.rb:40
+  def to_s; end
+
+  # pkg:gem/diff-lcs#lib/diff/lcs/frozen_value.rb:28
+  def with(**updates); end
+
+  private
+
+  # pkg:gem/diff-lcs#lib/diff/lcs/frozen_value.rb:59
+  def arguments_to_values(*arguments); end
+
+  # pkg:gem/diff-lcs#lib/diff/lcs/frozen_value.rb:57
+  def initialize_copy(*); end
+
+  # pkg:gem/diff-lcs#lib/diff/lcs/frozen_value.rb:55
+  def marshal_dump; end
+
+  # `allocate` must stay defined: Psych calls it before `init_with`, and TruffleRuby's
+  # Marshal before `marshal_load`.
+  #
+  # pkg:gem/diff-lcs#lib/diff/lcs/frozen_value.rb:53
+  def marshal_load(values); end
+
+  # pkg:gem/diff-lcs#lib/diff/lcs/frozen_value.rb:71
+  def raise_keywords_error(kind, keywords); end
+
+  class << self
+    # pkg:gem/diff-lcs#lib/diff/lcs/frozen_value.rb:20
+    def included(base); end
+  end
+end
+
+# pkg:gem/diff-lcs#lib/diff/lcs/frozen_value.rb:17
+Diff::LCS::FrozenValue::NO_ARGUMENT = T.let(T.unsafe(nil), Object)
+
 # A Hunk is a group of Blocks which overlap because of the context surrounding each block.
 # (So if we're not using context, every hunk will contain one block.) Used in the diff
 # program (bin/ldiff).
 #
-# pkg:gem/diff-lcs#lib/diff/lcs/hunk.rb:8
+# Hunks can also be used without bin/ldiff to produce the same output for two sequences of
+# lines.
+#
+# ```ruby
+# require "diff/lcs"
+# require "diff/lcs/hunk"
+#
+# data_old = "a\nb\nc\n".lines
+# data_new = "a\nx\nc\n".lines
+#
+# puts Diff::LCS::Hunk.diff(data_old, data_new, :unified)
+# # @@ -1,3 +1,3 @@
+# #  a
+# # -b
+# # +x
+# #  c
+# ```
+#
+# The lines must keep their line endings, as String#lines returns them: a last line which
+# does not end with "\n" is reported with "\ No newline at end of file". Chomped lines are
+# not supported, and may add or omit that marker.
+#
+# pkg:gem/diff-lcs#lib/diff/lcs/hunk.rb:31
 class Diff::LCS::Hunk
   # Create a hunk using references to both the old and new data, as well as the piece of
   # data.
   #
-  # pkg:gem/diff-lcs#lib/diff/lcs/hunk.rb:14
+  # pkg:gem/diff-lcs#lib/diff/lcs/hunk.rb:103
   def initialize(data_old, data_new, piece, flag_context, file_length_difference); end
 
-  # pkg:gem/diff-lcs#lib/diff/lcs/hunk.rb:61
+  # pkg:gem/diff-lcs#lib/diff/lcs/hunk.rb:130
   def blocks; end
 
   # Returns a diff string based on a format.
   #
-  # pkg:gem/diff-lcs#lib/diff/lcs/hunk.rb:112
+  # pkg:gem/diff-lcs#lib/diff/lcs/hunk.rb:181
   def diff(format, last = T.unsafe(nil)); end
 
-  # pkg:gem/diff-lcs#lib/diff/lcs/hunk.rb:63
+  # pkg:gem/diff-lcs#lib/diff/lcs/hunk.rb:132
   def end_new; end
 
-  # pkg:gem/diff-lcs#lib/diff/lcs/hunk.rb:63
+  # pkg:gem/diff-lcs#lib/diff/lcs/hunk.rb:132
   def end_old; end
 
-  # pkg:gem/diff-lcs#lib/diff/lcs/hunk.rb:64
+  # pkg:gem/diff-lcs#lib/diff/lcs/hunk.rb:133
   def file_length_difference; end
 
   # Change the "start" and "end" fields to note that context should be added to this hunk.
   # :attr_accessor: :flag_context
   #
-  # pkg:gem/diff-lcs#lib/diff/lcs/hunk.rb:69
+  # pkg:gem/diff-lcs#lib/diff/lcs/hunk.rb:138
   def flag_context; end
 
-  # pkg:gem/diff-lcs#lib/diff/lcs/hunk.rb:72
+  # pkg:gem/diff-lcs#lib/diff/lcs/hunk.rb:141
   def flag_context=(context); end
 
   # Merges this hunk and the provided hunk together if they overlap. Returns a truthy
   # value so that if there is no overlap, you can know the merge was skipped.
   #
-  # pkg:gem/diff-lcs#lib/diff/lcs/hunk.rb:95
+  # pkg:gem/diff-lcs#lib/diff/lcs/hunk.rb:164
   def merge(hunk); end
 
   # Determines whether there is an overlap between this hunk and the provided hunk. This
   # will be true if the difference between the two hunks start or end positions is within
   # one position of each other.
   #
-  # pkg:gem/diff-lcs#lib/diff/lcs/hunk.rb:107
+  # pkg:gem/diff-lcs#lib/diff/lcs/hunk.rb:176
   def overlaps?(hunk); end
 
-  # pkg:gem/diff-lcs#lib/diff/lcs/hunk.rb:62
+  # pkg:gem/diff-lcs#lib/diff/lcs/hunk.rb:131
   def start_new; end
 
-  # pkg:gem/diff-lcs#lib/diff/lcs/hunk.rb:62
+  # pkg:gem/diff-lcs#lib/diff/lcs/hunk.rb:131
   def start_old; end
 
-  # pkg:gem/diff-lcs#lib/diff/lcs/hunk.rb:102
+  # pkg:gem/diff-lcs#lib/diff/lcs/hunk.rb:171
   def unshift(hunk); end
 
   private
 
-  # pkg:gem/diff-lcs#lib/diff/lcs/hunk.rb:216
+  # Returns the start and end of each array for the block, as
+  # `[start_old, end_old, start_new, end_new]`. If the array doesn't exist (e.g., we're only
+  # adding items in this block), then figure out the line number based on the line number
+  # of the other file and the difference in file lengths `before` and `after` the block.
+  #
+  # pkg:gem/diff-lcs#lib/diff/lcs/hunk.rb:241
+  def block_positions(block, before, after); end
+
+  # pkg:gem/diff-lcs#lib/diff/lcs/hunk.rb:311
   def context_diff(last = T.unsafe(nil)); end
 
-  # Generate a range of item numbers to print. Only print 1 number if the range has only
-  # one item in it. Otherwise, it's 'start,end'
+  # Generate a range of item numbers to print for the positions `first` to `last`. Only
+  # print 1 number if the range has only one item in it. Otherwise, it's 'start,end'
   #
-  # pkg:gem/diff-lcs#lib/diff/lcs/hunk.rb:277
-  def context_range(mode, op); end
+  # pkg:gem/diff-lcs#lib/diff/lcs/hunk.rb:372
+  def line_range(first, last); end
 
-  # pkg:gem/diff-lcs#lib/diff/lcs/hunk.rb:307
+  # pkg:gem/diff-lcs#lib/diff/lcs/hunk.rb:395
   def missing_last_newline?(data); end
 
-  # Note that an old diff can't have any context. Therefore, we know that there's only one
-  # block in the hunk.
+  # An old diff has no context lines, so each block of the hunk is written on its own,
+  # with the line numbers of its own changes rather than those of the hunk.
   #
-  # pkg:gem/diff-lcs#lib/diff/lcs/hunk.rb:129
+  # pkg:gem/diff-lcs#lib/diff/lcs/hunk.rb:198
   def old_diff(last = T.unsafe(nil)); end
 
-  # pkg:gem/diff-lcs#lib/diff/lcs/hunk.rb:164
+  # pkg:gem/diff-lcs#lib/diff/lcs/hunk.rb:259
   def unified_diff(last = T.unsafe(nil)); end
 
   # Generate a range of item numbers to print for unified diff. Print number where block
   # starts, followed by number of lines in the block (don't print number of lines if it's
   # 1)
   #
-  # pkg:gem/diff-lcs#lib/diff/lcs/hunk.rb:291
+  # pkg:gem/diff-lcs#lib/diff/lcs/hunk.rb:379
   def unified_range(mode); end
+
+  class << self
+    # Returns a diff string for the differences between the lines of `data_old` and
+    # `data_new` in the provided `format` (`:old`, `:unified`, or `:context`) with `context`
+    # lines of context (3 by default, as `diff -u` and `diff -c`). Returns an empty string if
+    # there are no differences. The `:old` format has no context lines, so `context` does not
+    # change its output.
+    #
+    # The diff string does not include the file header lines (`---` and `+++` for a unified
+    # diff) that are written by bin/ldiff. It has the encoding of the lines.
+    #
+    # pkg:gem/diff-lcs#lib/diff/lcs/hunk.rb:77
+    def diff(data_old, data_new, format = T.unsafe(nil), context = T.unsafe(nil)); end
+
+    # Returns the hunks for the differences between the lines of `data_old` and `data_new`,
+    # each with `context` lines of context (3 by default, as `diff -u` and `diff -c`). Hunks
+    # which overlap because of their context are merged. Returns an empty array if there are
+    # no differences.
+    #
+    # Each hunk's #diff output may not end with a newline; Hunk.diff adds one between hunks
+    # and marks the last hunk, as bin/ldiff does.
+    #
+    # pkg:gem/diff-lcs#lib/diff/lcs/hunk.rb:45
+    def from_diff(data_old, data_new, context = T.unsafe(nil)); end
+
+    private
+
+    # A single empty line without a newline is an empty file.
+    #
+    # pkg:gem/diff-lcs#lib/diff/lcs/hunk.rb:96
+    def file_lines(data); end
+  end
 end
 
-# pkg:gem/diff-lcs#lib/diff/lcs/hunk.rb:9
+# pkg:gem/diff-lcs#lib/diff/lcs/hunk.rb:35
+Diff::LCS::Hunk::FORMATS = T.let(T.unsafe(nil), Array)
+
+# pkg:gem/diff-lcs#lib/diff/lcs/hunk.rb:32
 Diff::LCS::Hunk::OLD_DIFF_OP_ACTION = T.let(T.unsafe(nil), Hash)
 
-# pkg:gem/diff-lcs#lib/diff/lcs/internals.rb:38
+# pkg:gem/diff-lcs#lib/diff/lcs/internals.rb:46
 module Diff::LCS::Internals
   class << self
-    # This method will analyze the provided patchset to provide a single-pass normalization
-    # (conversion of the array form of Diff::LCS::Change objects to the object form of same)
-    # and detection of whether the patchset represents changes to be made.
+    # This method will analyze the provided `patchset` to provide a single-pass
+    # normalization (conversion of the array form of Diff::LCS::Change objects to the object
+    # form of same) and detection of whether the `patchset` represents changes to be made.
     #
-    # pkg:gem/diff-lcs#lib/diff/lcs/internals.rb:107
+    # pkg:gem/diff-lcs#lib/diff/lcs/internals.rb:263
     def analyze_patchset(patchset, depth = T.unsafe(nil)); end
 
-    # Examine the patchset and the source to see in which direction the patch should be
+    # Returns what `traverse_sequences` reports to `Diff::LCS::DiffCallbacks`, built straight
+    # from the LCS without an event per element. `TestDefaultCallbacksShortcut` holds the two
+    # paths equal.
+    #
+    # pkg:gem/diff-lcs#lib/diff/lcs/internals.rb:212
+    def diff_hunks(seq1, seq2); end
+
+    # Indexing a String allocates a new String on each access; its characters are read once
+    # instead. Not for subclasses, whose `[]` may return more than a plain String
+    # (`ActiveSupport::SafeBuffer` keeps slices HTML-safe).
+    #
+    # pkg:gem/diff-lcs#lib/diff/lcs/internals.rb:164
+    def indexable(seq); end
+
+    # Examine the `patchset` and the source to see in which direction the patch should be
     # applied.
     #
     # WARNING: By default, this examines the whole patch, so this could take some time. This
     # also works better with Diff::LCS::ContextChange or Diff::LCS::Change as its source, as
     # an array will cause the creation of one of the above.
     #
-    # pkg:gem/diff-lcs#lib/diff/lcs/internals.rb:151
+    # pkg:gem/diff-lcs#lib/diff/lcs/internals.rb:299
     def intuit_diff_direction(src, patchset, limit = T.unsafe(nil)); end
 
     # Compute the longest common subsequence between the sequenced enumerable values `a` and
@@ -986,8 +1184,15 @@ module Diff::LCS::Internals
     # end
     # ```
     #
-    # pkg:gem/diff-lcs#lib/diff/lcs/internals.rb:48
+    # pkg:gem/diff-lcs#lib/diff/lcs/internals.rb:56
     def lcs(a, b); end
+
+    # Returns what `traverse_balanced` reports to `Diff::LCS::SDiffCallbacks`, built straight
+    # from the LCS without an event to simplify per element. `TestDefaultCallbacksShortcut`
+    # holds the two paths equal.
+    #
+    # pkg:gem/diff-lcs#lib/diff/lcs/internals.rb:169
+    def sdiff_changes(seq1, seq2); end
 
     private
 
@@ -995,32 +1200,21 @@ module Diff::LCS::Internals
     # compute the inverse of `vector` that maps this Enumerable onto the collection.
     # (Currently unused.)
     #
-    # pkg:gem/diff-lcs#lib/diff/lcs/internals.rb:287
+    # pkg:gem/diff-lcs#lib/diff/lcs/internals.rb:398
     def inverse_vector(a, vector); end
 
     # Returns a hash mapping each element of an Enumerable to the set of positions it
     # occupies in the Enumerable, optionally restricted to the elements specified in the
     # range of indexes specified by `interval`.
     #
-    # pkg:gem/diff-lcs#lib/diff/lcs/internals.rb:299
+    # pkg:gem/diff-lcs#lib/diff/lcs/internals.rb:410
     def position_hash(enum, interval); end
-
-    # Find the place at which `value` would normally be inserted into the Enumerable. If
-    # that place is already occupied by `value`, do nothing and return `nil`. If the place
-    # does not exist (i.e., it is off the end of the Enumerable), add it to the end.
-    # Otherwise, replace the element at that point with `value`. It is assumed that the
-    # Enumerable's values are numeric.
-    #
-    # This operation preserves the sort order.
-    #
-    # pkg:gem/diff-lcs#lib/diff/lcs/internals.rb:254
-    def replace_next_larger(enum, value, last_index = T.unsafe(nil)); end
   end
 end
 
 # standard:disable Style/HashSyntax
 #
-# pkg:gem/diff-lcs#lib/diff/lcs.rb:554
+# pkg:gem/diff-lcs#lib/diff/lcs.rb:559
 Diff::LCS::PATCH_MAP = T.let(T.unsafe(nil), Hash)
 
 # This will produce a simple array of diff change objects. Each element in the #diffs
@@ -1028,7 +1222,7 @@ Diff::LCS::PATCH_MAP = T.let(T.unsafe(nil), Hash)
 # old and new objects will be presented for both changed <strong>and unchanged</strong>
 # objects. `nil` will be substituted for a discarded object.
 #
-# The diffset produced by this callback, when provided to Diff::LCS#sdiff, will compute
+# The diff set produced by this callback, when provided to Diff::LCS#sdiff, will compute
 # and display the necessary components to show two sequences and their minimized
 # differences side by side, just like the Unix utility `sdiff`.
 #
