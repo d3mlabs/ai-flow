@@ -144,6 +144,9 @@ module AiFlow
       $stdout.puts "ai-flow agent spawn (/#{word}): " \
         "#{posture ? "user=#{posture.user} (plans#26)" : "user=(dispatcher)"} transport=acp"
       chunks = T.let([], T::Array[String])
+      # Every tool the turn reached for (a tool_call update or a permission
+      # request), by title — the evidence a pass did work (see below).
+      tools = T.let([], T::Array[String])
       stop_reason = T.let(nil, T.nilable(String))
       protocol_error = T.let(nil, T.nilable(AcpClient::ProtocolError))
       # The env: overlay wins over the executor's default auth injection, so
@@ -154,8 +157,8 @@ module AiFlow
         client = AcpClient.new(
           input: from_agent,
           output: to_agent,
-          on_update: ->(params) { render_update(word, params, chunks) },
-          on_permission: ->(params) { decide_permission(word, params, force) },
+          on_update: ->(params) { render_update(word, params, chunks, tools) },
+          on_permission: ->(params) { decide_permission(word, params, force, tools) },
         )
         begin
           stop_reason = client.run(prompt: prompt, cwd: workdir, model: handle)
@@ -188,6 +191,17 @@ module AiFlow
         detail = err.strip.empty? ? final_text.strip : err.strip
         detail = "see the streamed agent log above" if detail.empty?
         raise Error, "agent run failed (stop: #{stop_reason || "none"}): #{detail}"
+      end
+      # A pass permitted to change the checkout that never reached for a
+      # tool changed nothing: the turn was an answer where work was asked —
+      # a plan or quota refusal, an auth error told as prose, a question
+      # asked back — whatever the text says (dev#860: "Upgrade your plan to
+      # continue" was taken as a resolved rebase and committed with its
+      # markers). A non-force pass answers in text and may need no tool.
+      if force && tools.empty?
+        detail = final_text.strip
+        detail = "see the streamed agent log above" if detail.empty?
+        raise Error, "agent run made no tool call on a pass meant to change the checkout — an answer, not work: #{detail}"
       end
 
       final_text
@@ -302,20 +316,23 @@ module AiFlow
     # @param word [String] the command's comment word, for the line prefix
     # @param params [Hash] a session/update notification's params
     # @param chunks [Array<String>] accumulator for the final answer text
+    # @param tools [Array<String>] accumulator for the tools the turn reached for
     sig do
       params(
         word: String,
         params: T::Hash[String, T.untyped],
         chunks: T::Array[String],
+        tools: T::Array[String],
       ).void
     end
-    def render_update(word, params, chunks)
+    def render_update(word, params, chunks, tools)
       update = T.let(params["update"] || {}, T::Hash[String, T.untyped])
       case update["sessionUpdate"]
       when "agent_message_chunk"
         text = update.dig("content", "text").to_s
         chunks << text unless text.empty?
       when "tool_call"
+        tools << update["title"].to_s
         knowledge = knowledge_name(update)
         if knowledge
           @knowledge_applied << knowledge unless @knowledge_applied.include?(knowledge)
@@ -474,17 +491,20 @@ module AiFlow
     # @param word [String] the command word, for the log line
     # @param params [Hash] the session/request_permission params
     # @param force [Boolean]
+    # @param tools [Array<String>] accumulator for the tools the turn reached for
     # @return [Symbol] :allow or :reject
     sig do
       params(
         word: String,
         params: T::Hash[String, T.untyped],
         force: T::Boolean,
+        tools: T::Array[String],
       ).returns(Symbol)
     end
-    def decide_permission(word, params, force)
+    def decide_permission(word, params, force, tools)
       kind = params.dig("toolCall", "kind").to_s
       title = params.dig("toolCall", "title").to_s
+      tools << title
       if force || READONLY_TOOL_KINDS.include?(kind)
         $stdout.puts "[/#{word}] permission: allow #{kind.empty? ? "tool" : kind} (#{truncate(title)})"
         :allow
