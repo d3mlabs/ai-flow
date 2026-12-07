@@ -37,7 +37,13 @@ module AiFlow
       @executor = executor
       @github = github
       @agent = agent
-      @result_writer = T.let(ResultWriter.new(github: github, agent: agent, host_posture: host_posture), ResultWriter)
+      # One read per job, shared by the passes that inject it and the panel
+      # that reports a failed read (dev#860).
+      @org_invariants = T.let(OrgInvariants.new(executor: executor), OrgInvariants)
+      @result_writer = T.let(
+        ResultWriter.new(github: github, agent: agent, host_posture: host_posture, org_invariants: @org_invariants),
+        ResultWriter,
+      )
       @provisioner = T.let(WorkspaceProvisioner.new(executor: executor), WorkspaceProvisioner)
     end
 
@@ -219,6 +225,7 @@ module AiFlow
       Commands::Build.new(
         context: @context, github: @github, agent: @agent, executor: @executor,
         result_writer: @result_writer, workdir: @workdir, prefix: @prefix, provisioner: @provisioner,
+        org_invariants: @org_invariants,
       )
     end
 
@@ -234,6 +241,7 @@ module AiFlow
       Commands::Learn.new(
         context: @context, github: @github, agent: @agent, executor: @executor,
         result_writer: @result_writer, workdir: @workdir, prefix: @prefix, provisioner: @provisioner,
+        org_invariants: @org_invariants,
       )
     end
 

@@ -10,13 +10,17 @@
 class FakeInvariantsExecutor < AiFlow::Executor
   attr_reader :argvs
 
-  def initialize(stdout: "", stderr: "", ok: true)
+  # @param on_capture [Proc, nil] called with the argv on every capture —
+  #   for tests placing the read on another executor's timeline
+  def initialize(stdout: "", stderr: "", ok: true, &on_capture)
     @result = [stdout, stderr, ok]
     @argvs = []
+    @on_capture = on_capture
   end
 
   def capture(*argv, stdin: nil, chdir: nil, env: {})
     @argvs << argv
+    @on_capture&.call(argv)
     @result
   end
 end

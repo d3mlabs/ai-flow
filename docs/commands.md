@@ -648,8 +648,13 @@ second opinion. Rationale and the follow-up statistical form:
   single agent pass (run under the /edit policy when any edit is present).
   When the workflow's `dev runner status --check` found the host drifted,
   one 🩺 line above the footer names the runner and the remedy (`dev runner
-  register` there); the ledger itself is in the job log. Standalone `/ask`
-  is the one reply exception.
+  register` there); the ledger itself is in the job log. When a `/build` or
+  `/learn` pass ran without its org invariants — `dev learnings invariants`
+  failed on the runner — one ⚠️ line above the footer says so, naming the
+  runner and the command's error; the pass itself still runs, under the
+  repo's own rules alone. The read happens once per job, before a `/build`
+  on a PR rebases, so a rebase stopped on conflict markers can never be
+  what fails it. Standalone `/ask` is the one reply exception.
 - **Failures land on the comment** as a ⚠️ panel and the Actions run goes
   red — never silent. A pass that may change the checkout (`/edit`,
   `/build`, `/learn`) whose agent turn ends without a single tool call is

@@ -49,6 +49,55 @@ class AiFlow::OrgInvariantsTest < Minitest::Test
     nil
   end
 
+  test "a failed read is kept as the pass's failure, with the command's first stderr line" do
+    Given "a dev CLI whose load fails in the checkout (dev#860: a rebase left markers in lib/)"
+    executor = FakeInvariantsExecutor.new(stderr: "lib/dev/deps/accessor.rb:95: syntax error\nmore detail\n", ok: false)
+    invariants = AiFlow::OrgInvariants.new(executor: executor)
+
+    When "reading"
+    capture_io { invariants.read! }
+
+    Then "the failure names the first line only, and the block is absent"
+    invariants.failure == "lib/dev/deps/accessor.rb:95: syntax error"
+    invariants.prompt_block.nil?
+
+    Cleanup
+    nil
+  end
+
+  test "a success has no failure" do
+    Given "a dev CLI printing the block"
+    invariants = AiFlow::OrgInvariants.new(executor: FakeInvariantsExecutor.new(stdout: "#{INVARIANTS_BODY}\n"))
+
+    When "reading"
+    invariants.read!
+
+    Then "no failure is kept"
+    invariants.failure.nil?
+
+    Cleanup
+    nil
+  end
+
+  test "the command runs once: read! then prompt_block, twice, is one shell-out" do
+    Given "a dev CLI printing the block"
+    executor = FakeInvariantsExecutor.new(stdout: "#{INVARIANTS_BODY}\n")
+    invariants = AiFlow::OrgInvariants.new(executor: executor)
+
+    When "reading early, then building the prompt twice"
+    invariants.read!
+    first = invariants.prompt_block
+    second = invariants.prompt_block
+
+    Then "one argv, the same block each time"
+    executor.argvs == [["dev", "learnings", "invariants"]]
+    first == second
+    T.must(first).include?("ORG INVARIANTS")
+
+    Cleanup
+    nil
+  end
+
   test "a blank success injects nothing" do
     Given "a dev CLI printing only whitespace"
     executor = FakeInvariantsExecutor.new(stdout: "\n")
