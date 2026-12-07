@@ -404,8 +404,10 @@ close. No silent skips. Three kinds:
 - **Intended-repo fallbacks**: sub-issues whose body carries
   `Intended repo:` (created on the parent's repo because the App wasn't
   installed where the work must land). `[!]`.
-- **Adopted/referenced external issues** (recorded in the applied
-  `## Subtasks` map): owned by another effort or a human. `[!]`.
+- **Referenced external issues** (`(referenced)` in the applied
+  `## Subtasks` map): owned by another parent. `[!]`. An adopted issue
+  (`(adopted)`) is this plan's — reparented at apply — and is built like a
+  created sub-issue.
 - **Manual steps** (`(manual)` in the applied map): a human's by design,
   not a failure — shown as an open checkbox, `[ ] … — manual: a human does
   this step; close it when done`. The run leaves the sub-issue open; once

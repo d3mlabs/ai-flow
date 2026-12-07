@@ -266,7 +266,7 @@ class AiFlow::Commands::BuildSplitTest < Minitest::Test
   end
 
   test "non-buildable nodes are skipped with a warning and their dependents reported blocked" do
-    Given "an intended-repo fallback, an adopted external issue, and dependents on both"
+    Given "an intended-repo fallback, a referenced external issue (owned by another parent), and dependents on both"
     github = FakeGitHub.new
     github.seed_issue(REPO, 7, title: "Parent", body: <<~BODY)
       # Parent
@@ -275,7 +275,7 @@ class AiFlow::Commands::BuildSplitTest < Minitest::Test
       #{AiFlow::SubtasksSection::APPLIED_MARKER}
 
       - #{REPO}#1 — Fallback work
-      - d3mlabs/other#42 — External work (adopted)
+      - d3mlabs/other#42 — External work (referenced)
       - #{REPO}#3 — Dependent wiring
       - #{REPO}#4 — Integration: Parent
     BODY
@@ -298,9 +298,47 @@ class AiFlow::Commands::BuildSplitTest < Minitest::Test
     checklist = github.comment_edits.fetch(55)
     checklist.include?("⚠️ **/build --split**")
     checklist.include?("[!] #{REPO}#1 Fallback work — fallback placeholder — the work lands in d3mlabs/private")
-    checklist.include?("[!] d3mlabs/other#42 External work — adopted external issue")
+    checklist.include?("[!] d3mlabs/other#42 External work — referenced external issue — owned outside this plan")
     checklist.include?("[!] #{REPO}#3 Dependent wiring — blocked until #{REPO}#1 is resolved")
     checklist.include?("[!] #{REPO}#4 Integration: Parent — blocked until")
+
+    Cleanup
+    nil
+  end
+
+  # dev#836: #835 was filed as a plain issue, then adopted by the plan at
+  # /split --apply — reparented, a native sub-issue like the created ones.
+  # /build --split skipped it as "owned outside this plan" and built
+  # nothing: the one open node with work was the one it would not drive.
+  # Adoption is ownership; only a referenced issue (another parent) is not
+  # this plan's to build.
+  test "an adopted sub-issue is driven like a created one, in its wave, and its dependents follow" do
+    Given "an adopted node, a created node depending on it, and an integration on both"
+    github = FakeGitHub.new
+    github.seed_issue(REPO, 7, title: "Parent", body: <<~BODY)
+      # Parent
+
+      ## Subtasks
+      #{AiFlow::SubtasksSection::APPLIED_MARKER}
+
+      - #{REPO}#1 — Adopted work (adopted)
+      - #{REPO}#3 — Dependent wiring
+      - #{REPO}#4 — Integration: Parent
+    BODY
+    github.seed_sub_issues(REPO, 7, [
+      sub_issue(1, "Adopted work", "Filed before the plan; adopted at apply.\n"),
+      sub_issue(3, "Dependent wiring", "Wire.\n\nDepends on: #1\n"),
+      sub_issue(4, "Integration: Parent", "Integrate.\n\nDepends on: #1, #3\n"),
+    ])
+
+    When "orchestrating"
+    order, _commands = orchestrate(github)
+
+    Then "the adopted node is built first, its dependents after, and nothing is reported undriven"
+    order == [1, 3, 4]
+    checklist = github.comment_edits.fetch(55)
+    !checklist.include?("adopted external issue")
+    !checklist.include?("Not driven by this orchestration")
 
     Cleanup
     nil
