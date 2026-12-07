@@ -1222,6 +1222,33 @@ class AiFlow::Commands::BuildTest < Minitest::Test
     nil
   end
 
+  # dev#860: in dev's own repo `dev` is the checkout, and the invariants were
+  # read while the prompt was built — after the rebase had left markers in
+  # lib/ — so `dev learnings invariants` failed to load and the agent ran
+  # without them. The read happens before the rebase, as provisioning does.
+  test "a CONFLICTING PR's org invariants are read before the rebase stops on its markers" do
+    Given "a CONFLICTING PR, with the invariants read recorded on the executor's timeline"
+    github = FakeGitHub.new
+    github.seed_permission("jpduchesne", "write")
+    github.seed_pull_request_state(REPO, 7, mergeable: false, base_ref: "main")
+    context = ContextBuilder.issue_comment(number: 7, body: "/build fix merge conflicts", pull_request: true)
+    executor = RecordingExecutor.new(fail_on: ["rebase origin/main"], conflicts: ["lib/dev/deps/accessor.rb"])
+    invariants = AiFlow::OrgInvariants.new(executor: FakeInvariantsExecutor.new(stdout: "- [x] rule\n") { |argv| executor.command_lines << argv.join(" ") })
+    agent = FakeAgent.new(["<<<AI-FLOW:SEGMENT 1>>>\nResolved."])
+
+    When "iterating"
+    run_build(github: github, executor: executor, body: "/build fix merge conflicts", context: context, agent: agent, org_invariants: invariants)
+
+    Then "the read precedes the rebase, and the prompt carries the block"
+    read_at = T.must(executor.command_lines.index("dev learnings invariants"))
+    rebase_at = T.must(executor.command_lines.index { |line| line.include?("rebase origin/main") })
+    read_at < rebase_at
+    T.must(agent.prompts.first).include?("ORG INVARIANTS")
+
+    Cleanup
+    nil
+  end
+
   # dev#860: the agent's launch was refused ("Upgrade your plan to
   # continue") while the rebase sat on its conflicts; the launch now raises
   # (Agent#launch), and the pass must leave the checkout out of the rebase

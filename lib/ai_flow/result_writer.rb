@@ -28,11 +28,22 @@ module AiFlow
     # @param host_posture [AiFlow::HostPosture] the host's posture as the
     #   job found it; converged by default, so only a job that checked and
     #   found drift renders the line
-    sig { params(github: GitHub, agent: T.nilable(Agent), host_posture: HostPosture).void }
-    def initialize(github:, agent: nil, host_posture: HostPosture.from_env({}))
+    # @param org_invariants [AiFlow::OrgInvariants, nil] the pass's
+    #   invariants read; a failed read renders the line (dev#860). nil (a
+    #   command that injects none, tests) renders nothing
+    sig do
+      params(
+        github: GitHub,
+        agent: T.nilable(Agent),
+        host_posture: HostPosture,
+        org_invariants: T.nilable(OrgInvariants),
+      ).void
+    end
+    def initialize(github:, agent: nil, host_posture: HostPosture.from_env({}), org_invariants: nil)
       @github = github
       @agent = agent
       @host_posture = host_posture
+      @org_invariants = org_invariants
       # Set on the review-panel surface's first write (see
       # upsert_review_panel); later writes edit that comment in place.
       @review_panel_comment_id = T.let(nil, T.nilable(Integer))
@@ -68,7 +79,7 @@ module AiFlow
       end
 
       body = lines.join("\n").rstrip
-      bottom = [appendix, wants_block, host_posture_line, footer(run_url)].compact.join("\n\n")
+      bottom = [appendix, wants_block, org_invariants_line, host_posture_line, footer(run_url)].compact.join("\n\n")
       body = "#{body}\n\n---\n\n#{blockquote(bottom).join("\n")}" unless bottom.empty?
       body
     end
@@ -217,7 +228,7 @@ module AiFlow
       end
 
       body = [review_panel_header(context), "", *lines].join("\n").rstrip
-      bottom = [appendix, wants_block, host_posture_line, footer(context.run_url)].compact.join("\n\n")
+      bottom = [appendix, wants_block, org_invariants_line, host_posture_line, footer(context.run_url)].compact.join("\n\n")
       body = "#{body}\n\n---\n\n#{bottom}" unless bottom.empty?
       body
     end
@@ -252,6 +263,22 @@ module AiFlow
       return nil if wants.empty?
 
       ["🚧 **Boundary wants** — a human decides each:", *Denials.render(wants)].join("\n")
+    end
+
+    # A pass that ran without its org invariants (dev#860) where the human
+    # reads the outcome: the agent worked under the repo's rules alone, and
+    # the line says why, naming the runner the read failed on so the remedy
+    # (provision dev there, sync the knowledge cache) has an address.
+    #
+    # @return [String, nil] nil when the invariants were read, or no pass
+    #   reads them
+    sig { returns(T.nilable(String)) }
+    def org_invariants_line
+      failure = @org_invariants&.failure
+      return nil unless failure
+
+      "⚠️ org invariants were not injected into this pass — `dev learnings invariants` failed on " \
+        "`#{@host_posture.runner_name}`: #{failure}"
     end
 
     # Host drift (ai-flow#140) where the human reads the outcome: the job

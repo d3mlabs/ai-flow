@@ -560,8 +560,12 @@ module AiFlow
         # agent, and `dev deps install` must not read them — in dev's own
         # repo, dev is the checkout (dev#689), so a marker in lib/ is a
         # SyntaxError at provisioning (dev#729). A base that moved the lock
-        # is the agent's own `dev up` to pick up after the pass.
+        # is the agent's own `dev up` to pick up after the pass. The org
+        # invariants are read here for the same reason: `dev learnings
+        # invariants` loads dev from this checkout, and a marker in lib/
+        # fails the load (dev#860).
         @provisioner.provision(@context.owner_repo, @workdir)
+        @org_invariants.read!
         rebase = rebase_onto_base
         threads = sweepable_threads
         comments = fresh_conversation_comments

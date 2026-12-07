@@ -152,6 +152,45 @@ class AiFlow::ResultWriterTest < Minitest::Test
     nil
   end
 
+  # dev#860: a pass ran without its org invariants and the panel said ✅.
+  test "a pass whose org invariants were not injected renders one bottom-section line naming the runner and the failure" do
+    Given "a job whose invariants read failed"
+    invariants = AiFlow::OrgInvariants.new(executor: FakeInvariantsExecutor.new(stderr: "lib/dev/deps/accessor.rb:95: syntax error", ok: false))
+    capture_io { invariants.read! }
+    posture = AiFlow::HostPosture.from_env("RUNNER_NAME" => "box-agent-2")
+    writer = AiFlow::ResultWriter.new(github: FakeGitHub.new, host_posture: posture, org_invariants: invariants)
+    body = "/build fix merge conflicts"
+    segments = AiFlow::CommentParser.new.parse(body)
+
+    When "rendering with a run url"
+    updated = writer.render(body, [[segments.fetch(0), "RESULT"]], run_url: "https://github.com/d3mlabs/demo/actions/runs/9")
+
+    Then "the line sits in the bottom section, above the footer, and quotes the command's error"
+    updated.include?("⚠️ org invariants were not injected into this pass — `dev learnings invariants` failed on `box-agent-2`: lib/dev/deps/accessor.rb:95: syntax error")
+    T.must(updated.index("org invariants were not injected")) < T.must(updated.index("⚙️"))
+
+    Cleanup
+    nil
+  end
+
+  test "a pass whose org invariants were read renders no invariants line" do
+    Given "a job whose invariants read succeeded"
+    invariants = AiFlow::OrgInvariants.new(executor: FakeInvariantsExecutor.new(stdout: "- [x] rule\n"))
+    invariants.read!
+    writer = AiFlow::ResultWriter.new(github: FakeGitHub.new, org_invariants: invariants)
+    body = "/build"
+    segments = AiFlow::CommentParser.new.parse(body)
+
+    When "rendering"
+    updated = writer.render(body, [[segments.fetch(0), "RESULT"]], run_url: "https://github.com/d3mlabs/demo/actions/runs/9")
+
+    Then
+    !updated.include?("org invariants")
+
+    Cleanup
+    nil
+  end
+
   test "a converged host posture renders nothing" do
     Given "a job whose posture check passed"
     writer = AiFlow::ResultWriter.new(github: FakeGitHub.new, host_posture: AiFlow::HostPosture.from_env({}))
