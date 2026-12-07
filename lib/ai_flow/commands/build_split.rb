@@ -21,11 +21,13 @@ module AiFlow
     # orchestrator never builds in-process: without the App there is no
     # identity to post as, and the run refuses.
     #
-    # Nodes the orchestrator cannot drive — adopted/referenced external
-    # issues (owned by another effort or a human) and intended-repo
-    # fallbacks (App not installed where the work must land) — are skipped
-    # with an explicit warning, and their dependents are reported as blocked
-    # until those issues close. No silent skips.
+    # Nodes the orchestrator cannot drive — referenced external issues
+    # (owned by another parent) and intended-repo fallbacks (App not
+    # installed where the work must land) — are skipped with an explicit
+    # warning, and their dependents are reported as blocked until those
+    # issues close. No silent skips. An adopted issue is the plan's own:
+    # reparented at /split --apply, a native sub-issue like a created one,
+    # and driven like one.
     class BuildSplit
       extend T::Sig
 
@@ -432,11 +434,12 @@ module AiFlow
         @github.sub_issues(@context.owner_repo, @context.number).select(&:open?)
       end
 
-      # Pre-mark every node the orchestrator does not drive (external owner,
-      # fallback placeholder, human step), plus everything (transitively)
-      # depending on one — those enter the checklist under "not driven" and
-      # never reach the build loop. A manual node is a human's regardless of
-      # who owns the issue, so `manual` wins over adopted/referenced.
+      # Pre-mark every node the orchestrator does not drive (referenced
+      # external owner, fallback placeholder, human step), plus everything
+      # (transitively) depending on one — those enter the checklist under
+      # "not driven" and never reach the build loop. A manual node is a
+      # human's regardless of who owns the issue, so `manual` wins over
+      # referenced. `adopted` marks nothing: the issue is this plan's.
       #
       # @return [Hash{String => Progress}] ref => progress
       sig do
@@ -458,8 +461,8 @@ module AiFlow
               reason: "fallback placeholder — the work lands in #{intended.strip}, " \
                       "where the ai-flow App is not installed",
             )
-          elsif (disposition = tokens.first)
-            progress[ref] = Progress::Skipped.new(reason: "#{disposition} external issue — owned outside this plan")
+          elsif tokens.include?("referenced")
+            progress[ref] = Progress::Skipped.new(reason: "referenced external issue — owned outside this plan")
           end
         end
 
