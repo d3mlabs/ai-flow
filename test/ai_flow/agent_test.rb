@@ -510,6 +510,71 @@ class AiFlow::AgentTest < Minitest::Test
     FileUtils.rm_rf(dir)
   end
 
+  # dev#860: the agent's key was refused ("Upgrade your plan to continue"),
+  # the turn ended normally with that one sentence and no tool call, and
+  # the pass went on to commit a rebase nobody had resolved. A pass
+  # permitted to change the checkout that never reached for a tool changed
+  # nothing; whatever the text says, that is a failed launch.
+  test "a mutating pass whose turn made no tool call raises, carrying the agent's text" do
+    Given "a server that answers a force launch with one sentence and no tool call"
+    dir = Dir.mktmpdir("ai-flow-agent-test-")
+    executor = AcpFakeExecutor.new(server: FakeAcpServer.new(result_text: "Upgrade your plan to continue"))
+
+    When "launching with force and capturing the failure"
+    error = begin
+      AiFlow::Agent.new(executor: executor).launch(prompt: "p", workdir: dir, command: AiFlow::Command::Build.new, force: true)
+      nil
+    rescue AiFlow::Agent::Error => e
+      e
+    end
+
+    Then "the error names the missing work and quotes what the agent said instead"
+    T.must(error).message.include?("no tool call")
+    T.must(error).message.include?("Upgrade your plan to continue")
+
+    Cleanup
+    FileUtils.rm_rf(dir)
+  end
+
+  test "a mutating pass that reached for a tool is a completed turn" do
+    Given "a server whose force turn carries one tool call before its text"
+    dir = Dir.mktmpdir("ai-flow-agent-test-")
+    server = FakeAcpServer.new(updates: [
+      { "sessionUpdate" => "tool_call", "toolCallId" => "t1", "title" => "Edit `docs/DECISIONS.md`", "kind" => "edit" },
+      { "sessionUpdate" => "agent_message_chunk", "content" => { "type" => "text", "text" => "resolved" } },
+    ])
+    executor = AcpFakeExecutor.new(server: server)
+
+    When "launching with force"
+    answer = AiFlow::Agent.new(executor: executor).launch(prompt: "p", workdir: dir, command: AiFlow::Command::Build.new, force: true)
+
+    Then
+    answer == "resolved"
+
+    Cleanup
+    FileUtils.rm_rf(dir)
+  end
+
+  test "a mutating pass whose only silence is empty text still names the streamed log" do
+    Given "a force turn with no text and no tool call"
+    dir = Dir.mktmpdir("ai-flow-agent-test-")
+    executor = AcpFakeExecutor.new(server: FakeAcpServer.new(result_text: ""))
+
+    When "launching with force and capturing the failure"
+    error = begin
+      AiFlow::Agent.new(executor: executor).launch(prompt: "p", workdir: dir, command: AiFlow::Command::Edit.new, force: true)
+      nil
+    rescue AiFlow::Agent::Error => e
+      e
+    end
+
+    Then
+    T.must(error).message.include?("see the streamed agent log above")
+
+    Cleanup
+    FileUtils.rm_rf(dir)
+  end
+
   test "a protocol failure surfaces as an Agent::Error naming the broken method" do
     Given "a server that errors the prompt request"
     dir = Dir.mktmpdir("ai-flow-agent-test-")

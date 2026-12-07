@@ -590,10 +590,18 @@ module AiFlow
         # edits them on the branch, and nothing is split out to a capture.
         capture = RepoConfig.load(@workdir).learn_on_build? && !Learn.proposal_branch?(branch)
         @learn.seed_capture(@workdir, pr_capture_source) if capture
-        output = @agent.launch(
-          prompt: iteration_prompt(segment, branch, threads, comments, capture: capture, rebase: rebase),
-          workdir: @workdir, command: Command::Build.new, force: true,
-        )
+        output = begin
+          @agent.launch(
+            prompt: iteration_prompt(segment, branch, threads, comments, capture: capture, rebase: rebase),
+            workdir: @workdir, command: Command::Build.new, force: true,
+          )
+        rescue Agent::Error
+          # A launch that fails with the rebase stopped (a refused key, a
+          # dead transport) leaves the checkout as it was, not mid-rebase
+          # with the markers the agent never saw (dev#860).
+          rebase.abort! if rebase&.in_progress?
+          raise
+        end
         parsed = AgentOutput.parse(output)
         # The agent may have run for close to the token's lifetime; the
         # write phase (push + replies + panel) starts on a fresh mint.

@@ -1222,6 +1222,34 @@ class AiFlow::Commands::BuildTest < Minitest::Test
     nil
   end
 
+  # dev#860: the agent's launch was refused ("Upgrade your plan to
+  # continue") while the rebase sat on its conflicts; the launch now raises
+  # (Agent#launch), and the pass must leave the checkout out of the rebase
+  # rather than mid-way through it.
+  test "a launch that fails with the rebase stopped aborts the rebase, pushes nothing, and re-raises" do
+    Given "a CONFLICTING PR whose agent launch raises"
+    github = FakeGitHub.new
+    github.seed_permission("jpduchesne", "write")
+    github.seed_pull_request_state(REPO, 7, mergeable: false, base_ref: "main")
+    context = ContextBuilder.issue_comment(number: 7, body: "/build fix merge conflicts", pull_request: true)
+    executor = RecordingExecutor.new(fail_on: ["rebase origin/main"], conflicts: ["docs/DECISIONS.md"])
+    agent = FakeAgent.new([]) { raise AiFlow::Agent::Error, "agent run made no tool call on a pass meant to change the checkout" }
+
+    When "iterating"
+    error = assert_raises(AiFlow::Agent::Error) do
+      run_build(github: github, executor: executor, body: "/build fix merge conflicts", context: context, agent: agent)
+    end
+
+    Then "the rebase is aborted, nothing is continued or pushed, and the launch's error is the run's"
+    executor.command_lines.any? { |line| line.include?(" rebase --abort") }
+    executor.command_lines.none? { |line| line.include?(" rebase --continue") }
+    executor.command_lines.none? { |line| line.start_with?("git push") }
+    error.message.include?("no tool call")
+
+    Cleanup
+    nil
+  end
+
   test "a rebase that stops again on a later commit is aborted and the run says to squash or resolve by hand" do
     Given "a CONFLICTING PR whose rebase stops twice"
     github = FakeGitHub.new

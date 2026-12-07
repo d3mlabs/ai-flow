@@ -651,4 +651,9 @@ second opinion. Rationale and the follow-up statistical form:
   register` there); the ledger itself is in the job log. Standalone `/ask`
   is the one reply exception.
 - **Failures land on the comment** as a ⚠️ panel and the Actions run goes
-  red — never silent.
+  red — never silent. A pass that may change the checkout (`/edit`,
+  `/build`, `/learn`) whose agent turn ends without a single tool call is
+  such a failure: the agent answered instead of working (a plan or quota
+  refusal, an auth error told as prose), and the panel quotes what it
+  said. Nothing is committed; a rebase that was waiting on the agent is
+  aborted, leaving the branch as it was.
