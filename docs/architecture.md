@@ -184,8 +184,6 @@ flowchart TD
 
     splitCmd --> subtasksSection["SubtasksSection<br/>(## Subtasks staged spec<br/>parser + writer)"]
     buildCmd --> subtasksSection
-    buildSplitCmd --> legacySubtasks["LegacySubtasks<br/>(one-time converter of<br/>pre-native plans)"]
-    legacySubtasks --> subtasksSection
     batchCmd --> planBody["PlanBody<br/>(body normalization, quote anchors)"]
     batchCmd --> richDiff["RichDiff<br/>(collapsed Word diff + Source diff,<br/>text-fragment backlink)"]
     batchCmd --> resultWriter["ResultWriter<br/>(per-segment panels interleave<br/>under their quotes; batch diff<br/>appends under a --- rule)"]
@@ -287,8 +285,7 @@ the decomposition: the sub-issue relationship, the edge and the assignee
 are the record (ai-flow#200). Nodes it does not drive — intended-repo
 fallbacks and human-held steps (a sub-issue with an assignee) — are listed
 with their reason, and their dependents (including anything blocked by an
-open issue outside the set) are reported blocked. A plan split before the
-native record is converted once, first thing, by `LegacySubtasks`.
+open issue outside the set) are reported blocked.
 
 The fan-out (ai-flow#115) is comment-driven, so it reuses the whole
 dispatch path and needs nothing from adopters beyond a runner for the

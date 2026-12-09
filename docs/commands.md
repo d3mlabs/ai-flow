@@ -437,17 +437,6 @@ a created sub-issue. An issue another plan owns is never a sub-issue here;
 it appears only as a blocker, read off the edge: open, it blocks its
 dependents; closed, it is satisfied.
 
-**Plans split before the native record** (a `## Subtasks` linked map in the
-body, `Depends on:` lines on the sub-issues, manual steps unassigned) are
-converted on the first `/build --split` that touches them, before anything
-else: each `(manual)` entry is assigned to the champion, each `Depends on:`
-becomes a *blocked by* edge, the map is deleted, and one comment on the
-plan names what was converted. The run then proceeds on the native facts.
-It refuses, naming the sub-issue, when a `(manual)` entry cannot be
-assigned (no `Champion:` line, or the champion has no access to its repo)
-— read natively, an unassigned manual step would be an agent's. A fresh
-`/split --dry` + `--apply` converts such a plan too.
-
 ### Stacked PRs
 
 Dependent sub-issues build as **stacked PRs**: a sub-issue's branch is cut

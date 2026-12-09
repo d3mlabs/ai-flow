@@ -107,11 +107,6 @@ facts, read at run time and rendered where needed:
 | *Blocked by* edge | `/split --apply` (one per `depends_on`), `/build --split` (the integration issue's) | `/build --split` (wave ordering; an open out-of-set blocker holds its dependents), `dev plan pull` |
 | Assignee | `/split --apply` (the champion, for `manual:`), humans | `/build --split` (a held sub-issue is a human's step), the sub-issues panel, `dev plan pull` |
 
-Plans split before this model — a `## Subtasks` linked map in the body,
-`Depends on:` lines on the sub-issues — are converted once by the first
-`/build --split` that touches them (see the command's reference). The
-converter is the only reader of the old shape.
-
 ## Where commands run — adoption vs. routing
 
 Receiving sub-issues needs only the ai-flow App installation on a repo;

@@ -235,7 +235,6 @@ class AiFlow::Commands::BuildSplitTest < Minitest::Test
     order.size == 3
     T.must(order.last) > 100
     github.blocked_by(REPO, T.must(order.last)).map(&:number) == [1, 2]
-    !github.issue(REPO, T.must(order.last)).body.include?("Depends on:")
     # Same-repo plan: the issue's own repo is the implicit target.
     !github.issue(REPO, T.must(order.last)).body.include?("Target repos:")
 
@@ -446,98 +445,6 @@ class AiFlow::Commands::BuildSplitTest < Minitest::Test
     nil
   end
 
-  # ai-flow#200 rollout: a plan split before the native record — a linked
-  # map in the body, `Depends on:` prose on its sub-issues, manual steps
-  # unassigned — is converted on first touch, then driven on the native
-  # facts. Read by the new reader alone, an unassigned manual step would
-  # be dispatched to an agent: the one fact GitHub cannot recover.
-  test "a legacy plan is converted on first touch: (manual) becomes the champion's assignment, Depends on becomes blocked_by, the map is deleted" do
-    Given "a plan with an applied map, Depends on prose, a Team champion, and no native edges"
-    github = FakeGitHub.new
-    github.seed_issue(REPO, 7, title: "Parent", body: <<~BODY)
-      # Parent
-
-      ## Team
-
-      Champion: jpduchesne
-
-      ## Subtasks
-      #{AiFlow::SubtasksSection::APPLIED_MARKER}
-
-      - #{REPO}#1 — Code work
-      - #{REPO}#2 — Ruleset: require codecov/patch (manual)
-      - d3mlabs/other#42 — External work (referenced)
-      - #{REPO}#4 — Integration: Parent
-
-      ## Appendix
-
-      - a link
-    BODY
-    github.seed_issue(REPO, 1, title: "Code work", body: "Part of #{REPO}#7.\n")
-    github.seed_issue(REPO, 2, title: "Ruleset: require codecov/patch", body: "Part of #{REPO}#7.\n\nManual: a human does this step, not /build — close it when done.\n")
-    github.seed_issue(REPO, 4, title: "Integration: Parent", body: "Integrate.\n\nDepends on: #1, #{REPO}#2, d3mlabs/other#42\n")
-    github.seed_issue("d3mlabs/other", 42, title: "External work", body: "", state: "closed")
-    seed_split(github, [
-      sub_issue(1, "Code work", "Part of #{REPO}#7.\n"),
-      sub_issue(2, "Ruleset: require codecov/patch", "Part of #{REPO}#7.\n\nManual: a human does this step, not /build — close it when done.\n"),
-      sub_issue(4, "Integration: Parent", "Integrate.\n\nDepends on: #1, #{REPO}#2, d3mlabs/other#42\n"),
-    ])
-
-    When "orchestrating"
-    order, _commands = orchestrate(github)
-
-    Then "the champion holds the manual step, the edges exist, the map is gone (the rest of the body intact), one comment names the conversion, and the run went on natively"
-    github.issue(REPO, 2).assignees == ["jpduchesne"]
-    github.issue(REPO, 1).assignees == []
-    github.blocked_by(REPO, 4).map(&:ref) == ["#{REPO}#1", "#{REPO}#2", "d3mlabs/other#42"]
-    github.issue(REPO, 7).body == "# Parent\n\n## Team\n\nChampion: jpduchesne\n\n## Appendix\n\n- a link\n"
-    note = github.comments.find { |comment| comment.include?("converted") }
-    note.include?("assigned @jpduchesne to #{REPO}#2 (manual)")
-    note.include?("recorded 3 blocked-by edges")
-    note.include?("deleted the `## Subtasks` map")
-    order == [1]
-    checklist = github.comment_edits.fetch(55)
-    checklist.include?("[ ] #{REPO}#2 Ruleset: require codecov/patch — manual: @jpduchesne's step; close it when done")
-    checklist.include?("[!] #{REPO}#4 Integration: Parent — blocked until #{REPO}#2 is resolved")
-
-    Cleanup
-    nil
-  end
-
-  test "a legacy Depends on GitHub will not take as an edge is named in the conversion note; the run does not wait on it" do
-    Given "a legacy plan whose integration depends on an issue under another owner"
-    github = FakeGitHub.new
-    github.refuse_blocked_by("elsewhere/repo#9")
-    github.seed_issue(REPO, 7, title: "Parent", body: <<~BODY)
-      # Parent
-
-      ## Subtasks
-      #{AiFlow::SubtasksSection::APPLIED_MARKER}
-
-      - #{REPO}#1 — Code work
-      - #{REPO}#4 — Integration: Parent
-    BODY
-    github.seed_issue("elsewhere/repo", 9, title: "Far away", body: "")
-    seed_split(github, [
-      sub_issue(1, "Code work", ""),
-      sub_issue(4, "Integration: Parent", "Depends on: #1, elsewhere/repo#9\n"),
-    ])
-
-    When "orchestrating"
-    order, _commands = orchestrate(github)
-
-    Then "the same-repo edge exists, the refused one is reported, and the integration built after the code work"
-    github.blocked_by(REPO, 4).map(&:ref) == ["#{REPO}#1"]
-    note = github.comments.find { |comment| comment.include?("converted") }
-    note.include?("recorded 1 blocked-by edge;")
-    note.include?("⚠️ GitHub refused 1 edge")
-    note.include?("#{REPO}#4 ← elsewhere/repo#9")
-    order == [1, 4]
-
-    Cleanup
-    nil
-  end
-
   test "an integration edge GitHub refuses is logged; the integration still waits on the rest" do
     Given "two sub-issues, one of which GitHub will not link as a blocker, and no integration issue"
     github = FakeGitHub.new
@@ -557,95 +464,6 @@ class AiFlow::Commands::BuildSplitTest < Minitest::Test
     github.blocked_by(REPO, integration).map(&:number) == [1]
     log.any? { |line| line.include?("#{REPO}##{integration}: could not record blocked by #{REPO}#2") }
     order.first(2).sort == [1, 2]
-
-    Cleanup
-    nil
-  end
-
-  test "a legacy plan whose manual step the champion cannot hold is refused, naming the sub-issue — nothing else is converted" do
-    Given "a legacy plan with a (manual) entry and a champion the repo refuses to assign"
-    github = FakeGitHub.new
-    github.refuse_assignee("jpduchesne")
-    github.seed_issue(REPO, 7, title: "Parent", body: <<~BODY)
-      # Parent
-
-      ## Team
-
-      Champion: jpduchesne
-
-      ## Subtasks
-      #{AiFlow::SubtasksSection::APPLIED_MARKER}
-
-      - #{REPO}#1 — Code work
-      - #{REPO}#2 — Ruleset (manual)
-    BODY
-    github.seed_issue(REPO, 1, title: "Code work", body: "")
-    github.seed_issue(REPO, 2, title: "Ruleset", body: "")
-    seed_split(github, [sub_issue(1, "Code work", ""), sub_issue(2, "Ruleset", "Depends on: #1\n")])
-
-    When "orchestrating"
-    error = assert_raises(AiFlow::GitHub::Error) { orchestrate(github) }
-
-    Then "the error names the sub-issue and the champion; no edge was written, the map stays, nothing was dispatched"
-    error.message.include?("#{REPO}#2")
-    error.message.include?("@jpduchesne")
-    github.calls.none? { |kind, *| kind == :add_blocked_by }
-    github.issue(REPO, 7).body.include?(AiFlow::SubtasksSection::APPLIED_MARKER)
-    github.posted_comments.empty?
-
-    Cleanup
-    nil
-  end
-
-  test "a legacy plan with a (manual) entry and no champion is refused with the fix" do
-    Given "a legacy plan whose Team section has no Champion line"
-    github = FakeGitHub.new
-    github.seed_issue(REPO, 7, title: "Parent", body: <<~BODY)
-      # Parent
-
-      ## Subtasks
-      #{AiFlow::SubtasksSection::APPLIED_MARKER}
-
-      - #{REPO}#2 — Ruleset (manual)
-    BODY
-    github.seed_issue(REPO, 2, title: "Ruleset", body: "")
-    seed_split(github, [sub_issue(2, "Ruleset", "")])
-
-    When "orchestrating"
-    error = assert_raises(AiFlow::GitHub::Error) { orchestrate(github) }
-
-    Then "the error names the sub-issue and asks for a Champion line"
-    error.message.include?("#{REPO}#2")
-    error.message.include?("Champion:")
-
-    Cleanup
-    nil
-  end
-
-  test "a legacy (manual) entry already held by someone is left to them" do
-    Given "a legacy plan whose manual sub-issue a contributor assigned to themself"
-    github = FakeGitHub.new
-    github.seed_issue(REPO, 7, title: "Parent", body: <<~BODY)
-      # Parent
-
-      ## Team
-
-      Champion: jpduchesne
-
-      ## Subtasks
-      #{AiFlow::SubtasksSection::APPLIED_MARKER}
-
-      - #{REPO}#2 — Ruleset (manual)
-    BODY
-    github.seed_issue(REPO, 2, title: "Ruleset", body: "", assignees: ["someone"])
-    seed_split(github, [sub_issue(2, "Ruleset", "", assignees: ["someone"])])
-
-    When "orchestrating"
-    orchestrate(github)
-
-    Then "no assignment was made and the step is theirs on the checklist"
-    github.calls.none? { |kind, *| kind == :assign_issue }
-    github.comment_edits.fetch(55).include?("manual: @someone's step")
 
     Cleanup
     nil
