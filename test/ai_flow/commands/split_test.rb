@@ -54,7 +54,9 @@ class AiFlow::Commands::SplitTest < Minitest::Test
     nil
   end
 
-  test "dependencies land as a fully qualified Depends on line in the created sub-issue" do
+  # ai-flow#200: the dependency is a native `blocked_by` edge, the one
+  # record /build --split orders waves from — never body prose.
+  test "dependencies become native blocked_by edges on the created sub-issue; its body stays the thin template" do
     Given "a proposal where the second subtask depends on the first (existing) one"
     github = FakeGitHub.new
     github.seed_issue(REPO, 7, title: "Parent", body: "# Parent plan\n")
@@ -71,20 +73,95 @@ class AiFlow::Commands::SplitTest < Minitest::Test
     When "splitting"
     run_split(github: github, agent: agent)
 
-    Then "the created issue's body is the thin template plus the dependency, qualified with its repo"
+    Then "the created issue is blocked by the existing one, and its body carries no Depends on line"
     created = github.issue(REPO, 101)
     created.title == "Client UI"
-    created.body.include?("Part of #{REPO}#7.")
-    created.body.include?("Depends on: #{REPO}#1")
+    created.body == "Part of #{REPO}#7.\n"
+    github.blocked_by(REPO, 101).map(&:ref) == ["#{REPO}#1"]
+    github.blocked_by(REPO, 1).empty?
 
     Cleanup
     nil
   end
 
-  test "subtasks route to their own repos and the section becomes a linked map" do
-    Given "a Target repos menu with the App installed on the routed repo"
+  test "a kept sub-issue gains the edges the spec gives it, without duplicating the ones it already has" do
+    Given "a staged spec where the kept entry depends on a new one and on an edge already recorded"
     github = FakeGitHub.new
-    github.seed_issue(REPO, 7, title: "Parent", body: "# Parent plan\n\nTarget repos: d3mlabs/server\n")
+    github.seed_issue(REPO, 7, title: "Parent", body: <<~BODY)
+      # Parent plan
+
+      ## Subtasks
+      #{AiFlow::SubtasksSection::SPEC_MARKER}
+
+      ```yaml
+      - title: "Already recorded"
+        repo: d3mlabs/demo
+
+      - title: "New work"
+        repo: d3mlabs/demo
+
+      - title: "Kept wiring"
+        repo: d3mlabs/demo
+        depends_on: [0, 1]
+      ```
+    BODY
+    github.seed_issue(REPO, 1, title: "Already recorded", body: "")
+    github.seed_issue(REPO, 3, title: "Kept wiring", body: "")
+    github.seed_sub_issues(REPO, 7, [sub_issue(1, "Already recorded"), sub_issue(3, "Kept wiring")])
+    github.seed_blocked_by(REPO, 3, [github.issue(REPO, 1)])
+
+    When "applying"
+    run_split(github: github, agent: FakeAgent.new([]), comment: "/split --apply")
+
+    Then "only the missing edge was added; the kept issue's body was never rewritten"
+    github.calls.select { |kind, *| kind == :add_blocked_by } == [[:add_blocked_by, REPO, 3, "#{REPO}#101"]]
+    github.blocked_by(REPO, 3).map(&:ref) == ["#{REPO}#1", "#{REPO}#101"]
+    github.calls.none? { |kind, _repo, number| kind == :update_issue_body && number == 3 }
+
+    Cleanup
+    nil
+  end
+
+  test "an edge GitHub refuses (a blocker the App cannot reach) is a panel warning, not a failed apply" do
+    Given "a staged spec whose dependency points at an issue the fake does not know"
+    github = FakeGitHub.new
+    github.seed_issue(REPO, 7, title: "Parent", body: <<~BODY)
+      # Parent plan
+
+      ## Subtasks
+      #{AiFlow::SubtasksSection::SPEC_MARKER}
+
+      ```yaml
+      - title: "Behind a wall"
+        repo: d3mlabs/demo
+        existing: d3mlabs/private#9
+
+      - title: "Dependent"
+        repo: d3mlabs/demo
+        depends_on: [0]
+      ```
+    BODY
+
+    When "applying"
+    run_split(github: github, agent: FakeAgent.new([]), comment: "/split --apply")
+
+    Then "the dependent was created, the edge is missing, and the panel says which one and why it matters"
+    github.issue(REPO, 101).title == "Dependent"
+    github.blocked_by(REPO, 101).empty?
+    panel = github.comment_edits.fetch(55)
+    panel.include?("⚠️ could not record #{REPO}#101 as blocked by d3mlabs/private#9")
+    panel.include?("/build --split will not wait on it")
+
+    Cleanup
+    nil
+  end
+
+  # ai-flow#200: after apply the sub-issues are the one record — the body
+  # holds nothing about the decomposition, so nothing in it can go stale.
+  test "subtasks route to their own repos and the Subtasks section is deleted at apply" do
+    Given "a Target repos menu with the App installed on the routed repo, and a section after Subtasks"
+    github = FakeGitHub.new
+    github.seed_issue(REPO, 7, title: "Parent", body: "# Parent plan\n\nTarget repos: d3mlabs/server\n\n## Appendix\n\n- a link\n")
     github.seed_app_installed_repos(["d3mlabs/server"])
     agent = FakeAgent.new([<<~JSON])
       [
@@ -96,14 +173,10 @@ class AiFlow::Commands::SplitTest < Minitest::Test
     When "splitting (bare = dry + apply in one run)"
     run_split(github: github, agent: agent)
 
-    Then "the routed subtask lives in its repo, the default one on the parent's, and the body holds the applied map"
+    Then "the routed subtask lives in its repo, the default one on the parent's, and the body is back to what it was before staging"
     github.issue("d3mlabs/server", 101).title == "Server API"
     github.issue(REPO, 102).title == "Docs"
-    body = github.issue(REPO, 7).body
-    body.include?(AiFlow::SubtasksSection::APPLIED_MARKER)
-    body.include?("- d3mlabs/server#101 — Server API")
-    body.include?("- #{REPO}#102 — Docs")
-    !body.include?("```yaml")
+    github.issue(REPO, 7).body == "# Parent plan\n\nTarget repos: d3mlabs/server\n\n## Appendix\n\n- a link\n"
 
     Cleanup
     nil
@@ -150,6 +223,41 @@ class AiFlow::Commands::SplitTest < Minitest::Test
     github.calls.none? { |kind, _arg| kind == :create_issue }
     github.calls.none? { |kind, arg| kind == :graphql && arg.is_a?(Hash) && arg.key?(:title) }
     github.comment_edits.fetch(55).include?("/split --apply")
+
+    Cleanup
+    nil
+  end
+
+  test "a second /split --dry restages in place — the staged section is replaced, the rest of the body untouched" do
+    Given "a plan already carrying a staged spec, followed by another section"
+    github = FakeGitHub.new
+    github.seed_issue(REPO, 7, title: "Parent", body: <<~BODY)
+      # Parent plan
+
+      ## Subtasks
+      #{AiFlow::SubtasksSection::SPEC_MARKER}
+
+      ```yaml
+      - title: "First idea"
+      ```
+
+      ## Appendix
+
+      - a link
+    BODY
+    agent = FakeAgent.new([<<~JSON])
+      [{"title": "Second idea"}]
+    JSON
+
+    When "staging again"
+    run_split(github: github, agent: agent, comment: "/split --dry")
+
+    Then "one section, the new spec, between the same neighbours"
+    body = github.issue(REPO, 7).body
+    body.scan("## Subtasks").size == 1
+    body.include?("- title: \"Second idea\"")
+    !body.include?("First idea")
+    body.end_with?("```\n\n## Appendix\n\n- a link\n")
 
     Cleanup
     nil
@@ -222,7 +330,7 @@ class AiFlow::Commands::SplitTest < Minitest::Test
     github.issue("d3mlabs/server", 101).title == "Server API"
     github.issue("d3mlabs/server", 101).body.include?("Part of #{REPO}#7.")
     !github.issue("d3mlabs/server", 101).body.include?("Build the API.")
-    github.issue(REPO, 7).body.include?(AiFlow::SubtasksSection::APPLIED_MARKER)
+    github.issue(REPO, 7).body == "# Parent plan\n"
 
     Cleanup
     nil
@@ -361,23 +469,33 @@ class AiFlow::Commands::SplitTest < Minitest::Test
     When "applying"
     run_split(github: github, agent: FakeAgent.new([]), comment: "/split --apply")
 
-    Then "42 was adopted as a native sub-issue, 43 only referenced, both in the linked map"
+    Then "42 was adopted as a native sub-issue, 43 only referenced, and the panel (not the body) says which is which"
     github.calls.any? { |kind, _repo, _parent, rest_id| kind == :add_sub_issue && rest_id == 400_042 }
     github.calls.none? { |kind, _repo, _parent, rest_id| kind == :add_sub_issue && rest_id == 400_043 }
-    body = github.issue(REPO, 7).body
-    body.include?("- d3mlabs/other#42 — Adoptable work (adopted)")
-    body.include?("- d3mlabs/other#43 — Owned elsewhere (referenced)")
-    github.comment_edits.fetch(55).include?("adopted 1, referenced 1")
+    github.issue(REPO, 7).body == "# Parent plan\n"
+    panel = github.comment_edits.fetch(55)
+    panel.include?("adopted 1, referenced 1")
+    panel.include?("- adopted [d3mlabs/other#42 Adoptable work]")
+    panel.include?("- referenced [d3mlabs/other#43 Owned elsewhere]")
 
     Cleanup
     nil
   end
 
-  test "manual: true travels from the spec into the created sub-issue's body and the linked map, also on an adopted entry" do
-    Given "a staged spec with one manual entry to create and one manual entry adopting a parentless issue"
+  # ai-flow#200: a manual step is recorded as the champion's assignment —
+  # the one fact the sub-issues panel renders per row (the avatar) and the
+  # one /build --split reads as "held for a human". Agent steps stay
+  # unassigned.
+  test "manual: true assigns the plan's champion to the created and the adopted sub-issue; the code entry stays unassigned" do
+    Given "a plan with a Team champion and a staged spec with one manual entry to create and one manual entry adopting a parentless issue"
     github = FakeGitHub.new
     github.seed_issue(REPO, 7, title: "Parent", body: <<~BODY)
       # Parent plan
+
+      ## Team
+
+      Champion: @jpduchesne
+      Contributors: ai-flow
 
       ## Subtasks
       #{AiFlow::SubtasksSection::SPEC_MARKER}
@@ -402,19 +520,120 @@ class AiFlow::Commands::SplitTest < Minitest::Test
     When "applying"
     run_split(github: github, agent: FakeAgent.new([]), comment: "/split --apply")
 
-    Then "the created manual issue says so in its body, both manual entries are annotated in the map, the code entry is not"
-    created = github.issue(REPO, 101)
-    created.body.include?("Part of #{REPO}#7.")
-    created.body.include?(AiFlow::SubtasksSection::MANUAL_LINE)
-    !github.issue(REPO, 102).body.include?("Manual:")
-    body = github.issue(REPO, 7).body
-    body.include?("- #{REPO}#101 — Ruleset: require codecov/patch (manual)")
-    body.include?("- d3mlabs/other#42 — Grant the bot read on the engine repo (adopted, manual)")
-    body.include?("- #{REPO}#102 — Code work\n")
-    AiFlow::SubtasksSection.applied_annotations(body) == {
-      "#{REPO}#101" => ["manual"],
-      "d3mlabs/other#42" => ["adopted", "manual"],
-    }
+    Then "both manual issues are the champion's, their bodies carry no Manual line, the code issue has no assignee, and the panel names the manual rows"
+    github.issue(REPO, 101).assignees == ["jpduchesne"]
+    github.issue("d3mlabs/other", 42).assignees == ["jpduchesne"]
+    github.issue(REPO, 102).assignees == []
+    github.issue(REPO, 101).body == "Part of #{REPO}#7.\n"
+    github.blocked_by(REPO, 102).map(&:ref) == ["#{REPO}#101"]
+    panel = github.comment_edits.fetch(55)
+    panel.include?("- created [#{REPO}#101 Ruleset: require codecov/patch](https://github.com/#{REPO}/issues/101) — manual, assigned to @jpduchesne")
+    panel.include?("- adopted [d3mlabs/other#42 Grant the bot read on the engine repo](https://github.com/d3mlabs/other/issues/42) — manual, assigned to @jpduchesne")
+    panel.include?("- created [#{REPO}#102 Code work](https://github.com/#{REPO}/issues/102)\n")
+
+    Cleanup
+    nil
+  end
+
+  test "a manual entry whose issue already has a human assignee is left as is — it is already held" do
+    Given "a staged manual entry kept against a sub-issue someone else holds"
+    github = FakeGitHub.new
+    github.seed_issue(REPO, 7, title: "Parent", body: <<~BODY)
+      # Parent plan
+
+      ## Team
+
+      Champion: jpduchesne
+
+      ## Subtasks
+      #{AiFlow::SubtasksSection::SPEC_MARKER}
+
+      ```yaml
+      - title: "Ruleset"
+        repo: d3mlabs/demo
+        manual: true
+      ```
+    BODY
+    github.seed_issue(REPO, 2, title: "Ruleset", body: "", assignees: ["someone"])
+    github.seed_sub_issues(REPO, 7, [AiFlow::GitHub::Issue.new(
+      number: 2, title: "Ruleset", body: "", assignees: ["someone"],
+      html_url: "https://github.com/#{REPO}/issues/2", state: "open", repo: REPO,
+    )])
+
+    When "applying"
+    run_split(github: github, agent: FakeAgent.new([]), comment: "/split --apply")
+
+    Then "no assignment was made"
+    github.calls.none? { |kind, *| kind == :assign_issue }
+    github.issue(REPO, 2).assignees == ["someone"]
+
+    Cleanup
+    nil
+  end
+
+  test "a manual entry needs a champion to assign — without a Team champion, apply refuses before creating anything" do
+    Given "a staged spec with a manual entry and a plan with no Champion line"
+    github = FakeGitHub.new
+    github.seed_issue(REPO, 7, title: "Parent", body: <<~BODY)
+      # Parent plan
+
+      ## Subtasks
+      #{AiFlow::SubtasksSection::SPEC_MARKER}
+
+      ```yaml
+      - title: "Code work"
+        repo: d3mlabs/demo
+
+      - title: "Ruleset"
+        repo: d3mlabs/demo
+        manual: true
+      ```
+    BODY
+
+    When "applying"
+    error = assert_raises(AiFlow::SubtasksSection::Error) do
+      run_split(github: github, agent: FakeAgent.new([]), comment: "/split --apply")
+    end
+
+    Then "the refusal names the entry and the fix; no issue was created"
+    error.message.include?("Ruleset")
+    error.message.include?("Champion:")
+    github.calls.none? { |kind, arg| kind == :graphql && arg.is_a?(Hash) && arg.key?(:title) }
+
+    Cleanup
+    nil
+  end
+
+  test "a manual entry the champion cannot be assigned to fails the apply, naming the sub-issue" do
+    Given "a champion the fake refuses to assign"
+    github = FakeGitHub.new
+    github.refuse_assignee("jpduchesne")
+    github.seed_issue(REPO, 7, title: "Parent", body: <<~BODY)
+      # Parent plan
+
+      ## Team
+
+      Champion: jpduchesne
+
+      ## Subtasks
+      #{AiFlow::SubtasksSection::SPEC_MARKER}
+
+      ```yaml
+      - title: "Ruleset"
+        repo: d3mlabs/demo
+        manual: true
+      ```
+    BODY
+
+    When "applying"
+    error = assert_raises(AiFlow::GitHub::Error) do
+      run_split(github: github, agent: FakeAgent.new([]), comment: "/split --apply")
+    end
+
+    Then "the error names the created sub-issue and the champion, so a re-run after the grant converges"
+    error.message.include?("#{REPO}#101")
+    error.message.include?("@jpduchesne")
+    github.issue(REPO, 101).title == "Ruleset"
 
     Cleanup
     nil
@@ -466,9 +685,9 @@ class AiFlow::Commands::SplitTest < Minitest::Test
     When "applying"
     run_split(github: github, agent: FakeAgent.new([]), comment: "/split --apply")
 
-    Then "no adoption call was made and the entry lands unannotated in the linked map"
+    Then "no adoption call was made and the entry is reported kept"
     github.calls.none? { |kind, *| kind == :add_sub_issue }
-    github.issue(REPO, 7).body.include?("- d3mlabs/other#42 — Tracked work\n")
+    github.issue(REPO, 7).body == "# Parent plan\n"
     github.comment_edits.fetch(55).include?("created 0, adopted 0, referenced 0, kept 1, closed 0")
 
     Cleanup

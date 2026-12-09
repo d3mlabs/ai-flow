@@ -5,13 +5,15 @@ require "json"
 require "yaml"
 
 module AiFlow
-  # The `## Subtasks` plan-body section — /split's two-phase artifact.
+  # The `## Subtasks` plan-body section — /split's staging artifact.
   #
   # Before apply it holds the staged proposal as a fenced-yaml spec (the
-  # canonical, human-editable escrow); at apply, canonicity transfers to the
-  # created sub-issues and the section is rewritten into a linked map. The
-  # yaml spec fails loudly on malformed hand-edits — the desired failure mode
-  # for an executable artifact.
+  # canonical, human-editable escrow). At apply, the spec becomes three
+  # GitHub facts — the native sub-issue relationship, the `blocked_by` edge,
+  # the assignee of a manual step — and the section is deleted: nothing in a
+  # body records the decomposition after apply (ai-flow#200). The yaml spec
+  # fails loudly on malformed hand-edits — the desired failure mode for an
+  # executable artifact.
   module SubtasksSection
     # Sorbet models bare modules without Object's ancestry, so Kernel methods
     # (raise) need the explicit include (srb.help/7003).
@@ -31,17 +33,16 @@ module AiFlow
       const :depends_on, T::Array[Integer]
       const :existing, T.nilable(String)
       # A human step (a ruleset, a grant, an App install, a secret) — not
-      # /build's to do. /build --split never dispatches it and holds its
+      # /build's to do. Apply assigns it to the plan's champion; /build
+      # --split never dispatches an assigned sub-issue and holds its
       # dependents until the human closes it.
       const :manual, T::Boolean, default: false
     end
 
     HEADER = "## Subtasks"
-    # The body line a created manual sub-issue carries, so the issue itself
-    # tells its reader who acts (the applied map's `(manual)` annotation is
-    # what /build --split reads; this is for the human).
-    MANUAL_LINE = "Manual: a human does this step, not /build — close it when done."
     SPEC_MARKER = "<!-- ai-flow:subtasks v1 — edit freely, then comment `/split --apply` -->"
+    # Legacy: the marker of the post-apply linked map that applies wrote
+    # before ai-flow#200. Read only by LegacySubtasks, the converter.
     APPLIED_MARKER = "<!-- ai-flow:subtasks v1 — applied; a fresh `/split --dry` restages -->"
     ISSUE_REF_PATTERN = %r{[\w.-]+/[\w.-]+#\d+}
 
@@ -93,39 +94,52 @@ module AiFlow
       "#{HEADER}\n#{SPEC_MARKER}\n\n```yaml\n#{yaml_blocks.join("\n")}```"
     end
 
-    # @param lines [Array<String>] pre-formatted map lines, e.g.
-    #   'd3mlabs/dev#12 — Server API (adopted)'
-    # @return [String] the post-apply linked-map section
-    sig { params(lines: T::Array[String]).returns(String) }
-    def render_applied(lines)
-      "#{HEADER}\n#{APPLIED_MARKER}\n\n#{lines.map { |line| "- #{line}" }.join("\n")}"
-    end
-
     # Replace the existing `## Subtasks` section (or append one) — the rest
     # of the body is untouched.
     #
     # @param body [String]
-    # @param section [String] a rendered section (spec or applied map)
+    # @param section [String] a rendered spec section
     # @return [String] the new body
     sig { params(body: String, section: String).returns(String) }
     def replace(body, section)
       lines = PlanBody.from_issue_body(body).split("\n", -1)
       bounds = section_bounds(lines)
       if bounds
-        lines[bounds] = section.split("\n", -1)
+        # The old section's range runs up to the next H2, so it swallowed
+        # the blank line before it; keep one when a section follows.
+        replacement = section.split("\n", -1)
+        replacement << "" if bounds.end < lines.size
+        lines[bounds] = replacement
       else
         lines = [lines.join("\n").rstrip, "", section]
       end
       "#{lines.join("\n").rstrip}\n"
     end
 
-    # The annotation tokens an applied-map line may carry, in parentheses
-    # after the title (`(adopted)`, `(adopted, manual)`): the external-issue
-    # dispositions, and `manual` for a human step. /build --split reads them
-    # to know which nodes it does not drive.
+    # Delete the `## Subtasks` section — the rest of the body is untouched,
+    # and a body without the section comes back unchanged.
+    #
+    # @param body [String]
+    # @return [String] the new body
+    sig { params(body: String).returns(String) }
+    def remove(body)
+      lines = PlanBody.from_issue_body(body).split("\n", -1)
+      bounds = section_bounds(lines)
+      return PlanBody.from_issue_body(body) unless bounds
+
+      lines.slice!(bounds)
+      # The section's own trailing blank line and the one before its header
+      # would otherwise meet.
+      "#{lines.join("\n").gsub(/\n{3,}/, "\n\n").rstrip}\n"
+    end
+
+    # Legacy: the annotation tokens a linked-map line may carry, in
+    # parentheses after the title (`(adopted)`, `(adopted, manual)`). Read
+    # only by LegacySubtasks, the converter.
     ANNOTATIONS = T.let(%w[adopted referenced manual].freeze, T::Array[String])
 
-    # Annotations recorded in the applied map, per sub-issue ref.
+    # Legacy: annotations recorded in a linked map, per sub-issue ref. Read
+    # only by LegacySubtasks, the converter.
     #
     # @param body [String] the plan-issue body
     # @return [Hash{String => Array<String>}] "owner/repo#n" => tokens, e.g. ["adopted", "manual"]

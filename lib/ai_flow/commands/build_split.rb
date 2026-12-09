@@ -3,12 +3,18 @@
 
 module AiFlow
   module Commands
-    # /build --split — orchestrator: read the sub-issues and their
-    # "Depends on: owner/repo#n" metadata, topologically sort into waves,
-    # fan each wave out as one /build per sub-issue, and ensure a final
-    # integration sub-issue exists (created if the split didn't) built last.
-    # Progress is a live per-wave checklist edited in place in the command
-    # comment — one comment for the whole orchestration, one writer.
+    # /build --split — orchestrator: read the sub-issues and their native
+    # `blocked_by` edges, topologically sort into waves, fan each wave out
+    # as one /build per sub-issue, and ensure a final integration sub-issue
+    # exists (created if the split didn't) built last. Progress is a live
+    # per-wave checklist edited in place in the command comment — one
+    # comment for the whole orchestration, one writer.
+    #
+    # Three GitHub facts are the decomposition (ai-flow#200): the sub-issue
+    # relationship, the `blocked_by` edge, and the assignee — a sub-issue a
+    # human holds is that human's step, never dispatched. No prose in any
+    # body is read for the decomposition; a plan split before that release
+    # is converted once, first thing (LegacySubtasks).
     #
     # A child is a `/build` comment this App posts on the sub-issue
     # (ai-flow#115) — `--base=<pr urls>` for the dependency PRs it stacks
@@ -21,13 +27,14 @@ module AiFlow
     # orchestrator never builds in-process: without the App there is no
     # identity to post as, and the run refuses.
     #
-    # Nodes the orchestrator cannot drive — referenced external issues
-    # (owned by another parent) and intended-repo fallbacks (App not
-    # installed where the work must land) — are skipped with an explicit
-    # warning, and their dependents are reported as blocked until those
-    # issues close. No silent skips. An adopted issue is the plan's own:
-    # reparented at /split --apply, a native sub-issue like a created one,
-    # and driven like one.
+    # Nodes the orchestrator cannot drive — intended-repo fallbacks (App not
+    # installed where the work must land) and human-held steps — are
+    # listed with an explicit reason, and their dependents are reported as
+    # blocked until those issues close. No silent skips. An issue another
+    # plan owns is never a sub-issue here; it gates its dependents through
+    # the `blocked_by` edge alone, satisfied once it closes. An adopted
+    # issue is the plan's own: reparented at /split --apply, a native
+    # sub-issue like a created one, and driven like one.
     class BuildSplit
       extend T::Sig
 
@@ -92,10 +99,12 @@ module AiFlow
           end
         end
 
-        # A human step (`manual: true` in the spec, `(manual)` in the applied
-        # map): a ruleset, a grant, an App install. Not failure, not an
-        # external owner — just not /build's to do. Never enters a wave;
-        # dependents wait until the human closes it.
+        # A human step — a sub-issue with a human assignee (`manual: true` in
+        # the spec puts the champion there at apply; a human who assigns
+        # themself an agent shard makes it theirs the same way): a ruleset,
+        # a grant, an App install. Not failure, not an external owner — just
+        # not /build's to do. Never enters a wave; dependents wait until the
+        # human closes it.
         class Manual
           include Progress
         end
@@ -221,6 +230,9 @@ module AiFlow
         @sleeper = sleeper
         @log = log
         @summary_path = summary_path
+        # The blocked_by edges, read once per sub-issue: the wave sort, the
+        # blockage propagation and the base-PR lookup all walk them.
+        @blockers = T.let({}, T::Hash[String, T::Array[GitHub::Issue]])
       end
 
       class << self
@@ -247,8 +259,14 @@ module AiFlow
         sub_issues = open_sub_issues
         raise GitHub::Error, "no open sub-issues — run /split first" if sub_issues.empty?
 
+        if (note = LegacySubtasks.new(github: @github).convert!(parent, sub_issues))
+          @log.call(note)
+          # Assignees changed under the conversion; read the native facts fresh.
+          sub_issues = open_sub_issues
+        end
+
         sub_issues = ensure_integration_sub_issue(parent, sub_issues)
-        progress = undrivable_progress(parent, sub_issues)
+        progress = undrivable_progress(sub_issues)
         waves = topological_waves(sub_issues, progress)
         @log.call("/build --split: #{waves.flatten.size} sub-issues in #{waves.size} waves")
         publish_checklist(segment, waves, sub_issues, progress)
@@ -434,35 +452,27 @@ module AiFlow
         @github.sub_issues(@context.owner_repo, @context.number).select(&:open?)
       end
 
-      # Pre-mark every node the orchestrator does not drive (referenced
-      # external owner, fallback placeholder, human step), plus everything
-      # (transitively) depending on one — those enter the checklist under
-      # "not driven" and never reach the build loop. A manual node is a
-      # human's regardless of who owns the issue, so `manual` wins over
-      # referenced. `adopted` marks nothing: the issue is this plan's.
+      # Pre-mark every node the orchestrator does not drive (human-held
+      # step, fallback placeholder), plus everything (transitively)
+      # depending on one — those enter the checklist under "not driven" and
+      # never reach the build loop. A held node is a human's whatever else
+      # is true of it, so the assignee wins over the fallback note.
       #
       # @return [Hash{String => Progress}] ref => progress
-      sig do
-        params(parent: GitHub::Issue, sub_issues: T::Array[GitHub::Issue])
-          .returns(T::Hash[String, Progress])
-      end
-      def undrivable_progress(parent, sub_issues)
-        annotations = SubtasksSection.applied_annotations(parent.body)
+      sig { params(sub_issues: T::Array[GitHub::Issue]).returns(T::Hash[String, Progress]) }
+      def undrivable_progress(sub_issues)
         refs = sub_issues.map { |issue| ref_of(issue) }
         progress = T.let({}, T::Hash[String, Progress])
 
         sub_issues.each do |issue|
           ref = ref_of(issue)
-          tokens = annotations.fetch(ref, [])
-          if tokens.include?("manual")
+          if issue.assigned?
             progress[ref] = Progress::Manual.new
           elsif (intended = issue.body[/^Intended repo:\s*(.+)$/, 1])
             progress[ref] = Progress::Skipped.new(
               reason: "fallback placeholder — the work lands in #{intended.strip}, " \
                       "where the ai-flow App is not installed",
             )
-          elsif tokens.include?("referenced")
-            progress[ref] = Progress::Skipped.new(reason: "referenced external issue — owned outside this plan")
           end
         end
 
@@ -520,41 +530,35 @@ module AiFlow
           entry.is_a?(Progress::Deferred) || entry.is_a?(Progress::Failed)
       end
 
-      # @return [Boolean] whether an out-of-set dependency is still open — a
-      #   closed one is satisfied. Unreadable (no App access) counts as open:
-      #   fail closed.
+      # @return [Boolean] whether an out-of-set blocker is still open — a
+      #   closed one is satisfied. The edge carries the blocker's state, so
+      #   nothing is fetched; a blocker the edge does not name (it cannot
+      #   happen: refs come from the edges) counts as open — fail closed.
       sig { params(ref: String).returns(T::Boolean) }
       def external_issue_open?(ref)
-        # T.must: a "owner/repo#n" ref always splits into two parts (refs come
-        # from dependencies_of, which builds them fully qualified).
-        repo, number = ref.split("#", 2)
-        @github.issue(T.must(repo), Integer(T.must(number))).open?
-      rescue GitHub::Error
-        true
+        blocker = @blockers.values.flatten.find { |issue| ref_of(issue) == ref }
+        blocker.nil? || blocker.open?
       end
 
-      # "Depends on:" refs, fully qualified — bare #n (legacy same-repo form)
-      # resolves against the issue's own repo.
+      # The issue's native `blocked_by` edges, read once.
       #
-      # @return [Array<String>] "owner/repo#n" refs
+      # @return [Array<GitHub::Issue>] the blocking issues
+      sig { params(issue: GitHub::Issue).returns(T::Array[GitHub::Issue]) }
+      def blockers_of(issue)
+        @blockers[ref_of(issue)] ||= @github.blocked_by(issue.repo, issue.number)
+      end
+
+      # @return [Array<String>] "owner/repo#n" refs of the issue's blockers
       sig { params(issue: GitHub::Issue).returns(T::Array[String]) }
       def dependencies_of(issue)
-        own_repo = issue.repo
-        # T.cast: grouped scans yield capture arrays, but the stdlib RBI
-        # types them as a union the block destructuring can't see through.
-        depends_lines = T.cast(issue.body.scan(/^Depends on:\s*(.+)$/), T::Array[T::Array[String]])
-        depends_lines.flat_map do |captures|
-          refs = T.cast(
-            captures.fetch(0).scan(%r{([\w.-]+/[\w.-]+)?#(\d+)}),
-            T::Array[T::Array[T.nilable(String)]],
-          )
-          refs.map { |repo, number| "#{repo || own_repo}##{number}" }
-        end
+        blockers_of(issue).map { |blocker| ref_of(blocker) }
       end
 
       # The integration step must be its own sub-issue, built last. When the
-      # split didn't create one, we do — depending on every other sub-issue
+      # split didn't create one, we do — blocked by every other sub-issue
       # (so it stays blocked while any skipped node's work is outstanding).
+      # An edge GitHub refuses is logged; the integration still waits on the
+      # rest.
       #
       # @return [Array<GitHub::Issue>] sub-issues including the integration one
       sig do
@@ -564,16 +568,21 @@ module AiFlow
       def ensure_integration_sub_issue(parent, sub_issues)
         return sub_issues if sub_issues.any? { |issue| issue.title.start_with?(INTEGRATION_TITLE_PREFIX) }
 
-        depends_line = "Depends on: #{sub_issues.map { |issue| ref_of(issue) }.join(", ")}"
+        body = "Integrate the sub-issue builds of ##{parent.number} into a coherent whole " \
+               "(cross-cutting wiring, shared refactors, end-to-end verification).\n\n" \
+               "#{integration_targets_line(parent, sub_issues)}"
         created = @github.create_issue(
           @context.owner_repo,
           title: "#{INTEGRATION_TITLE_PREFIX} #{parent.title}",
-          body: "Integrate the sub-issue builds of ##{parent.number} into a coherent whole " \
-                "(cross-cutting wiring, shared refactors, end-to-end verification).\n\n" \
-                "#{integration_targets_line(parent, sub_issues)}#{depends_line}\n",
+          body: "#{body.rstrip}\n",
         )
         sub_issue_id = @github.api("repos/#{@context.owner_repo}/issues/#{created.number}").fetch("id")
         @github.add_sub_issue(@context.owner_repo, @context.number, sub_issue_id)
+        sub_issues.each do |issue|
+          @github.add_blocked_by(created.repo, created.number, blocking_repo: issue.repo, blocking_number: issue.number)
+        rescue GitHub::Error => e
+          @log.call("#{ref_of(created)}: could not record blocked by #{ref_of(issue)} (#{e.message})")
+        end
         sub_issues + [created]
       end
 
@@ -594,7 +603,7 @@ module AiFlow
         repos == [@context.owner_repo] ? "" : "Target repos: #{repos.join(", ")}\n"
       end
 
-      # Kahn's algorithm over the "Depends on:" convention, yielding waves
+      # Kahn's algorithm over the `blocked_by` edges, yielding waves
       # (all issues whose dependencies are already built). Skipped/blocked
       # nodes never enter a wave; satisfied external dependencies (closed
       # issues) are ignored; a cycle is a hard error.
@@ -685,7 +694,7 @@ module AiFlow
           when Progress::NoChanges then ["[-]", " — no changes needed"]
           when Progress::Built then ["[x]", " — #{entry.prs.map(&:html_url).join(", ")}"]
           when Progress::Skipped then ["[!]", " — #{entry.reason}"]
-          when Progress::Manual then ["[ ]", " — manual: a human does this step; close it when done"]
+          when Progress::Manual then ["[ ]", " — manual: #{issue.assignees.map { |login| "@#{login}" }.join(", ")}'s step; close it when done"]
           when Progress::Deferred then ["[ ]", " — deferred: #{entry.reason}; re-run `/build --split` when it is free"]
           when Progress::Running then ["[ ]", " — running: #{entry.comment_url}#{entry.run_url && " (run: #{entry.run_url})"}"]
           when Progress::Failed then ["[!]", " — failed: #{entry.comment_url}"]

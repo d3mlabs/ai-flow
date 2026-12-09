@@ -29,6 +29,18 @@ class AiFlow::PlanBodyTest < Minitest::Test
     nil
   end
 
+  test "champion reads the Team section's Champion line, with or without the @, bold or plain; nil when absent" do
+    Expect
+    AiFlow::PlanBody.champion("## Team\n\nChampion: JPDuchesne\nContributors: ai-flow\n") == "JPDuchesne"
+    AiFlow::PlanBody.champion("## Team\n\nChampion: @jp-duchesne (reviews weekly)\n") == "jp-duchesne"
+    AiFlow::PlanBody.champion("- **Champion**: jpduchesne\n") == "jpduchesne"
+    AiFlow::PlanBody.champion("## Team\n\nContributors: ai-flow\n").nil?
+    AiFlow::PlanBody.champion("The champion: nobody\n").nil?
+
+    Cleanup
+    nil
+  end
+
   test "an exact quote resolves to its paragraph" do
     Expect
     AiFlow::PlanBody.locate_quote(BODY, "Carves persist as deltas against the base terrain.") ==

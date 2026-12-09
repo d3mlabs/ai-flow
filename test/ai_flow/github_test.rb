@@ -69,6 +69,80 @@ class AiFlow::GitHubTest < Minitest::Test
     nil
   end
 
+  test "an issue's assignees ride into the Issue value — a held sub-issue is a human's step (ai-flow#200)" do
+    Given "a REST issue with one assignee"
+    executor = CannedExecutor.new(out: JSON.generate({
+      "number" => 2, "title" => "Ruleset", "body" => "", "html_url" => "u2", "state" => "open",
+      "user" => { "login" => "ai-flow[bot]" }, "assignees" => [{ "login" => "jpduchesne" }],
+      "repository_url" => "https://api.github.com/repos/d3mlabs/demo",
+    }))
+    github = AiFlow::GitHub.new(executor: executor)
+
+    When "reading it"
+    issue = github.issue("d3mlabs/demo", 2)
+
+    Then "the logins are there and the issue reads as assigned"
+    issue.assignees == ["jpduchesne"]
+    issue.assigned?
+    issue.ref == "d3mlabs/demo#2"
+
+    Cleanup
+    nil
+  end
+
+  test "blocked_by lists the native dependency edge, paginated like sub_issues" do
+    Given "one blocker"
+    executor = CannedExecutor.new(out: JSON.generate([[{
+      "number" => 1, "title" => "Server API", "body" => "", "html_url" => "u1", "state" => "closed",
+      "repository_url" => "https://api.github.com/repos/d3mlabs/demo",
+    }]]))
+    github = AiFlow::GitHub.new(executor: executor)
+
+    When "reading the edges"
+    blockers = github.blocked_by("d3mlabs/demo", 3)
+
+    Then "the dependencies endpoint was walked and the blocker came back with its state"
+    executor.command_lines.first == "gh api --paginate --slurp repos/d3mlabs/demo/issues/3/dependencies/blocked_by?per_page=100"
+    blockers.map(&:ref) == ["d3mlabs/demo#1"]
+    !T.must(blockers.first).open?
+
+    Cleanup
+    nil
+  end
+
+  test "add_blocked_by resolves the blocker's REST id, then POSTs it to the dependent's blocked_by" do
+    Given "an executor answering every call with the blocker's id"
+    executor = CannedExecutor.new(out: JSON.generate({ "id" => 400_001 }))
+    github = AiFlow::GitHub.new(executor: executor)
+
+    When "recording the edge across repos"
+    github.add_blocked_by("d3mlabs/demo", 3, blocking_repo: "d3mlabs/other", blocking_number: 1)
+
+    Then "the blocker was read first, then the edge posted with its id"
+    executor.command_lines.fetch(0) == "gh api repos/d3mlabs/other/issues/1"
+    executor.command_lines.fetch(1) == "gh api -X POST --input - repos/d3mlabs/demo/issues/3/dependencies/blocked_by"
+    JSON.parse(T.must(executor.stdins.fetch(1))) == { "issue_id" => 400_001 }
+
+    Cleanup
+    nil
+  end
+
+  test "assign_issue POSTs the logins to the issue's assignees" do
+    Given "an executor"
+    executor = CannedExecutor.new(out: "{}")
+    github = AiFlow::GitHub.new(executor: executor)
+
+    When "assigning"
+    github.assign_issue("d3mlabs/demo", 2, assignees: ["jpduchesne"])
+
+    Then "the assignees endpoint got the list"
+    executor.command_lines.fetch(0) == "gh api -X POST --input - repos/d3mlabs/demo/issues/2/assignees"
+    JSON.parse(T.must(executor.stdins.fetch(0))) == { "assignees" => ["jpduchesne"] }
+
+    Cleanup
+    nil
+  end
+
   test "review_comments hits the event-sourced review endpoint and returns raw nodes" do
     Given "one comment on the review"
     node = { "id" => 9, "body" => "/ask why?", "user" => { "login" => "jpduchesne" } }

@@ -68,28 +68,40 @@ class AiFlow::Commands::BuildSplitTest < Minitest::Test
   # The job env of a run with the App configured — fan-out posts as the App.
   APP_ENV = { "AI_FLOW_APP_ID" => "424242" }.freeze
 
-  def sub_issue(number, title, body)
+  def sub_issue(number, title, body, assignees: [])
     AiFlow::GitHub::Issue.new(
-      number: number, title: title, body: body,
+      number: number, title: title, body: body, assignees: assignees,
       html_url: "https://github.com/#{REPO}/issues/#{number}", state: "open", repo: REPO,
     )
   end
 
+  # Seeds the parent's sub-issues and the native blocked_by edges among
+  # them (ai-flow#200): `edges` maps a sub-issue number to what blocks it —
+  # a sibling's number, or an Issue for a blocker outside the set.
+  def seed_split(github, subs, edges = {})
+    github.seed_sub_issues(REPO, 7, subs)
+    edges.each do |number, blockers|
+      github.seed_blocked_by(REPO, number, blockers.map do |blocker|
+        blocker.is_a?(Integer) ? subs.find { |sub| sub.number == blocker } : blocker
+      end)
+    end
+  end
+
   test "builds waves in dependency order and finishes with the integration sub-issue" do
-    Given "sub-issues where 3 depends on 1 and 2, plus an existing integration issue depending on all"
+    Given "sub-issues where 3 is blocked by 1 and 2, plus an existing integration issue blocked by all"
     github = FakeGitHub.new
     github.seed_issue(REPO, 7, title: "Parent", body: "# Parent\n")
-    github.seed_sub_issues(REPO, 7, [
+    seed_split(github, [
       sub_issue(1, "Server API", "Build the API.\n"),
       sub_issue(2, "Client UI", "Build the UI.\n"),
-      sub_issue(3, "Wiring", "Wire them.\n\nDepends on: #1, #2\n"),
-      sub_issue(4, "Integration: Parent", "Integrate.\n\nDepends on: #1, #2, #3\n"),
-    ])
+      sub_issue(3, "Wiring", "Wire them.\n"),
+      sub_issue(4, "Integration: Parent", "Integrate.\n"),
+    ], { 3 => [1, 2], 4 => [1, 2, 3] })
 
     When "orchestrating"
     order, commands = orchestrate(github)
 
-    Then "waves respect Depends on, integration is last, and each child command stacks on its dependencies' PRs"
+    Then "waves respect blocked_by, integration is last, and each child command stacks on its dependencies' PRs"
     order == [1, 2, 3, 4]
     github.comment_edits.fetch(55).include?("✅ **/build --split**")
     github.comment_edits.fetch(55).include?("[x] #{REPO}#4 Integration: Parent")
@@ -107,10 +119,10 @@ class AiFlow::Commands::BuildSplitTest < Minitest::Test
     Given "two sub-issues, one of which will produce no changes"
     github = FakeGitHub.new
     github.seed_issue(REPO, 7, title: "Parent", body: "# Parent\n")
-    github.seed_sub_issues(REPO, 7, [
+    seed_split(github, [
       sub_issue(1, "Server API", "Build the API.\n"),
-      sub_issue(4, "Integration: Parent", "Integrate.\n\nDepends on: #1\n"),
-    ])
+      sub_issue(4, "Integration: Parent", "Integrate.\n"),
+    ], { 4 => [1] })
 
     When "orchestrating"
     _order, commands = orchestrate(github, children: Children.new(no_changes_on: [1]))
@@ -134,12 +146,12 @@ class AiFlow::Commands::BuildSplitTest < Minitest::Test
     Given "three sub-issues: one busy, one depending on it, one independent"
     github = FakeGitHub.new
     github.seed_issue(REPO, 7, title: "Parent", body: "# Parent\n")
-    github.seed_sub_issues(REPO, 7, [
+    seed_split(github, [
       sub_issue(1, "Server API", "Build the API.\n"),
       sub_issue(2, "Client", "Build the client.\n"),
-      sub_issue(3, "Wiring", "Wire them.\n\nDepends on: #1\n"),
-      sub_issue(4, "Integration: Parent", "Integrate.\n\nDepends on: #1, #2, #3\n"),
-    ])
+      sub_issue(3, "Wiring", "Wire them.\n"),
+      sub_issue(4, "Integration: Parent", "Integrate.\n"),
+    ], { 3 => [1], 4 => [1, 2, 3] })
 
     When "orchestrating"
     order, _commands = orchestrate(github, children: Children.new(busy_on: [1]))
@@ -163,11 +175,11 @@ class AiFlow::Commands::BuildSplitTest < Minitest::Test
     Given "two sub-issues, the first already under review"
     github = FakeGitHub.new
     github.seed_issue(REPO, 7, title: "Parent", body: "# Parent\n")
-    github.seed_sub_issues(REPO, 7, [
+    seed_split(github, [
       sub_issue(1, "Server API", "Build the API.\n"),
-      sub_issue(3, "Wiring", "Wire them.\n\nDepends on: #1\n"),
-      sub_issue(4, "Integration: Parent", "Integrate.\n\nDepends on: #1, #3\n"),
-    ])
+      sub_issue(3, "Wiring", "Wire them.\n"),
+      sub_issue(4, "Integration: Parent", "Integrate.\n"),
+    ], { 3 => [1], 4 => [1, 3] })
 
     When "orchestrating"
     order, commands = orchestrate(github, children: Children.new(already_open_on: [1]))
@@ -186,10 +198,10 @@ class AiFlow::Commands::BuildSplitTest < Minitest::Test
     Given "a sub-issue whose build opens two coordinated PRs"
     github = FakeGitHub.new
     github.seed_issue(REPO, 7, title: "Parent", body: "# Parent\n")
-    github.seed_sub_issues(REPO, 7, [
+    seed_split(github, [
       sub_issue(1, "Cross-repo work", "Do it in both repos.\n"),
-      sub_issue(4, "Integration: Parent", "Integrate.\n\nDepends on: #1\n"),
-    ])
+      sub_issue(4, "Integration: Parent", "Integrate.\n"),
+    ], { 4 => [1] })
 
     When "orchestrating"
     _order, commands = orchestrate(github, children: Children.new(multi_on: [1]))
@@ -217,11 +229,13 @@ class AiFlow::Commands::BuildSplitTest < Minitest::Test
     When "orchestrating"
     order, _commands = orchestrate(github)
 
-    Then "an integration issue was created, attached as a sub-issue, and built last"
+    Then "an integration issue was created, attached as a sub-issue, blocked by every other, and built last"
     github.calls.any? { |kind, _repo, title| kind == :create_issue && title.to_s.start_with?("Integration:") }
     github.calls.map(&:first).include?(:add_sub_issue)
     order.size == 3
     T.must(order.last) > 100
+    github.blocked_by(REPO, T.must(order.last)).map(&:number) == [1, 2]
+    !github.issue(REPO, T.must(order.last)).body.include?("Depends on:")
     # Same-repo plan: the issue's own repo is the implicit target.
     !github.issue(REPO, T.must(order.last)).body.include?("Target repos:")
 
@@ -266,29 +280,18 @@ class AiFlow::Commands::BuildSplitTest < Minitest::Test
   end
 
   test "non-buildable nodes are skipped with a warning and their dependents reported blocked" do
-    Given "an intended-repo fallback, a referenced external issue (owned by another parent), and dependents on both"
+    Given "an intended-repo fallback, an open external blocker (another plan's issue, never a sub-issue here), and dependents on both"
     github = FakeGitHub.new
-    github.seed_issue(REPO, 7, title: "Parent", body: <<~BODY)
-      # Parent
-
-      ## Subtasks
-      #{AiFlow::SubtasksSection::APPLIED_MARKER}
-
-      - #{REPO}#1 — Fallback work
-      - d3mlabs/other#42 — External work (referenced)
-      - #{REPO}#3 — Dependent wiring
-      - #{REPO}#4 — Integration: Parent
-    BODY
+    github.seed_issue(REPO, 7, title: "Parent", body: "# Parent\n")
     external = AiFlow::GitHub::Issue.new(
       number: 42, title: "External work", body: "",
       html_url: "https://github.com/d3mlabs/other/issues/42", state: "open", repo: "d3mlabs/other",
     )
-    github.seed_sub_issues(REPO, 7, [
+    seed_split(github, [
       sub_issue(1, "Fallback work", "Do it.\n\nIntended repo: d3mlabs/private\n"),
-      external,
-      sub_issue(3, "Dependent wiring", "Wire.\n\nDepends on: #1\n"),
-      sub_issue(4, "Integration: Parent", "Integrate.\n\nDepends on: #1, d3mlabs/other#42, #3\n"),
-    ])
+      sub_issue(3, "Dependent wiring", "Wire.\n"),
+      sub_issue(4, "Integration: Parent", "Integrate.\n"),
+    ], { 3 => [1], 4 => [1, external, 3] })
 
     When "orchestrating"
     order, _commands = orchestrate(github)
@@ -298,7 +301,6 @@ class AiFlow::Commands::BuildSplitTest < Minitest::Test
     checklist = github.comment_edits.fetch(55)
     checklist.include?("⚠️ **/build --split**")
     checklist.include?("[!] #{REPO}#1 Fallback work — fallback placeholder — the work lands in d3mlabs/private")
-    checklist.include?("[!] d3mlabs/other#42 External work — referenced external issue — owned outside this plan")
     checklist.include?("[!] #{REPO}#3 Dependent wiring — blocked until #{REPO}#1 is resolved")
     checklist.include?("[!] #{REPO}#4 Integration: Parent — blocked until")
 
@@ -310,26 +312,17 @@ class AiFlow::Commands::BuildSplitTest < Minitest::Test
   # /split --apply — reparented, a native sub-issue like the created ones.
   # /build --split skipped it as "owned outside this plan" and built
   # nothing: the one open node with work was the one it would not drive.
-  # Adoption is ownership; only a referenced issue (another parent) is not
-  # this plan's to build.
+  # Adoption is ownership: an adopted issue is a sub-issue, and a
+  # sub-issue without a human assignee is the agent's to build.
   test "an adopted sub-issue is driven like a created one, in its wave, and its dependents follow" do
     Given "an adopted node, a created node depending on it, and an integration on both"
     github = FakeGitHub.new
-    github.seed_issue(REPO, 7, title: "Parent", body: <<~BODY)
-      # Parent
-
-      ## Subtasks
-      #{AiFlow::SubtasksSection::APPLIED_MARKER}
-
-      - #{REPO}#1 — Adopted work (adopted)
-      - #{REPO}#3 — Dependent wiring
-      - #{REPO}#4 — Integration: Parent
-    BODY
-    github.seed_sub_issues(REPO, 7, [
+    github.seed_issue(REPO, 7, title: "Parent", body: "# Parent\n")
+    seed_split(github, [
       sub_issue(1, "Adopted work", "Filed before the plan; adopted at apply.\n"),
-      sub_issue(3, "Dependent wiring", "Wire.\n\nDepends on: #1\n"),
-      sub_issue(4, "Integration: Parent", "Integrate.\n\nDepends on: #1, #3\n"),
-    ])
+      sub_issue(3, "Dependent wiring", "Wire.\n"),
+      sub_issue(4, "Integration: Parent", "Integrate.\n"),
+    ], { 3 => [1], 4 => [1, 3] })
 
     When "orchestrating"
     order, _commands = orchestrate(github)
@@ -337,31 +330,23 @@ class AiFlow::Commands::BuildSplitTest < Minitest::Test
     Then "the adopted node is built first, its dependents after, and nothing is reported undriven"
     order == [1, 3, 4]
     checklist = github.comment_edits.fetch(55)
-    !checklist.include?("adopted external issue")
     !checklist.include?("Not driven by this orchestration")
 
     Cleanup
     nil
   end
 
-  test "a manual sub-issue is never dispatched, is listed as a human step, and blocks its dependents while open" do
-    Given "a manual node (annotated in the applied map), a code node, and an integration depending on both"
+  # ai-flow#200: a human assignee is what makes a sub-issue a manual step
+  # — the one fact the sub-issues panel renders per row.
+  test "a sub-issue with a human assignee is never dispatched, is listed as that human's step, and blocks its dependents while open" do
+    Given "a manual node (assigned to the champion), a code node, and an integration depending on both"
     github = FakeGitHub.new
-    github.seed_issue(REPO, 7, title: "Parent", body: <<~BODY)
-      # Parent
-
-      ## Subtasks
-      #{AiFlow::SubtasksSection::APPLIED_MARKER}
-
-      - #{REPO}#1 — Code work
-      - #{REPO}#2 — Ruleset: require codecov/patch (manual)
-      - #{REPO}#4 — Integration: Parent
-    BODY
-    github.seed_sub_issues(REPO, 7, [
+    github.seed_issue(REPO, 7, title: "Parent", body: "# Parent\n")
+    seed_split(github, [
       sub_issue(1, "Code work", "Part of #{REPO}#7.\n"),
-      sub_issue(2, "Ruleset: require codecov/patch", "Part of #{REPO}#7.\n\n#{AiFlow::SubtasksSection::MANUAL_LINE}\n"),
-      sub_issue(4, "Integration: Parent", "Integrate.\n\nDepends on: #1, #2\n"),
-    ])
+      sub_issue(2, "Ruleset: require codecov/patch", "Part of #{REPO}#7.\n", assignees: ["jpduchesne"]),
+      sub_issue(4, "Integration: Parent", "Integrate.\n"),
+    ], { 4 => [1, 2] })
 
     When "orchestrating"
     order, _commands = orchestrate(github)
@@ -370,7 +355,7 @@ class AiFlow::Commands::BuildSplitTest < Minitest::Test
     order == [1]
     checklist = github.comment_edits.fetch(55)
     checklist.include?("(2 not driven by this run)")
-    checklist.include?("[ ] #{REPO}#2 Ruleset: require codecov/patch — manual: a human does this step; close it when done")
+    checklist.include?("[ ] #{REPO}#2 Ruleset: require codecov/patch — manual: @jpduchesne's step; close it when done")
     !checklist.include?("no changes needed")
     checklist.include?("[!] #{REPO}#4 Integration: Parent — blocked until #{REPO}#2 is resolved")
 
@@ -381,26 +366,16 @@ class AiFlow::Commands::BuildSplitTest < Minitest::Test
   test "once the human closed the manual sub-issue, its dependents build on the next run" do
     Given "the same plan after the ruleset step was done and closed"
     github = FakeGitHub.new
-    github.seed_issue(REPO, 7, title: "Parent", body: <<~BODY)
-      # Parent
-
-      ## Subtasks
-      #{AiFlow::SubtasksSection::APPLIED_MARKER}
-
-      - #{REPO}#1 — Code work
-      - #{REPO}#2 — Ruleset: require codecov/patch (manual)
-      - #{REPO}#4 — Integration: Parent
-    BODY
-    github.seed_issue(REPO, 2, title: "Ruleset: require codecov/patch", body: "", state: "closed")
+    github.seed_issue(REPO, 7, title: "Parent", body: "# Parent\n")
     closed_manual = AiFlow::GitHub::Issue.new(
-      number: 2, title: "Ruleset: require codecov/patch", body: "Part of #{REPO}#7.\n\n#{AiFlow::SubtasksSection::MANUAL_LINE}\n",
+      number: 2, title: "Ruleset: require codecov/patch", body: "Part of #{REPO}#7.\n", assignees: ["jpduchesne"],
       html_url: "https://github.com/#{REPO}/issues/2", state: "closed", repo: REPO,
     )
-    github.seed_sub_issues(REPO, 7, [
+    seed_split(github, [
       sub_issue(1, "Code work", "Part of #{REPO}#7.\n"),
       closed_manual,
-      sub_issue(4, "Integration: Parent", "Integrate.\n\nDepends on: #1, #2\n"),
-    ])
+      sub_issue(4, "Integration: Parent", "Integrate.\n"),
+    ], { 4 => [1, 2] })
 
     When "orchestrating"
     order, _commands = orchestrate(github)
@@ -415,22 +390,28 @@ class AiFlow::Commands::BuildSplitTest < Minitest::Test
     nil
   end
 
-  test "out-of-set dependencies gate on the referenced issue's open state" do
-    Given "one sub-issue gated on an open external issue, another on a closed one"
+  test "out-of-set blockers gate on their open state, read from the edge itself" do
+    Given "one sub-issue blocked by an open external issue, another by a closed one"
     github = FakeGitHub.new
     github.seed_issue(REPO, 7, title: "Parent", body: "# Parent\n")
-    github.seed_issue("d3mlabs/other", 42, title: "Still open", body: "", state: "open")
-    github.seed_issue("d3mlabs/other", 43, title: "Done", body: "", state: "closed")
-    github.seed_sub_issues(REPO, 7, [
-      sub_issue(1, "Gated", "Wait for it.\n\nDepends on: d3mlabs/other#42\n"),
-      sub_issue(2, "Cleared", "Go.\n\nDepends on: d3mlabs/other#43\n"),
-      sub_issue(3, "Integration: Parent", "Integrate.\n\nDepends on: #1, #2\n"),
-    ])
+    still_open = AiFlow::GitHub::Issue.new(
+      number: 42, title: "Still open", body: "",
+      html_url: "https://github.com/d3mlabs/other/issues/42", state: "open", repo: "d3mlabs/other",
+    )
+    done = AiFlow::GitHub::Issue.new(
+      number: 43, title: "Done", body: "",
+      html_url: "https://github.com/d3mlabs/other/issues/43", state: "closed", repo: "d3mlabs/other",
+    )
+    seed_split(github, [
+      sub_issue(1, "Gated", "Wait for it.\n"),
+      sub_issue(2, "Cleared", "Go.\n"),
+      sub_issue(3, "Integration: Parent", "Integrate.\n"),
+    ], { 1 => [still_open], 2 => [done], 3 => [1, 2] })
 
     When "orchestrating"
     order, commands = orchestrate(github)
 
-    Then "the closed dependency is satisfied; the open one blocks its dependent and the integration"
+    Then "the closed blocker is satisfied; the open one blocks its dependent and the integration; no blocker was fetched on its own"
     order == [2]
     # A satisfied external dependency has no PR in the set — nothing to
     # stack on.
@@ -439,26 +420,232 @@ class AiFlow::Commands::BuildSplitTest < Minitest::Test
     checklist.include?("[!] #{REPO}#1 Gated — blocked until d3mlabs/other#42 is resolved")
     checklist.include?("[x] #{REPO}#2 Cleared")
     checklist.include?("[!] #{REPO}#3 Integration: Parent — blocked until")
+    github.calls.none? { |kind, _path, method| kind == :api && method.nil? }
 
     Cleanup
     nil
   end
 
   test "a dependency cycle is a hard error" do
-    Given "sub-issues depending on each other"
+    Given "sub-issues blocking each other"
     github = FakeGitHub.new
     github.seed_issue(REPO, 7, title: "Parent", body: "# Parent\n")
-    github.seed_sub_issues(REPO, 7, [
-      sub_issue(1, "A", "Depends on: #2\n"),
-      sub_issue(2, "B", "Depends on: #1\n"),
-      sub_issue(3, "Integration: Parent", "Depends on: #1, #2\n"),
-    ])
+    seed_split(github, [
+      sub_issue(1, "A", ""),
+      sub_issue(2, "B", ""),
+      sub_issue(3, "Integration: Parent", ""),
+    ], { 1 => [2], 2 => [1], 3 => [1, 2] })
 
     When "orchestrating"
     orchestrate(github)
 
     Then
     raises AiFlow::GitHub::Error
+
+    Cleanup
+    nil
+  end
+
+  # ai-flow#200 rollout: a plan split before the native record — a linked
+  # map in the body, `Depends on:` prose on its sub-issues, manual steps
+  # unassigned — is converted on first touch, then driven on the native
+  # facts. Read by the new reader alone, an unassigned manual step would
+  # be dispatched to an agent: the one fact GitHub cannot recover.
+  test "a legacy plan is converted on first touch: (manual) becomes the champion's assignment, Depends on becomes blocked_by, the map is deleted" do
+    Given "a plan with an applied map, Depends on prose, a Team champion, and no native edges"
+    github = FakeGitHub.new
+    github.seed_issue(REPO, 7, title: "Parent", body: <<~BODY)
+      # Parent
+
+      ## Team
+
+      Champion: jpduchesne
+
+      ## Subtasks
+      #{AiFlow::SubtasksSection::APPLIED_MARKER}
+
+      - #{REPO}#1 — Code work
+      - #{REPO}#2 — Ruleset: require codecov/patch (manual)
+      - d3mlabs/other#42 — External work (referenced)
+      - #{REPO}#4 — Integration: Parent
+
+      ## Appendix
+
+      - a link
+    BODY
+    github.seed_issue(REPO, 1, title: "Code work", body: "Part of #{REPO}#7.\n")
+    github.seed_issue(REPO, 2, title: "Ruleset: require codecov/patch", body: "Part of #{REPO}#7.\n\nManual: a human does this step, not /build — close it when done.\n")
+    github.seed_issue(REPO, 4, title: "Integration: Parent", body: "Integrate.\n\nDepends on: #1, #{REPO}#2, d3mlabs/other#42\n")
+    github.seed_issue("d3mlabs/other", 42, title: "External work", body: "", state: "closed")
+    seed_split(github, [
+      sub_issue(1, "Code work", "Part of #{REPO}#7.\n"),
+      sub_issue(2, "Ruleset: require codecov/patch", "Part of #{REPO}#7.\n\nManual: a human does this step, not /build — close it when done.\n"),
+      sub_issue(4, "Integration: Parent", "Integrate.\n\nDepends on: #1, #{REPO}#2, d3mlabs/other#42\n"),
+    ])
+
+    When "orchestrating"
+    order, _commands = orchestrate(github)
+
+    Then "the champion holds the manual step, the edges exist, the map is gone (the rest of the body intact), one comment names the conversion, and the run went on natively"
+    github.issue(REPO, 2).assignees == ["jpduchesne"]
+    github.issue(REPO, 1).assignees == []
+    github.blocked_by(REPO, 4).map(&:ref) == ["#{REPO}#1", "#{REPO}#2", "d3mlabs/other#42"]
+    github.issue(REPO, 7).body == "# Parent\n\n## Team\n\nChampion: jpduchesne\n\n## Appendix\n\n- a link\n"
+    note = github.comments.find { |comment| comment.include?("converted") }
+    note.include?("assigned @jpduchesne to #{REPO}#2 (manual)")
+    note.include?("recorded 3 blocked-by edges")
+    note.include?("deleted the `## Subtasks` map")
+    order == [1]
+    checklist = github.comment_edits.fetch(55)
+    checklist.include?("[ ] #{REPO}#2 Ruleset: require codecov/patch — manual: @jpduchesne's step; close it when done")
+    checklist.include?("[!] #{REPO}#4 Integration: Parent — blocked until #{REPO}#2 is resolved")
+
+    Cleanup
+    nil
+  end
+
+  test "a legacy Depends on GitHub will not take as an edge is named in the conversion note; the run does not wait on it" do
+    Given "a legacy plan whose integration depends on an issue under another owner"
+    github = FakeGitHub.new
+    github.refuse_blocked_by("elsewhere/repo#9")
+    github.seed_issue(REPO, 7, title: "Parent", body: <<~BODY)
+      # Parent
+
+      ## Subtasks
+      #{AiFlow::SubtasksSection::APPLIED_MARKER}
+
+      - #{REPO}#1 — Code work
+      - #{REPO}#4 — Integration: Parent
+    BODY
+    github.seed_issue("elsewhere/repo", 9, title: "Far away", body: "")
+    seed_split(github, [
+      sub_issue(1, "Code work", ""),
+      sub_issue(4, "Integration: Parent", "Depends on: #1, elsewhere/repo#9\n"),
+    ])
+
+    When "orchestrating"
+    order, _commands = orchestrate(github)
+
+    Then "the same-repo edge exists, the refused one is reported, and the integration built after the code work"
+    github.blocked_by(REPO, 4).map(&:ref) == ["#{REPO}#1"]
+    note = github.comments.find { |comment| comment.include?("converted") }
+    note.include?("recorded 1 blocked-by edge;")
+    note.include?("⚠️ GitHub refused 1 edge")
+    note.include?("#{REPO}#4 ← elsewhere/repo#9")
+    order == [1, 4]
+
+    Cleanup
+    nil
+  end
+
+  test "an integration edge GitHub refuses is logged; the integration still waits on the rest" do
+    Given "two sub-issues, one of which GitHub will not link as a blocker, and no integration issue"
+    github = FakeGitHub.new
+    github.refuse_blocked_by("#{REPO}#2")
+    github.seed_issue(REPO, 7, title: "Parent", body: "# Parent\n")
+    seed_split(github, [
+      sub_issue(1, "Server API", "Build the API.\n"),
+      sub_issue(2, "Client UI", "Build the UI.\n"),
+    ])
+    log = []
+
+    When "orchestrating"
+    order, _commands = orchestrate(github, log: log)
+
+    Then "the integration is blocked by the linkable sibling only, the refusal is in the job log, and it still built last"
+    integration = T.must(order.last)
+    github.blocked_by(REPO, integration).map(&:number) == [1]
+    log.any? { |line| line.include?("#{REPO}##{integration}: could not record blocked by #{REPO}#2") }
+    order.first(2).sort == [1, 2]
+
+    Cleanup
+    nil
+  end
+
+  test "a legacy plan whose manual step the champion cannot hold is refused, naming the sub-issue — nothing else is converted" do
+    Given "a legacy plan with a (manual) entry and a champion the repo refuses to assign"
+    github = FakeGitHub.new
+    github.refuse_assignee("jpduchesne")
+    github.seed_issue(REPO, 7, title: "Parent", body: <<~BODY)
+      # Parent
+
+      ## Team
+
+      Champion: jpduchesne
+
+      ## Subtasks
+      #{AiFlow::SubtasksSection::APPLIED_MARKER}
+
+      - #{REPO}#1 — Code work
+      - #{REPO}#2 — Ruleset (manual)
+    BODY
+    github.seed_issue(REPO, 1, title: "Code work", body: "")
+    github.seed_issue(REPO, 2, title: "Ruleset", body: "")
+    seed_split(github, [sub_issue(1, "Code work", ""), sub_issue(2, "Ruleset", "Depends on: #1\n")])
+
+    When "orchestrating"
+    error = assert_raises(AiFlow::GitHub::Error) { orchestrate(github) }
+
+    Then "the error names the sub-issue and the champion; no edge was written, the map stays, nothing was dispatched"
+    error.message.include?("#{REPO}#2")
+    error.message.include?("@jpduchesne")
+    github.calls.none? { |kind, *| kind == :add_blocked_by }
+    github.issue(REPO, 7).body.include?(AiFlow::SubtasksSection::APPLIED_MARKER)
+    github.posted_comments.empty?
+
+    Cleanup
+    nil
+  end
+
+  test "a legacy plan with a (manual) entry and no champion is refused with the fix" do
+    Given "a legacy plan whose Team section has no Champion line"
+    github = FakeGitHub.new
+    github.seed_issue(REPO, 7, title: "Parent", body: <<~BODY)
+      # Parent
+
+      ## Subtasks
+      #{AiFlow::SubtasksSection::APPLIED_MARKER}
+
+      - #{REPO}#2 — Ruleset (manual)
+    BODY
+    github.seed_issue(REPO, 2, title: "Ruleset", body: "")
+    seed_split(github, [sub_issue(2, "Ruleset", "")])
+
+    When "orchestrating"
+    error = assert_raises(AiFlow::GitHub::Error) { orchestrate(github) }
+
+    Then "the error names the sub-issue and asks for a Champion line"
+    error.message.include?("#{REPO}#2")
+    error.message.include?("Champion:")
+
+    Cleanup
+    nil
+  end
+
+  test "a legacy (manual) entry already held by someone is left to them" do
+    Given "a legacy plan whose manual sub-issue a contributor assigned to themself"
+    github = FakeGitHub.new
+    github.seed_issue(REPO, 7, title: "Parent", body: <<~BODY)
+      # Parent
+
+      ## Team
+
+      Champion: jpduchesne
+
+      ## Subtasks
+      #{AiFlow::SubtasksSection::APPLIED_MARKER}
+
+      - #{REPO}#2 — Ruleset (manual)
+    BODY
+    github.seed_issue(REPO, 2, title: "Ruleset", body: "", assignees: ["someone"])
+    seed_split(github, [sub_issue(2, "Ruleset", "", assignees: ["someone"])])
+
+    When "orchestrating"
+    orchestrate(github)
+
+    Then "no assignment was made and the step is theirs on the checklist"
+    github.calls.none? { |kind, *| kind == :assign_issue }
+    github.comment_edits.fetch(55).include?("manual: @someone's step")
 
     Cleanup
     nil
@@ -471,11 +658,11 @@ class AiFlow::Commands::BuildSplitTest < Minitest::Test
     Given "two independent sub-issues, one slow to report, and an integration on both"
     github = FakeGitHub.new
     github.seed_issue(REPO, 7, title: "Parent", body: "# Parent\n")
-    github.seed_sub_issues(REPO, 7, [
+    seed_split(github, [
       sub_issue(1, "Server API", "Build the API.\n"),
       sub_issue(2, "Client UI", "Build the UI.\n"),
-      sub_issue(4, "Integration: Parent", "Integrate.\n\nDepends on: #1, #2\n"),
-    ])
+      sub_issue(4, "Integration: Parent", "Integrate.\n"),
+    ], { 4 => [1, 2] })
     sleeper = RecordingSleeper.new
 
     When "orchestrating"
@@ -501,10 +688,10 @@ class AiFlow::Commands::BuildSplitTest < Minitest::Test
     Given "a slow child"
     github = FakeGitHub.new
     github.seed_issue(REPO, 7, title: "Parent", body: "# Parent\n")
-    github.seed_sub_issues(REPO, 7, [
+    seed_split(github, [
       sub_issue(1, "Server API", "Build the API.\n"),
-      sub_issue(4, "Integration: Parent", "Integrate.\n\nDepends on: #1\n"),
-    ])
+      sub_issue(4, "Integration: Parent", "Integrate.\n"),
+    ], { 4 => [1] })
 
     When "orchestrating"
     orchestrate(github, children: Children.new(slow: [1]))
@@ -522,10 +709,10 @@ class AiFlow::Commands::BuildSplitTest < Minitest::Test
     Given "a slow child, whose dispatcher has posted its ⏳ panel by the first poll"
     github = FakeGitHub.new
     github.seed_issue(REPO, 7, title: "Parent", body: "# Parent\n")
-    github.seed_sub_issues(REPO, 7, [
+    seed_split(github, [
       sub_issue(1, "Server API", "Build the API.\n"),
-      sub_issue(4, "Integration: Parent", "Integrate.\n\nDepends on: #1\n"),
-    ])
+      sub_issue(4, "Integration: Parent", "Integrate.\n"),
+    ], { 4 => [1] })
 
     When "orchestrating"
     orchestrate(github, children: Children.new(slow: [1]))
@@ -544,11 +731,11 @@ class AiFlow::Commands::BuildSplitTest < Minitest::Test
     Given "two wave-one children (one slow, one failing) and an integration"
     github = FakeGitHub.new
     github.seed_issue(REPO, 7, title: "Parent", body: "# Parent\n")
-    github.seed_sub_issues(REPO, 7, [
+    seed_split(github, [
       sub_issue(1, "Server API", "Build the API.\n"),
       sub_issue(2, "Client UI", "Build the UI.\n"),
-      sub_issue(4, "Integration: Parent", "Integrate.\n\nDepends on: #1, #2\n"),
-    ])
+      sub_issue(4, "Integration: Parent", "Integrate.\n"),
+    ], { 4 => [1, 2] })
     log = []
 
     When "orchestrating"
@@ -610,12 +797,12 @@ class AiFlow::Commands::BuildSplitTest < Minitest::Test
     Given "a child that fails, a dependent, an independent sibling, and the integration"
     github = FakeGitHub.new
     github.seed_issue(REPO, 7, title: "Parent", body: "# Parent\n")
-    github.seed_sub_issues(REPO, 7, [
+    seed_split(github, [
       sub_issue(1, "Server API", "Build the API.\n"),
       sub_issue(2, "Client", "Build the client.\n"),
-      sub_issue(3, "Wiring", "Wire them.\n\nDepends on: #1\n"),
-      sub_issue(4, "Integration: Parent", "Integrate.\n\nDepends on: #1, #2, #3\n"),
-    ])
+      sub_issue(3, "Wiring", "Wire them.\n"),
+      sub_issue(4, "Integration: Parent", "Integrate.\n"),
+    ], { 3 => [1], 4 => [1, 2, 3] })
 
     When "orchestrating"
     order, _commands = orchestrate(github, children: Children.new(failed_on: [1]))

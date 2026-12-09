@@ -24,6 +24,17 @@ module AiFlow
       "#{(issue_body || "").gsub("\r\n", "\n").rstrip}\n"
     end
 
+    # The plan's champion — the `Champion:` line of the `## Team` section
+    # (the plan template's convention), a GitHub login with or without its
+    # `@`. The human /split assigns a manual step to.
+    #
+    # @param body [String] the plan-issue body
+    # @return [String, nil] the login, nil when the plan names no champion
+    sig { params(body: String).returns(T.nilable(String)) }
+    def champion(body)
+      body[/^\s*(?:[-*]\s+)?(?:\*\*)?Champion(?:\*\*)?:\s*@?([A-Za-z0-9][A-Za-z0-9-]*)/, 1]
+    end
+
     # Resolve a quoted anchor against a body snapshot. Quotes come from the
     # rendered issue (markdown syntax stripped), so matching is tolerant:
     # exact source match first, then a normalized match; the resolved region
