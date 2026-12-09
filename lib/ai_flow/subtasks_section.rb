@@ -41,9 +41,6 @@ module AiFlow
 
     HEADER = "## Subtasks"
     SPEC_MARKER = "<!-- ai-flow:subtasks v1 — edit freely, then comment `/split --apply` -->"
-    # Legacy: the marker of the post-apply linked map that applies wrote
-    # before ai-flow#200. Read only by LegacySubtasks, the converter.
-    APPLIED_MARKER = "<!-- ai-flow:subtasks v1 — applied; a fresh `/split --dry` restages -->"
     ISSUE_REF_PATTERN = %r{[\w.-]+/[\w.-]+#\d+}
 
     # extend self (not module_function): module_function copies methods onto
@@ -131,30 +128,6 @@ module AiFlow
       # The section's own trailing blank line and the one before its header
       # would otherwise meet.
       "#{lines.join("\n").gsub(/\n{3,}/, "\n\n").rstrip}\n"
-    end
-
-    # Legacy: the annotation tokens a linked-map line may carry, in
-    # parentheses after the title (`(adopted)`, `(adopted, manual)`). Read
-    # only by LegacySubtasks, the converter.
-    ANNOTATIONS = T.let(%w[adopted referenced manual].freeze, T::Array[String])
-
-    # Legacy: annotations recorded in a linked map, per sub-issue ref. Read
-    # only by LegacySubtasks, the converter.
-    #
-    # @param body [String] the plan-issue body
-    # @return [Hash{String => Array<String>}] "owner/repo#n" => tokens, e.g. ["adopted", "manual"]
-    sig { params(body: String).returns(T::Hash[String, T::Array[String]]) }
-    def applied_annotations(body)
-      section = section_text(body)
-      return {} if section.nil? || section.include?("```yaml")
-
-      # T.cast: a two-group scan always yields string pairs, but the stdlib
-      # RBI types it as a union that to_h can't accept.
-      pairs = T.cast(
-        section.scan(/^- (#{ISSUE_REF_PATTERN}) — .*\(((?:#{ANNOTATIONS.join("|")})(?:, (?:#{ANNOTATIONS.join("|")}))*)\)\s*$/),
-        T::Array[[String, String]],
-      )
-      pairs.to_h { |ref, tokens| [ref, tokens.split(", ")] }
     end
 
     # @return [String, nil] the section's text, header included

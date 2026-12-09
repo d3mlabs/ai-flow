@@ -13,8 +13,7 @@ module AiFlow
     # Three GitHub facts are the decomposition (ai-flow#200): the sub-issue
     # relationship, the `blocked_by` edge, and the assignee — a sub-issue a
     # human holds is that human's step, never dispatched. No prose in any
-    # body is read for the decomposition; a plan split before that release
-    # is converted once, first thing (LegacySubtasks).
+    # body is read for the decomposition.
     #
     # A child is a `/build` comment this App posts on the sub-issue
     # (ai-flow#115) — `--base=<pr urls>` for the dependency PRs it stacks
@@ -258,12 +257,6 @@ module AiFlow
         parent = @github.issue(@context.owner_repo, @context.number)
         sub_issues = open_sub_issues
         raise GitHub::Error, "no open sub-issues — run /split first" if sub_issues.empty?
-
-        if (note = LegacySubtasks.new(github: @github).convert!(parent, sub_issues))
-          @log.call(note)
-          # Assignees changed under the conversion; read the native facts fresh.
-          sub_issues = open_sub_issues
-        end
 
         sub_issues = ensure_integration_sub_issue(parent, sub_issues)
         progress = undrivable_progress(sub_issues)
