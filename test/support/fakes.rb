@@ -44,15 +44,76 @@ class FakeGitHub < AiFlow::GitHub
     @owner_repos = {}
   end
 
-  def seed_issue(owner_repo, number, title:, body:, state: "open", author: "jpduchesne")
+  def seed_issue(owner_repo, number, title:, body:, state: "open", author: "jpduchesne", assignees: [])
     @issues[[owner_repo, number]] = AiFlow::GitHub::Issue.new(
-      number: number, title: title, body: body, author: author,
+      number: number, title: title, body: body, author: author, assignees: assignees,
       html_url: "https://github.com/#{owner_repo}/issues/#{number}", state: state, repo: owner_repo,
     )
   end
 
   def seed_sub_issues(owner_repo, number, subs)
     @sub_issues[[owner_repo, number]] = subs
+  end
+
+  # Native dependency edges: `blockers` are Issues (seeded or not) that
+  # block `owner_repo#number`.
+  def seed_blocked_by(owner_repo, number, blockers)
+    blocked_by_edges[[owner_repo, number]] = blockers
+  end
+
+  def blocked_by(owner_repo, number)
+    @calls << [:blocked_by, owner_repo, number]
+    blocked_by_edges.fetch([owner_repo, number], []).map(&:dup)
+  end
+
+  # The blocking issue must exist in the fake (seeded, created through it,
+  # or listed as someone's sub-issue) — the real endpoint resolves it by
+  # id the same way.
+  def add_blocked_by(owner_repo, number, blocking_repo:, blocking_number:)
+    @calls << [:add_blocked_by, owner_repo, number, "#{blocking_repo}##{blocking_number}"]
+    blocking = @issues[[blocking_repo, blocking_number]] ||
+      @sub_issues.values.flatten.find { |sub| sub.repo == blocking_repo && sub.number == blocking_number }
+    raise AiFlow::GitHub::Error, "gh api repos/#{blocking_repo}/issues/#{blocking_number} failed: HTTP 404" unless blocking
+    if (@unlinkable_blockers || []).include?("#{blocking_repo}##{blocking_number}")
+      raise AiFlow::GitHub::Error, "gh api repos/#{owner_repo}/issues/#{number}/dependencies/blocked_by failed: HTTP 422"
+    end
+
+    (blocked_by_edges[[owner_repo, number]] ||= []) << blocking
+  end
+
+  # Blockers GitHub refuses to link (another owner's issue, one the App
+  # cannot read); tests opt specific refs into that.
+  def refuse_blocked_by(ref)
+    @unlinkable_blockers ||= []
+    @unlinkable_blockers << ref
+  end
+
+  # @return [Hash{Array(String, Integer) => Array<AiFlow::GitHub::Issue>}]
+  def blocked_by_edges
+    @blocked_by_edges ||= {}
+  end
+
+  # Logins the repo refuses to assign (an App bot, a user without access);
+  # the real API answers 422 for those.
+  def refuse_assignee(login)
+    @unassignable ||= []
+    @unassignable << login
+  end
+
+  def assign_issue(owner_repo, number, assignees:)
+    @calls << [:assign_issue, owner_repo, number, assignees]
+    refused = assignees & (@unassignable || [])
+    unless refused.empty?
+      raise AiFlow::GitHub::Error,
+        "gh api repos/#{owner_repo}/issues/#{number}/assignees failed: Validation Failed (HTTP 422)"
+    end
+
+    issue = @issues.fetch([owner_repo, number])
+    issue.assignees = (issue.assignees + assignees).uniq
+    # Sub-issue listings carry their own objects; keep them in step.
+    @sub_issues.each_value do |subs|
+      subs.each { |sub| sub.assignees = issue.assignees if sub.repo == owner_repo && sub.number == number }
+    end
   end
 
   def issue(owner_repo, number)

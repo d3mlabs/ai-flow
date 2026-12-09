@@ -120,7 +120,7 @@ artifact.
 | Invocation | What runs |
 |---|---|
 | `/split --dry` | One agent pass proposes the full subtask set, then a guarded PATCH stages it as a fenced-yaml `## Subtasks` section in the plan body — human-editable escrow. Nothing is created. The panel lists each entry with its 0-based index (the `depends_on` key), its edges (`→ after [0], [2]`), and for an `existing:` ref what `--apply` will do: `will adopt … (parentless)` — a reparent — `will link … (owned by owner/repo#n)`, `kept … (already a sub-issue of this plan)`, or `will adopt? … (parent unreadable)` when the App cannot see the child's repo. |
-| `/split --apply` | **No agent call.** Parses the `## Subtasks` section as it exists at apply time and reconciles sub-issues against it. Human edits between the phases are honored as intent. Re-running is idempotent. |
+| `/split --apply` | **No agent call.** Parses the `## Subtasks` section as it exists at apply time and reconciles sub-issues against it: creates, adopts, keeps, closes stale; records each `depends_on` as a native *blocked by* edge; assigns each `manual:` entry to the plan's champion; then deletes the section. Human edits between the phases are honored as intent. Re-running is idempotent. |
 | `/split` (bare) | Both phases in one run. |
 | `/split <instruction>` | The instruction feeds the propose phase (with `--dry` or bare). |
 
@@ -139,9 +139,12 @@ into a subset; deterministic Ruby enforces reality at apply time:
   result panel warns: install the App there and re-run `/split` to move it.
   Never a silent reroute.
 
-Dependencies always render fully qualified — `Depends on: owner/repo#n` —
-one format, no branching (GitHub autolinks it everywhere and shortens the
-same-repo form visually).
+Dependencies are GitHub's native issue dependencies: at apply, each
+`depends_on` becomes a *blocked by* edge on the dependent sub-issue
+(rendered on the issue, searchable with `is:blocked`). An edge GitHub
+refuses — the blocking issue is not readable by the App, or lives under
+another owner — is a panel warning: the dependent exists, `/build --split`
+just will not wait on that blocker.
 
 ### The `## Subtasks` section (v1)
 
@@ -176,8 +179,8 @@ same-repo form visually).
   subtask" (the old one closes as stale, a new one is created). Because
   matching sub-issues are kept untouched, context added directly to a
   sub-issue survives later reconciliations.
-- `depends_on` holds 0-based entry indices within the section; rendered as
-  qualified `Depends on:` lines only at apply time, once numbers exist.
+- `depends_on` holds 0-based entry indices within the section; recorded as
+  *blocked by* edges only at apply time, once numbers exist.
 - `existing: owner/repo#n` marks a subtask already tracked by an open
   issue — set by the agent, the human, or promoted from a
   `# possible match:` comment (Ruby-added suggestions from a per-title
@@ -185,30 +188,37 @@ same-repo form visually).
 - `manual: true` marks a human step the plan still depends on — a
   repository ruleset or setting, a permission grant, an App install, a
   secret. It is a real subtask (dependents wait on it) that no agent is
-  dispatched at: `/build --split` lists it as a human's and holds its
-  dependents until the human does it and closes the issue. The agent sets
-  it when the plan describes the step as a human action; the human can add
-  or drop it in the staged yaml. `--dry` labels such entries
-  `— manual (a human step; /build --split will not dispatch it)`.
+  dispatched at. At apply it is **assigned to the plan's champion** (the
+  `Champion:` line under `## Team`): the assignee is what records that a
+  step is a human's — it is the one thing the sub-issues panel renders per
+  row, and `/build --split` holds any sub-issue a human holds until they
+  close it. Agent steps stay unassigned. An entry whose issue already has
+  an assignee is left to them. The agent sets `manual:` when the plan
+  describes the step as a human action; the human can add or drop it in
+  the staged yaml. `--dry` labels such entries
+  `— manual (a human step; /build --split will not dispatch it)`; the
+  apply panel says `— manual, assigned to @champion`.
 - The HTML comment carries the format version.
 
 Created sub-issues get a thin templated body: a `Part of owner/repo#n.`
 line (human-facing decoration — `/build` trusts the native parent
-relationship, not prose), plus the `Depends on:` / `Intended repo:` lines
-when applicable, and for a manual entry a `Manual: a human does this
-step, not /build — close it when done.` line.
+relationship, not prose), plus the `Intended repo:` line for a fallback.
 
 At apply, an `existing:` entry is never created: a **parentless** issue is
 *adopted* as a native sub-issue of the plan; one already owned by another
-parent is *referenced* in the map without adoption (GitHub allows one
-parent per issue).
+parent is *referenced* — it is not reparented, gets no assignee and no
+edge of its own, and gates its dependents only through their *blocked by*
+edges (GitHub allows one parent per issue).
 
 **Canonicity transfers at apply.** Before apply, the yaml spec is
-canonical. At apply, canonicity moves to the sub-issues and the section is
-rewritten into a linked map (`- owner/repo#12 — <title>`, with
-`(adopted)`/`(referenced)`/`(manual)` annotations, comma-joined when an
-entry carries several: `(adopted, manual)`). The section is never a spec future
-runs must keep synced — re-splitting later means a fresh `--dry`.
+canonical. At apply, the spec becomes three GitHub facts — the native
+sub-issue relationship, the *blocked by* edge, the assignee of a manual
+step — and the section is **deleted**. Nothing in the plan body records
+the decomposition after that, so nothing in it can go stale when a
+sub-issue is added, closed or re-assigned by hand: the sub-issues panel is
+the record, and `dev plan pull` renders it into the local file. The apply
+panel is the one place the dispositions (created / adopted / referenced /
+kept / closed) are written out. Re-splitting later means a fresh `--dry`.
 
 ### /split refusals, verbatim
 
@@ -217,6 +227,13 @@ runs must keep synced — re-splitting later means a fresh `--dry`.
 > no staged `## Subtasks` spec found — run `/split --dry` first.
 
 > the `## Subtasks` spec is not valid yaml (…) — fix it or re-run `/split --dry`.
+
+> "Ruleset" is a manual step, and a manual step is assigned to the plan's champion — this plan names none. Add a `Champion:` line under `## Team` and re-run `/split --apply`.
+
+> owner/repo#12 ("Ruleset") is a manual step and @champion cannot be assigned to it (…) — grant @champion access to owner/repo and re-run `/split --apply`; until then /build --split would treat it as an agent's step
+
+(The last one fails after the sub-issue exists: a re-run keeps it by title
+and assigns it once the grant is in place.)
 
 (A malformed hand-edit fails `--apply` loudly by design — the desired
 failure mode for an executable artifact.)
@@ -321,9 +338,11 @@ human replying after the bot reopens it, like any unresolved thread.
 ## /build --split
 
 Orchestrates `/build` across the plan's open sub-issues: topological waves
-over their `Depends on:` lines, a final integration sub-issue ensured
-(created if the split didn't), and a live per-wave checklist edited in
-place — one comment for the whole orchestration.
+over their native *blocked by* edges, a final integration sub-issue ensured
+(created if the split didn't, blocked by every other), and a live per-wave
+checklist edited in place — one comment for the whole orchestration. It
+reads three GitHub facts and no prose: the sub-issue relationship, the
+*blocked by* edge, and the assignee.
 
 ### Fan-out: one `/build` run per sub-issue
 
@@ -399,23 +418,35 @@ planning checkout), stacked on every sibling head.
 
 Nodes the orchestrator does not drive are listed under the waves with the
 reason, and their dependents are reported blocked until those issues
-close. No silent skips. Three kinds:
+close. No silent skips. Two kinds:
 
 - **Intended-repo fallbacks**: sub-issues whose body carries
   `Intended repo:` (created on the parent's repo because the App wasn't
   installed where the work must land). `[!]`.
-- **Referenced external issues** (`(referenced)` in the applied
-  `## Subtasks` map): owned by another parent. `[!]`. An adopted issue
-  (`(adopted)`) is this plan's — reparented at apply — and is built like a
-  created sub-issue.
-- **Manual steps** (`(manual)` in the applied map): a human's by design,
-  not a failure — shown as an open checkbox, `[ ] … — manual: a human does
-  this step; close it when done`. The run leaves the sub-issue open; once
-  the human closes it, it drops out of the open set and the next
-  `/build --split` builds its dependents.
+- **Human-held steps**: a sub-issue with an assignee — the champion `/split`
+  put there for a `manual:` entry, or a human who assigned themself a
+  shard (which makes it theirs; the orchestrator never dispatches an agent
+  onto a shard someone is working). A human's by design, not a failure —
+  shown as an open checkbox, `[ ] … — manual: @login's step; close it when
+  done`. The run leaves the sub-issue open; once the human closes it, it
+  drops out of the open set and the next `/build --split` builds its
+  dependents.
 
-A dependency on an issue outside the sub-issue set blocks the dependent
-while that issue is open; a closed one is satisfied.
+An adopted issue is this plan's — reparented at apply — and is built like
+a created sub-issue. An issue another plan owns is never a sub-issue here;
+it appears only as a blocker, read off the edge: open, it blocks its
+dependents; closed, it is satisfied.
+
+**Plans split before the native record** (a `## Subtasks` linked map in the
+body, `Depends on:` lines on the sub-issues, manual steps unassigned) are
+converted on the first `/build --split` that touches them, before anything
+else: each `(manual)` entry is assigned to the champion, each `Depends on:`
+becomes a *blocked by* edge, the map is deleted, and one comment on the
+plan names what was converted. The run then proceeds on the native facts.
+It refuses, naming the sub-issue, when a `(manual)` entry cannot be
+assigned (no `Champion:` line, or the champion has no access to its repo)
+— read natively, an unassigned manual step would be an agent's. A fresh
+`/split --dry` + `--apply` converts such a plan too.
 
 ### Stacked PRs
 

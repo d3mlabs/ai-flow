@@ -61,17 +61,20 @@ stateDiagram-v2
    reviewed and what runs. Bare `/split` does both in one shot when staging
    review isn't needed. At apply, canonicity transfers to the sub-issues
    (created with thin `Part of owner/repo#n.` bodies — add bespoke context
-   directly on a sub-issue, it survives later reconciliations) and the
-   section becomes a linked map.
+   directly on a sub-issue, it survives later reconciliations), each
+   `depends_on` becomes a native *blocked by* edge, each `manual:` entry is
+   assigned to the plan's champion, and the section is deleted. The
+   sub-issues panel is the record from here on; `dev plan pull` renders it
+   into the local file as a read-only section.
 5. **Build.** Either `/build` on the plan for one whole-plan PR (the
    simple-plan path stays first-class — splitting is a scoping choice for
    blast radius and reviewability, never an obligation), `/build` on
    individual sub-issues (the prompt reconstructs the subtask's scope: the
    parent plan body rides along and sibling titles are fenced out of
    scope), or `/build --split` on the parent to orchestrate all of them in
-   dependency waves with a live checklist. Nodes the orchestrator cannot
-   drive (intended-repo fallbacks, adopted/referenced external issues) are
-   skipped with warnings and their dependents reported blocked.
+   dependency waves with a live checklist. Nodes the orchestrator does not
+   drive (intended-repo fallbacks, human-held steps) are listed with their
+   reason and their dependents reported blocked.
 6. **Iterate.** On each PR, review feedback accumulates as threads and
    comments; `/build` on the PR sweeps and addresses it, replying in each
    thread with its disposition and the commit link. Humans resolve threads
@@ -86,14 +89,28 @@ Everything ai-flow reads from or writes into issue bodies, in one place:
 | Convention | Where | Written by | Read by |
 |---|---|---|---|
 | `Target repos: owner/a, owner/b` | plan body | human (or `dev plan new --org` scaffold) | `/split` (narrows the repo menu), `/build` on an issue (every entry gets a checkout and, when changed, a PR; the first is the primary — working directory, learning capture, the `Closes` PR) |
-| `## Subtasks` + fenced yaml spec | plan body | `/split --dry` | human (edit freely), `/split --apply` (executes it), `/build` (refuses while staged) |
-| `## Subtasks` linked map | plan body | `/split` at apply | humans; `/build --split` (adopted/referenced annotations mark undrivable nodes) |
+| `Champion: login` (under `## Team`) | plan body | human (plan template) | `/split --apply` (the assignee of a `manual:` entry) |
+| `## Subtasks` + fenced yaml spec | plan body | `/split --dry` | human (edit freely), `/split --apply` (executes it, then deletes the section), `/build` (refuses while staged) |
 | `existing: owner/repo#n` | spec entry | agent or human | `/split --apply` (adopt parentless / reference parented, never create) |
 | `# possible match: owner/repo#n "title"` | spec entry | `/split --dry` (deterministic title search) | human — promote into `existing:` or delete |
+| `manual: true` | spec entry | agent or human | `/split --apply` (assigns the champion) |
 | `Part of owner/repo#n.` | sub-issue body | `/split` at apply (thin templated body) | humans — decoration only; `/build` locates the parent via the native sub-issue relationship, not prose |
-| `Depends on: owner/repo#n, …` | sub-issue body | `/split` at apply (always fully qualified) | `/build --split` (wave ordering; open external deps block dependents) |
 | `Intended repo: owner/repo` | sub-issue body | `/split` fallback (App not installed on the target) | `/build --split` (skips the node), humans (install the App there, re-run `/split`) |
 | `<!-- ai-flow:build #n -->` | PR body | `/build` | Projects automation, humans |
+
+After apply, the decomposition is not in any body. It is three GitHub
+facts, read at run time and rendered where needed:
+
+| Fact | Written by | Read by |
+|---|---|---|
+| Sub-issue relationship | `/split --apply` (create, adopt) | `/build` (the parent is the spec), `/build --split` (the set to drive), `dev plan pull` (the render) |
+| *Blocked by* edge | `/split --apply` (one per `depends_on`), `/build --split` (the integration issue's) | `/build --split` (wave ordering; an open out-of-set blocker holds its dependents), `dev plan pull` |
+| Assignee | `/split --apply` (the champion, for `manual:`), humans | `/build --split` (a held sub-issue is a human's step), the sub-issues panel, `dev plan pull` |
+
+Plans split before this model — a `## Subtasks` linked map in the body,
+`Depends on:` lines on the sub-issues — are converted once by the first
+`/build --split` that touches them (see the command's reference). The
+converter is the only reader of the old shape.
 
 ## Where commands run — adoption vs. routing
 

@@ -15,15 +15,17 @@ module AiFlow
     # apply time and reconciles sub-issues against it — create missing
     # (routed per subtask to its repo), adopt or reference `existing:`
     # issues, close stale, keep matching (title is the reconciliation key).
-    # Bare /split does both phases in one run. At apply, canonicity
-    # transfers to the created sub-issues and the section is rewritten into
-    # a linked map.
+    # Bare /split does both phases in one run. At apply, the spec becomes
+    # three GitHub facts — the native sub-issue relationship, a `blocked_by`
+    # edge per `depends_on`, the champion assigned to each `manual:` entry —
+    # and the section is deleted: the sub-issues panel is the record from
+    # here on (ai-flow#200).
     #
     # Sub-issues are thin tracking shards of the plan — the parent plan body
     # is the spec, so the staged entries carry no bodies (titles must be
     # self-explanatory) and created sub-issues get a templated body: a
-    # human-facing `Part of owner/repo#n.` line plus the `Depends on:` /
-    # `Intended repo:` conventions. /build reconstructs a sub-issue's scope
+    # human-facing `Part of owner/repo#n.` line plus, for a fallback, the
+    # `Intended repo:` convention. /build reconstructs a sub-issue's scope
     # from the parent plan via the native parent relationship.
     class Split
       extend T::Sig
@@ -50,29 +52,29 @@ module AiFlow
           include Disposition
         end
 
-        # A sub-issue was created this run; only these carry the templated
-        # body (the annotate_dependencies rewrite builds on it).
+        # A sub-issue was created this run.
         class Created
-          extend T::Sig
           include Disposition
-
-          sig { returns(String) }
-          attr_reader :body
-
-          # @param body [String]
-          sig { params(body: String).void }
-          def initialize(body:)
-            @body = body
-          end
         end
       end
 
       # Where a staged entry resolved to: an issue plus its disposition.
+      # `assigned_to` is the champion, when apply assigned a manual entry
+      # this run (the panel says so; nothing else does).
       class IssueRef < T::Struct
+        extend T::Sig
+
         const :repo, String
         const :number, Integer
         const :url, String
         const :disposition, Disposition
+        prop :assigned_to, T.nilable(String), default: nil
+
+        # @return [String] "owner/repo#n"
+        sig { returns(String) }
+        def ref
+          "#{repo}##{number}"
+        end
       end
 
       # The reconciliation report /split renders as its panel: rows grouped
@@ -286,7 +288,7 @@ module AiFlow
 
           #{segment.instruction.empty? ? "" : "Additional instruction: #{segment.instruction}"}
 
-          Propose the FULL desired set of subtasks (not a delta): well-isolated, independently buildable where possible. Do NOT write subtask bodies — the parent plan is the spec, and sub-issues are thin tracking shards of it, so each title must be self-explanatory about its scope and at most #{GitHub::Title::LIMIT} characters (it becomes the PR title). Route each subtask to the repository its work lands in ("repo"). When a subtask depends on another, reference it by its 0-based index in your list. Reuse the exact title of any existing sub-issue that should stay — titles are the reconciliation key. If integration work across subtasks is needed, include a final integration subtask depending on the others. A step the plan describes as a human action rather than code — a repository ruleset or setting, a permission grant, an App installation, a secret — is still a subtask (dependents wait on it) but carries "manual": true: no agent is dispatched at it; a human does it and closes the issue.
+          Propose the FULL desired set of subtasks (not a delta): well-isolated, independently buildable where possible. Do NOT write subtask bodies — the parent plan is the spec, and sub-issues are thin tracking shards of it, so each title must be self-explanatory about its scope and at most #{GitHub::Title::LIMIT} characters (it becomes the PR title). Route each subtask to the repository its work lands in ("repo"). When a subtask depends on another, reference it by its 0-based index in your list. Reuse the exact title of any existing sub-issue that should stay — titles are the reconciliation key. If integration work across subtasks is needed, include a final integration subtask depending on the others. A step the plan describes as a human action rather than code — a repository ruleset or setting, a permission grant, an App installation, a secret — is still a subtask (dependents wait on it) but carries "manual": true: it is assigned to the plan's champion, no agent is dispatched at it; the human does it and closes the issue.
 
           OUTPUT FORMAT — exactly one JSON array, no other text ("depends_on", "existing" and "manual" are optional):
           [{"title": "…", "repo": "owner/repo", "depends_on": [0, 2], "existing": "owner/repo#12", "manual": false}, …]
@@ -468,15 +470,32 @@ module AiFlow
       end
       def apply(parent, entries, existing)
         snapshot = PlanBody.from_issue_body(parent.body)
+        champion = champion_for(parent, entries)
         report = Report.new
         refs = entries.each_with_index.to_h do |entry, index|
           [index, resolve_entry(entry, existing, report)]
         end
 
-        annotate_dependencies(entries, refs)
+        assign_manual_entries(entries, refs, existing, champion)
+        record_edges(entries, refs, report)
         close_stale(entries, existing, refs, report)
-        rewrite_section(snapshot, entries, refs)
+        delete_section(snapshot)
         report
+      end
+
+      # The human a `manual:` entry is assigned to — the plan's champion.
+      # Resolved before anything is created: a spec with a manual entry and
+      # a plan without a champion is a refusal, not a half-applied split.
+      #
+      # @return [String, nil] the champion's login; nil when no entry needs one
+      sig { params(parent: GitHub::Issue, entries: T::Array[SubtasksSection::Entry]).returns(T.nilable(String)) }
+      def champion_for(parent, entries)
+        manual = entries.find(&:manual)
+        return nil unless manual
+
+        PlanBody.champion(parent.body) or raise SubtasksSection::Error,
+          "#{manual.title.inspect} is a manual step, and a manual step is assigned to the plan's champion — " \
+          "this plan names none. Add a `Champion:` line under `## Team` and re-run `/split --apply`."
       end
 
       # @return [IssueRef] where the entry resolved to
@@ -500,7 +519,8 @@ module AiFlow
 
       # A parentless `existing:` issue is adopted as a native sub-issue; one
       # already owned by another parent (GitHub allows one parent per issue)
-      # is referenced in the linked map without adoption.
+      # is referenced: reported on the panel, never reparented, and it gates
+      # its dependents only through their blocked_by edges.
       #
       # @return [IssueRef] the ref with its disposition
       sig { params(entry: SubtasksSection::Entry, existing: T::Array[GitHub::Issue]).returns(IssueRef) }
@@ -538,7 +558,6 @@ module AiFlow
       def create_sub_issue(entry, report)
         target = entry.repo
         body = "Part of #{@context.owner_repo}##{@context.number}.\n"
-        body = "#{body}\n#{SubtasksSection::MANUAL_LINE}\n" if entry.manual
         unless installed_repos.include?(target)
           report.warnings << "#{target} has no ai-flow App installation — created #{entry.title.inspect} " \
                              "on #{@context.owner_repo} instead (`Intended repo: #{target}`); " \
@@ -556,34 +575,83 @@ module AiFlow
         issue = data.fetch("createIssue").fetch("issue")
         IssueRef.new(
           repo: target, number: issue.fetch("number"), url: issue.fetch("url"),
-          disposition: Disposition::Created.new(body: body),
+          disposition: Disposition::Created.new,
         )
       end
 
-      # Second pass, once every index has a number: dependencies always
-      # render fully qualified (`Depends on: owner/repo#n`) — GitHub
-      # autolinks the full form everywhere and shortens it visually for
-      # same-repo, so one format, no branching. Only issues created this run
-      # are annotated; adopted/kept bodies are not ours to rewrite.
+      # A manual entry is the champion's: assigned on every issue that is
+      # this plan's (created, adopted, kept) and not already held by someone
+      # — a human who took a step keeps it. A referenced issue is another
+      # plan's; its assignees are not ours to set. Additive and idempotent,
+      # so a re-run after a failed grant converges.
       #
       # @return [void]
       sig do
-        params(entries: T::Array[SubtasksSection::Entry], refs: T::Hash[Integer, IssueRef]).void
+        params(
+          entries: T::Array[SubtasksSection::Entry],
+          refs: T::Hash[Integer, IssueRef],
+          existing: T::Array[GitHub::Issue],
+          champion: T.nilable(String),
+        ).void
       end
-      def annotate_dependencies(entries, refs)
+      def assign_manual_entries(entries, refs, existing, champion)
+        return unless champion
+
         entries.each_with_index do |entry, index|
           ref = refs.fetch(index)
-          disposition = ref.disposition
-          next unless disposition.is_a?(Disposition::Created)
+          next unless entry.manual
+          next if ref.disposition.is_a?(Disposition::Referenced)
+          next if held?(ref, existing)
+
+          begin
+            @github.assign_issue(ref.repo, ref.number, assignees: [champion])
+          rescue GitHub::Error => e
+            raise GitHub::Error,
+              "#{ref.ref} (#{entry.title.inspect}) is a manual step and @#{champion} cannot be assigned to it " \
+              "(#{e.message}) — grant @#{champion} access to #{ref.repo} and re-run `/split --apply`; " \
+              "until then /build --split would treat it as an agent's step"
+          end
+          ref.assigned_to = champion
+        end
+      end
+
+      # @return [Boolean] whether the issue already has a human assignee
+      sig { params(ref: IssueRef, existing: T::Array[GitHub::Issue]).returns(T::Boolean) }
+      def held?(ref, existing)
+        return false if ref.disposition.is_a?(Disposition::Created)
+
+        issue = existing.find { |candidate| candidate.repo == ref.repo && candidate.number == ref.number } ||
+          @github.issue(ref.repo, ref.number)
+        issue.assigned?
+      end
+
+      # Second pass, once every index has a number: each `depends_on` becomes
+      # a native `blocked_by` edge on the dependent — the record /build
+      # --split orders waves from. Edges already present on a kept or
+      # adopted issue are not re-added; a referenced issue is another plan's
+      # and gets none. An edge GitHub refuses (the blocker is unreadable by
+      # the App, or under another owner) is a panel warning: the dependent
+      # exists, the orchestrator just will not wait on that blocker.
+      #
+      # @return [void]
+      sig do
+        params(entries: T::Array[SubtasksSection::Entry], refs: T::Hash[Integer, IssueRef], report: Report).void
+      end
+      def record_edges(entries, refs, report)
+        entries.each_with_index do |entry, index|
+          ref = refs.fetch(index)
+          next if ref.disposition.is_a?(Disposition::Referenced)
 
           dependencies = entry.depends_on.filter_map { |dep_index| refs[dep_index] }
           next if dependencies.empty?
 
-          depends_line = "Depends on: #{dependencies.map { |dep| "#{dep.repo}##{dep.number}" }.join(", ")}"
-          @github.update_issue_body(
-            ref.repo, ref.number,
-            body: "#{disposition.body.rstrip}\n\n#{depends_line}\n",
-          )
+          present = ref.disposition.is_a?(Disposition::Created) ? [] : @github.blocked_by(ref.repo, ref.number).map(&:ref)
+          dependencies.reject { |dep| present.include?(dep.ref) }.each do |dep|
+            @github.add_blocked_by(ref.repo, ref.number, blocking_repo: dep.repo, blocking_number: dep.number)
+          rescue GitHub::Error => e
+            report.warnings << "could not record #{ref.ref} as blocked by #{dep.ref} (#{e.message}) — " \
+                               "/build --split will not wait on it; add the dependency by hand once the App can read it."
+          end
         end
       end
 
@@ -614,42 +682,14 @@ module AiFlow
         report.closed.concat(stale)
       end
 
-      # Canonicity transfer: the spec section becomes the linked map, so the
-      # sub-issues are the single source of truth from here on.
+      # Canonicity transfer: the spec is spent, the sub-issues (relationship,
+      # edges, assignees) are the record from here on, and the body holds
+      # nothing about the decomposition that could go stale.
       #
       # @return [void]
-      sig do
-        params(
-          snapshot: String,
-          entries: T::Array[SubtasksSection::Entry],
-          refs: T::Hash[Integer, IssueRef],
-        ).void
-      end
-      def rewrite_section(snapshot, entries, refs)
-        lines = entries.each_with_index.map do |entry, index|
-          ref = refs.fetch(index)
-          "#{ref.repo}##{ref.number} — #{entry.title}#{map_annotation(entry, ref.disposition)}"
-        end
-        guarded_patch(snapshot, SubtasksSection.replace(snapshot, SubtasksSection.render_applied(lines)))
-      end
-
-      # The linked map annotates what /build --split must know to skip a
-      # node: the external-issue dispositions, and `manual` for a human step
-      # (`SubtasksSection::ANNOTATIONS`). Tokens are comma-joined in one
-      # parenthesis so an adopted manual entry reads `(adopted, manual)`.
-      #
-      # @return [String] "" or " (token[, token])"
-      sig { params(entry: SubtasksSection::Entry, disposition: Disposition).returns(String) }
-      def map_annotation(entry, disposition)
-        tokens =
-          case disposition
-          when Disposition::Adopted then ["adopted"]
-          when Disposition::Referenced then ["referenced"]
-          when Disposition::Kept, Disposition::Created then []
-          else T.absurd(disposition)
-          end
-        tokens << "manual" if entry.manual
-        tokens.empty? ? "" : " (#{tokens.join(", ")})"
+      sig { params(snapshot: String).void }
+      def delete_section(snapshot)
+        guarded_patch(snapshot, SubtasksSection.remove(snapshot))
       end
 
       # ---- Result panels ----
@@ -666,12 +706,26 @@ module AiFlow
         lines = ["✅ **/split** — applied the subtask spec (#{counts})"]
         sections.each do |label, rows|
           rows.each do |row|
-            lines << "- #{label} [#{row.ref.repo}##{row.ref.number} #{row.entry.title}](#{row.ref.url})"
+            lines << "- #{label} [#{row.ref.ref} #{row.entry.title}](#{row.ref.url})#{manual_suffix(row)}"
           end
         end
         report.closed.each { |issue| lines << "- closed #{issue.repo}##{issue.number} #{issue.title} (stale)" }
         report.warnings.each { |warning| lines << "\n⚠️ #{warning}" }
         lines.join("\n")
+      end
+
+      # What the panel says about a manual entry: who holds it now. The
+      # assignee is the record; this is the one place the word "manual"
+      # still appears after apply.
+      #
+      # @return [String] "" for an agent's entry
+      sig { params(row: Report::Row).returns(String) }
+      def manual_suffix(row)
+        return "" unless row.entry.manual
+        return " — manual, assigned to @#{row.ref.assigned_to}" if row.ref.assigned_to
+        return " — manual (another plan's issue; assign it there)" if row.ref.disposition.is_a?(Disposition::Referenced)
+
+        " — manual, already held"
       end
 
       # The dry panel is the review surface before the one mutation --apply

@@ -23,7 +23,7 @@ flowchart LR
     end
 
     subgraph githubZone [GitHub — canonical state + event plumbing]
-        issue["Issue = canonical plan<br/>(sub-issues, Depends on:)"]
+        issue["Issue = canonical plan<br/>(sub-issues, blocked-by edges, assignees)"]
         comments["Comments<br/>/ask /edit /split /build"]
         pr["PRs (Closes owner/repo#n)"]
         actions["Actions: reusable workflow<br/>ai-commands.yml"]
@@ -182,9 +182,10 @@ flowchart TD
     disp --> buildCmd["Commands::Build"]
     disp --> buildSplitCmd["Commands::BuildSplit<br/>(fans each wave out as child /build comments)"]
 
-    splitCmd --> subtasksSection["SubtasksSection<br/>(## Subtasks spec/map<br/>parser + writer)"]
+    splitCmd --> subtasksSection["SubtasksSection<br/>(## Subtasks staged spec<br/>parser + writer)"]
     buildCmd --> subtasksSection
-    buildSplitCmd --> subtasksSection
+    buildSplitCmd --> legacySubtasks["LegacySubtasks<br/>(one-time converter of<br/>pre-native plans)"]
+    legacySubtasks --> subtasksSection
     batchCmd --> planBody["PlanBody<br/>(body normalization, quote anchors)"]
     batchCmd --> richDiff["RichDiff<br/>(collapsed Word diff + Source diff,<br/>text-fragment backlink)"]
     batchCmd --> resultWriter["ResultWriter<br/>(per-segment panels interleave<br/>under their quotes; batch diff<br/>appends under a --- rule)"]
@@ -279,13 +280,15 @@ rides along as `<<<PARENT PLAN>>>`, and the sibling subtask titles are
 listed as explicitly out of scope.
 
 `/build --split` wraps this: it reads the parent's native sub-issues,
-topologically sorts them by their `Depends on: owner/repo#n` lines into
-waves, fans each wave out, ensures a final integration sub-issue exists,
-and reports a live per-wave checklist edited in place. Nodes it cannot
-drive — intended-repo fallbacks and adopted/referenced external issues
-(read from the applied `## Subtasks` map) — are skipped with explicit
-warnings, and their dependents (including anything depending on an open
-issue outside the set) are reported blocked.
+topologically sorts them by their native *blocked by* edges into waves,
+fans each wave out, ensures a final integration sub-issue exists, and
+reports a live per-wave checklist edited in place. It reads no prose for
+the decomposition: the sub-issue relationship, the edge and the assignee
+are the record (ai-flow#200). Nodes it does not drive — intended-repo
+fallbacks and human-held steps (a sub-issue with an assignee) — are listed
+with their reason, and their dependents (including anything blocked by an
+open issue outside the set) are reported blocked. A plan split before the
+native record is converted once, first thing, by `LegacySubtasks`.
 
 The fan-out (ai-flow#115) is comment-driven, so it reuses the whole
 dispatch path and needs nothing from adopters beyond a runner for the

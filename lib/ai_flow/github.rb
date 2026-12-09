@@ -82,11 +82,28 @@ module AiFlow
       # provenance gate's input when a body is ingested without a human
       # pointing a command at it (parent plans, origin replays).
       const :author, String, default: ""
+      # Assignee logins. GitHub assigns only user accounts with repository
+      # access — never an App's bot identity — so an assignee is a human,
+      # and on a sub-issue of a split plan it means the step is theirs
+      # (/build --split holds it). A prop: the fake mutates it on assign.
+      prop :assignees, T::Array[String], default: []
 
       # @return [Boolean] whether the issue is open
       sig { returns(T::Boolean) }
       def open?
         state == "open"
+      end
+
+      # @return [Boolean] whether a human holds the issue
+      sig { returns(T::Boolean) }
+      def assigned?
+        !assignees.empty?
+      end
+
+      # @return [String] "owner/repo#n" — the issue's qualified reference
+      sig { returns(String) }
+      def ref
+        "#{repo}##{number}"
       end
     end
 
@@ -527,6 +544,38 @@ module AiFlow
       api_list("repos/#{owner_repo}/issues/#{number}/sub_issues").map { |data| to_issue(data) }
     end
 
+    # The issues this one is blocked by — GitHub's native dependency edge,
+    # what /split --apply writes for a `depends_on` and /build --split
+    # orders waves from.
+    #
+    # @return [Array<Issue>] the blocking issues
+    sig { params(owner_repo: String, number: Integer).returns(T::Array[Issue]) }
+    def blocked_by(owner_repo, number)
+      api_list("repos/#{owner_repo}/issues/#{number}/dependencies/blocked_by").map { |data| to_issue(data) }
+    end
+
+    # Record that `owner_repo#number` is blocked by `blocking_repo#blocking_number`.
+    # The endpoint takes the blocking issue's REST id, read here so callers
+    # speak in references.
+    #
+    # @return [void]
+    sig { params(owner_repo: String, number: Integer, blocking_repo: String, blocking_number: Integer).void }
+    def add_blocked_by(owner_repo, number, blocking_repo:, blocking_number:)
+      blocking_id = api("repos/#{blocking_repo}/issues/#{blocking_number}").fetch("id")
+      api(
+        "repos/#{owner_repo}/issues/#{number}/dependencies/blocked_by",
+        method: "POST", payload: { issue_id: blocking_id },
+      )
+    end
+
+    # Add assignees to an issue (additive; existing assignees stay).
+    #
+    # @return [void]
+    sig { params(owner_repo: String, number: Integer, assignees: T::Array[String]).void }
+    def assign_issue(owner_repo, number, assignees:)
+      api("repos/#{owner_repo}/issues/#{number}/assignees", method: "POST", payload: { assignees: assignees })
+    end
+
     # Attach an existing issue as a sub-issue of the parent (native sub-issue
     # API; the sub-issue may live in another repo of the same owner).
     #
@@ -835,6 +884,7 @@ module AiFlow
         state: data.fetch("state"),
         # dig: ghost/deleted users surface as a null user object.
         author: data.dig("user", "login").to_s,
+        assignees: (data["assignees"] || []).map { |user| user.fetch("login").to_s },
         repo: data.fetch("repository_url").split("/repos/").fetch(-1),
       )
     end
