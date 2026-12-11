@@ -99,6 +99,18 @@ module AiFlow
       value.is_a?(String) && !value.strip.empty? ? value.strip : nil
     end
 
+    # The slug of the GitHub App this repo's ai-flow jobs act as — the
+    # owner's App, written by `ai-flow adopt`. For the humans and for the
+    # install link: the job's gate compares App ids from the secrets, not
+    # this. nil when unset.
+    #
+    # @return [String, nil]
+    sig { returns(T.nilable(String)) }
+    def app_slug
+      value = @config["app"]
+      value.is_a?(String) && !value.strip.empty? ? value.strip : nil
+    end
+
     # Whether /build runs an opportunistic learning-capture pass after a
     # successful build (the proposal PR + human merge is the gate; the agent
     # drafts nothing when nothing generalizes). On by default — the loop is

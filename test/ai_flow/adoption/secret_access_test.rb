@@ -7,7 +7,9 @@ require "support/fakes"
 transform!(RSpock::AST::Transformation)
 class AiFlow::Adoption::SecretAccessTest < Minitest::Test
   def repository(visibility: "private")
-    AiFlow::GitHub::Repository.new(id: 777, full_name: "acme/widgets", visibility: visibility)
+    AiFlow::GitHub::Repository.new(
+      id: 777, full_name: "acme/widgets", visibility: visibility, owner_kind: AiFlow::GitHub::Owner::Kind::Organization,
+    )
   end
 
   test "a selected-visibility secret gains the repo on its list — the PUT dev#470 refused to leave to humans" do

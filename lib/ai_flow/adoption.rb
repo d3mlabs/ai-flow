@@ -9,27 +9,37 @@ module AiFlow
   # knowledge and re-converges on every run; report, but never edit,
   # console state that cannot be derived or has no write API.
   #
-  # Four steps, each its own class under Adoption, and every one a
+  # The steps, each its own class under Adoption, and every one a
   # relationship between the repo and ai-flow's GitHub-side service:
   #
   # - CallerWorkflow — `.github/workflows/ai-commands.yml` from the caller
   #   template: written when absent; present, its `uses:` ref is converged
   #   to the series tag (`@v1`), and a call to another workflow is a
   #   finding.
+  # - OwnerApp — the ai-flow App the repo's owner holds: from dev's
+  #   credential store, or created through GitHub's manifest flow (one
+  #   browser confirm) and stored. A user account always resolves here;
+  #   an organization defers to its installations unless asked to create.
   # - RepoConfigFile — `.github/ai-flow.yml` from its template, with
-  #   `knowledge_repo:` pre-filled when the adopter names one.
-  # - SecretAccess — each of the three org secrets the caller workflow
-  #   forwards: the repo is put on a `selected` secret's repository list,
-  #   idempotently; other visibilities are reported.
-  # - AppInstallation — whether the ai-flow App is installed on the repo:
-  #   a finding only, since installing needs the App's own credentials.
+  #   `knowledge_repo:` pre-filled when the adopter names one and `app:`
+  #   when the owner's App is known.
+  # - SecretAccess (organizations) — each of the three org secrets the
+  #   caller workflow forwards: the repo is put on a `selected` secret's
+  #   repository list, idempotently; other visibilities are reported.
+  # - RepoSecrets (user accounts) — the same three as repository
+  #   secrets, their values from the owner's App and the adopter's Cursor
+  #   key (CursorApiKey: env, store, or one hidden paste).
+  # - AppInstallation — whether the App is installed on the repo: a
+  #   finding for a user account by construction (the one click adopt
+  #   cannot make), a read for an organization.
+  # - DevLines — the `ai-flow` pin in `dependencies.rb` and the `agent`
+  #   role in `dev.yml`: dev's files, reported with their text and never
+  #   written here.
   #
-  # Two acts of adoption are not steps here because they are not
-  # ai-flow's: putting the dispatcher on the adopter's hosts is the
-  # adopter's dependency declaration, like any tool it installs (the
-  # README's install line), and runner-group admission is `dev runner
-  # register --org` from the repo's checkout. The job itself checks that
-  # the dispatcher the adopter installed is the series this shell is.
+  # Runner enrolment is not a step because it is not ai-flow's: `dev
+  # runner register --role agent` from the repo's checkout on the agent
+  # host. The job itself checks that the dispatcher the adopter installed
+  # is the series this shell is.
   class Adoption
     extend T::Sig
 
@@ -164,21 +174,43 @@ module AiFlow
       end
     end
 
-    # @param github [AiFlow::GitHub] org-side reads and the secret PUTs
+    # @param github [AiFlow::GitHub] GitHub-side reads and writes
     # @param root [String] the ai-flow tree the templates and VERSION are
     #   read from
+    # @param executor [AiFlow::Executor] runs `dev` (the credential store,
+    #   the dependency check) and the browser opener
+    # @param env [Hash{String => String}] the adopter's environment
+    #   (CURSOR_API_KEY, when exported)
+    # @param input [IO, StringIO] the adopter's stdin — a terminal to ask
+    #   the Cursor key at, or not
+    # @param output [IO, StringIO] where that question is written
+    # @param handoff [LoopbackHandoff] the browser round trip of the App
+    #   manifest flow; a real loopback listener unless a test scripts it
     # @raise [Series::InvalidVersionError] when the tree's VERSION is not
     #   a version
-    sig { params(github: GitHub, root: String).void }
-    def initialize(github:, root:)
+    sig do
+      params(
+        github: GitHub, root: String, executor: Executor, env: T.untyped, input: T.any(IO, StringIO), output: T.any(IO, StringIO),
+        handoff: LoopbackHandoff,
+      ).void
+    end
+    def initialize(github:, root:, executor:, env: ENV, input: $stdin, output: $stdout, handoff: LoopbackHandoff.new)
       @github = github
       @caller_workflow = T.let(
         CallerWorkflow.new(template: File.join(root, CALLER_WORKFLOW_TEMPLATE), series: Series.of_tree(root)),
         CallerWorkflow,
       )
+      store = CredentialStore.new(executor: executor)
+      @owner_app = T.let(
+        OwnerApp.new(github: github, store: store, handoff: handoff, browser: Browser.new(executor: executor)),
+        OwnerApp,
+      )
+      @cursor_api_key = T.let(CursorApiKey.new(store: store, env: env, input: input, output: output), CursorApiKey)
       @repo_config_file = T.let(RepoConfigFile.new(template: File.join(root, REPO_CONFIG_TEMPLATE)), RepoConfigFile)
       @secret_access = T.let(SecretAccess.new(github: github), SecretAccess)
+      @repo_secrets = T.let(RepoSecrets.new(github: github), RepoSecrets)
       @app_installation = T.let(AppInstallation.new(github: github), AppInstallation)
+      @dev_lines = T.let(DevLines.new(executor: executor), DevLines)
     end
 
     # Run every step once, files first, and report each. The repository is
@@ -190,23 +222,36 @@ module AiFlow
     # @param knowledge_repo [String, nil] the org knowledge repo to
     #   pre-fill in a generated .github/ai-flow.yml; nil leaves the key
     #   commented out as the template has it
-    # @param app_slug [String, nil] the ai-flow App's slug in this org; nil finds it among the org's installations
+    # @param app_slug [String, nil] the ai-flow App's slug in this org;
+    #   nil takes the owner's App, or finds one among the org's installations
+    # @param create_app [Boolean] for an organization with no App in the
+    #   store: create one through the manifest flow (a user account
+    #   needs no asking)
     # @return [Array<Outcome>] one per step, in step order
     # @raise [NoCheckoutError] when checkout is not a directory
     # @raise [GitHub::NotFound] when the repository does not exist
     sig do
-      params(owner_repo: String, checkout: String, knowledge_repo: T.nilable(String), app_slug: T.nilable(String))
-        .returns(T::Array[Outcome])
+      params(
+        owner_repo: String, checkout: String, knowledge_repo: T.nilable(String), app_slug: T.nilable(String), create_app: T::Boolean,
+      ).returns(T::Array[Outcome])
     end
-    def converge(owner_repo:, checkout:, knowledge_repo: nil, app_slug: nil)
+    def converge(owner_repo:, checkout:, knowledge_repo: nil, app_slug: nil, create_app: false)
       raise NoCheckoutError, "#{checkout} is not a directory — run adopt from the adopting repo's checkout" unless File.directory?(checkout)
 
       repository = @github.repository(owner_repo)
       outcomes = T.let([], T::Array[Outcome])
       outcomes << @caller_workflow.converge(checkout)
-      outcomes << @repo_config_file.converge(checkout, knowledge_repo: knowledge_repo)
-      SECRETS.each { |name| outcomes << @secret_access.converge(repository, name) }
-      outcomes << @app_installation.converge(repository, app_slug)
+      resolution = @owner_app.converge(repository.owner, create: create_app)
+      outcomes << T.must(resolution.outcome) if resolution.outcome
+      app = resolution.app
+      outcomes << @repo_config_file.converge(checkout, knowledge_repo: knowledge_repo, app_slug: app&.slug)
+      if repository.owner.user?
+        outcomes.concat(@repo_secrets.converge(repository, app: app, cursor_api_key: @cursor_api_key))
+      else
+        SECRETS.each { |name| outcomes << @secret_access.converge(repository, name) }
+      end
+      outcomes << @app_installation.converge(repository, app_slug || app&.slug)
+      outcomes.concat(@dev_lines.converge(checkout))
       outcomes
     end
   end

@@ -6,7 +6,9 @@ require "support/fakes"
 
 transform!(RSpock::AST::Transformation)
 class AiFlow::Adoption::AppInstallationTest < Minitest::Test
-  REPOSITORY = AiFlow::GitHub::Repository.new(id: 777, full_name: "acme/widgets", visibility: "private")
+  REPOSITORY = AiFlow::GitHub::Repository.new(
+    id: 777, full_name: "acme/widgets", visibility: "private", owner_kind: AiFlow::GitHub::Owner::Kind::Organization,
+  )
 
   test "an App installed on every repo in the org is settled" do
     Given
@@ -139,7 +141,7 @@ class AiFlow::Adoption::AppInstallationTest < Minitest::Test
     )
   end
 
-  test "an owner whose installations cannot be listed (a user account, or not its owner) is a finding, not a crash" do
+  test "an organization whose installations cannot be listed (not its owner) is a finding, not a crash" do
     Given "a fake that knows no such org"
     github = FakeGitHub.new
 
@@ -150,5 +152,35 @@ class AiFlow::Adoption::AppInstallationTest < Minitest::Test
     outcome.is_a?(AiFlow::Adoption::Outcome::Finding)
     T.cast(outcome, AiFlow::Adoption::Outcome::Finding).detail.start_with?("cannot list acme's App installations")
     T.cast(outcome, AiFlow::Adoption::Outcome::Finding).remedy.include?("https://github.com/settings/installations")
+  end
+
+  USER_REPOSITORY = AiFlow::GitHub::Repository.new(
+    id: 778, full_name: "jp/snappy", visibility: "private", owner_kind: AiFlow::GitHub::Owner::Kind::User,
+  )
+
+  test "a user account's repo is the install link under the owner's App — the one click — and no listing is attempted" do
+    Given
+    github = FakeGitHub.new
+
+    When
+    outcome = AiFlow::Adoption::AppInstallation.new(github: github).converge(USER_REPOSITORY, "ai-flow-jp")
+
+    Then
+    github.calls == []
+    outcome == AiFlow::Adoption::Outcome::Finding.new(
+      step: "ai-flow-jp App",
+      detail: "whether it is installed on jp/snappy cannot be read with a user account's gh login",
+      remedy: "install it on jp/snappy (one click): https://github.com/apps/ai-flow-jp/installations/new",
+    )
+  end
+
+  test "a user account's repo with no App known yet points at the App step" do
+    When
+    outcome = AiFlow::Adoption::AppInstallation.new(github: FakeGitHub.new).converge(USER_REPOSITORY, nil)
+
+    Then
+    outcome == AiFlow::Adoption::Outcome::Finding.new(
+      step: "ai-flow App", detail: "no App to install on jp/snappy yet", remedy: "resolve the App step above, then re-run",
+    )
   end
 end

@@ -19,6 +19,11 @@ models:
 # promotion refuses with a pointer here.
 # knowledge_repo: d3mlabs/knowledge
 
+# The GitHub App this repo's ai-flow jobs act as — the repo owner's,
+# written by `ai-flow adopt`. Names it for humans and for the install
+# link; the job's gate compares App ids from the secrets, not this.
+# app: ai-flow-<owner>
+
 # Learning capture (optional):
 # - on_build: /build's opportunistic learning capture — the build pass may
 #   split learning files into a separate proposal PR. Default on; set false

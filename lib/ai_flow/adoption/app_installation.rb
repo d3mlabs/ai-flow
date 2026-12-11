@@ -8,13 +8,16 @@ module AiFlow
     # no REST write a human's token can perform (the installation endpoints
     # are the App's own, under its JWT), so adopt reads the org's
     # installations as its owner and prints the settings page where the
-    # repo is added.
+    # repo is added. A user account's installations cannot be listed with
+    # gh's login at all, so there the step is the install link, always:
+    # the one click adopt leaves to the owner.
     #
     # Which App is "the ai-flow App" is read from the org's installations,
     # not assumed: GitHub App slugs are one global namespace, and an org
     # whose `ai-flow` was taken registers its App under its own prefix
     # (`d3mlabs-ai-flow`). The App is the one installation named
-    # {APP_NAME}, plain or `<prefix>-` prefixed; `--app` names it outright.
+    # {APP_NAME}, plain or `<prefix>-` prefixed; `--app` names it outright,
+    # and the owner's App from the credential store names it for a user.
     class AppInstallation
       extend T::Sig
 
@@ -34,7 +37,9 @@ module AiFlow
       #   otherwise — adopt never installs
       sig { params(repository: GitHub::Repository, app_slug: T.nilable(String)).returns(Outcome) }
       def converge(repository, app_slug)
-        org = repository.owner
+        return user_account(repository, app_slug) if repository.owner.user?
+
+        org = repository.owner.login
         step = "#{app_slug || APP_NAME} App"
         installations = begin
           @github.org_app_installations(org)
@@ -63,6 +68,25 @@ module AiFlow
       end
 
       private
+
+      # The user-account step: the install link under the owner's App, or
+      # — with no App known yet — the pointer at the step that makes one.
+      sig { params(repository: GitHub::Repository, app_slug: T.nilable(String)).returns(Outcome::Finding) }
+      def user_account(repository, app_slug)
+        unless app_slug
+          return Outcome::Finding.new(
+            step: "#{APP_NAME} App",
+            detail: "no App to install on #{repository.full_name} yet",
+            remedy: "resolve the App step above, then re-run",
+          )
+        end
+
+        Outcome::Finding.new(
+          step: "#{app_slug} App",
+          detail: "whether it is installed on #{repository.full_name} cannot be read with a user account's gh login",
+          remedy: "install it on #{repository.full_name} (one click): https://github.com/apps/#{app_slug}/installations/new",
+        )
+      end
 
       # @return [GitHub::AppInstallation, nil] the installation under the slug asked for
       sig { params(installations: T::Array[GitHub::AppInstallation], app_slug: String).returns(T.nilable(GitHub::AppInstallation)) }

@@ -3,6 +3,8 @@
 
 require "test_helper"
 require "support/fakes"
+require "support/adoption_fakes"
+require "stringio"
 require "support/value_semantics_assertions"
 require "fileutils"
 require "tmpdir"
@@ -51,9 +53,22 @@ class AiFlow::AdoptionTest < Minitest::Test
     github
   end
 
-  # A checkout with nothing of ai-flow in it.
+  # A checkout with nothing of ai-flow in it — not even dev's agent role.
   def bare_checkout
     Dir.mktmpdir("ai-flow-adopt-")
+  end
+
+  # A dev-managed checkout whose dev.yml already carries the agent role.
+  def dev_checkout
+    checkout = bare_checkout
+    File.write(File.join(checkout, "dev.yml"), DEV_YML_WITH_AGENT_ROLE)
+    checkout
+  end
+
+  def adoption(github, executor: AdoptionExecutor.new, env: {}, handoff: FakeLoopbackHandoff.new)
+    AiFlow::Adoption.new(
+      github: github, root: AI_FLOW_ROOT, executor: executor, env: env, input: StringIO.new, output: StringIO.new, handoff: handoff,
+    )
   end
 
   test "a first run on a bare checkout writes both files, shares every secret, and reports the App — in step order" do
@@ -62,19 +77,21 @@ class AiFlow::AdoptionTest < Minitest::Test
     github = seeded_github
 
     When "converging"
-    outcomes = AiFlow::Adoption.new(github: github, root: AI_FLOW_ROOT)
+    outcomes = adoption(github, executor: AdoptionExecutor.new(ai_flow_installed: false))
       .converge(owner_repo: "acme/widgets", checkout: checkout, knowledge_repo: "acme/knowledge")
 
-    Then "files first, then the three secrets, then the App; the repo was resolved once up front"
+    Then "files first, then the three secrets, then the App, then dev's two lines; the repo was resolved once up front"
     outcomes.map(&:class) == [
       AiFlow::Adoption::Outcome::Changed, AiFlow::Adoption::Outcome::Changed,
       AiFlow::Adoption::Outcome::Changed, AiFlow::Adoption::Outcome::Changed, AiFlow::Adoption::Outcome::Changed,
       AiFlow::Adoption::Outcome::Finding,
+      AiFlow::Adoption::Outcome::Finding, AiFlow::Adoption::Outcome::Finding,
     ]
     outcomes.map(&:step) == [
       ".github/workflows/ai-commands.yml", ".github/ai-flow.yml",
       "org secret CURSOR_API_KEY", "org secret AI_FLOW_APP_ID", "org secret AI_FLOW_APP_PRIVATE_KEY",
       "ai-flow App",
+      "dependencies.rb ai-flow pin", "dev.yml agent role",
     ]
     github.calls.first == [:repository, "acme/widgets"]
     File.read(File.join(checkout, AiFlow::Adoption::CALLER_WORKFLOW_PATH)) == File.read(CALLER_TEMPLATE)
@@ -88,9 +105,9 @@ class AiFlow::AdoptionTest < Minitest::Test
 
   test "a second run over the same checkout and org settles every step it converged and repeats only the finding" do
     Given "a checkout and org adopt already ran on"
-    checkout = bare_checkout
+    checkout = dev_checkout
     github = seeded_github
-    adoption = AiFlow::Adoption.new(github: github, root: AI_FLOW_ROOT)
+    adoption = adoption(github)
     adoption.converge(owner_repo: "acme/widgets", checkout: checkout)
 
     When "converging again"
@@ -101,6 +118,7 @@ class AiFlow::AdoptionTest < Minitest::Test
       AiFlow::Adoption::Outcome::Settled, AiFlow::Adoption::Outcome::Settled,
       AiFlow::Adoption::Outcome::Settled, AiFlow::Adoption::Outcome::Settled, AiFlow::Adoption::Outcome::Settled,
       AiFlow::Adoption::Outcome::Finding,
+      AiFlow::Adoption::Outcome::Settled, AiFlow::Adoption::Outcome::Settled,
     ]
     github.third_args(:add_org_secret_repository).size == AiFlow::Adoption::SECRETS.size
 
@@ -110,7 +128,7 @@ class AiFlow::AdoptionTest < Minitest::Test
 
   test "a caller at @main is re-pinned to the series tag, and nothing of the adopter's manifest is touched" do
     Given "an adopter from before the series: a caller at @main, its own manifest, the org converged"
-    checkout = bare_checkout
+    checkout = dev_checkout
     FileUtils.mkdir_p(File.join(checkout, ".github", "workflows"))
     File.write(
       File.join(checkout, AiFlow::Adoption::CALLER_WORKFLOW_PATH),
@@ -120,8 +138,7 @@ class AiFlow::AdoptionTest < Minitest::Test
     File.write(File.join(checkout, "dependencies.rb"), manifest)
 
     When "converging"
-    outcomes = AiFlow::Adoption.new(github: converged_github, root: AI_FLOW_ROOT)
-      .converge(owner_repo: "acme/widgets", checkout: checkout)
+    outcomes = adoption(converged_github).converge(owner_repo: "acme/widgets", checkout: checkout)
 
     Then "the ref moved, nothing else was reported, and the manifest is the adopter's as it was"
     outcomes.first == AiFlow::Adoption::Outcome::Changed.new(
@@ -137,8 +154,8 @@ class AiFlow::AdoptionTest < Minitest::Test
 
   test "a converged repo produces no finding, and a second run changes nothing" do
     Given "an adopter adopt already converged, in an org that is converged too"
-    checkout = bare_checkout
-    adoption = AiFlow::Adoption.new(github: converged_github, root: AI_FLOW_ROOT)
+    checkout = dev_checkout
+    adoption = adoption(converged_github)
     adoption.converge(owner_repo: "acme/widgets", checkout: checkout)
 
     When "converging again"
@@ -158,11 +175,105 @@ class AiFlow::AdoptionTest < Minitest::Test
     github.seed_app_installation("acme", id: 56, app_slug: "acme-ai-flow", repository_selection: "all")
 
     When "converging under that slug"
-    outcomes = AiFlow::Adoption.new(github: github, root: AI_FLOW_ROOT)
-      .converge(owner_repo: "acme/widgets", checkout: checkout, app_slug: "acme-ai-flow")
+    outcomes = adoption(github).converge(owner_repo: "acme/widgets", checkout: checkout, app_slug: "acme-ai-flow")
 
     Then
-    outcomes.last == AiFlow::Adoption::Outcome::Settled.new(step: "acme-ai-flow App", detail: "installed on every repository in acme")
+    outcomes.find { |outcome| outcome.step.end_with?(" App") } ==
+      AiFlow::Adoption::Outcome::Settled.new(step: "acme-ai-flow App", detail: "installed on every repository in acme")
+
+    Cleanup
+    FileUtils.rm_rf(checkout)
+  end
+
+  APP = AiFlow::GitHub::App.new(id: 4242, slug: "ai-flow-jp", client_id: "Iv1.abc", private_key: "pem")
+  JP_STORE = {
+    "ai-flow app/jp/id" => "4242", "ai-flow app/jp/slug" => "ai-flow-jp", "ai-flow app/jp/client_id" => "Iv1.abc",
+    "ai-flow app/jp/private_key" => "pem", "ai-flow cursor_api_key" => "ck",
+  }.freeze
+
+  # A user account's private repo, nothing of ai-flow on it yet.
+  def user_github
+    github = FakeGitHub.new
+    github.seed_repository("jp/snappy", id: 778, owner_kind: "User")
+    github
+  end
+
+  test "a user account's first repo: App created through the manifest flow and stored, files written, secrets set, one click left" do
+    Given "a dev checkout, an empty store, a browser whose code GitHub converts, the Cursor key exported"
+    checkout = dev_checkout
+    github = user_github
+    github.seed_app_conversion("tempcode", APP)
+    executor = AdoptionExecutor.new
+    adoption = adoption(github, executor: executor, env: { "CURSOR_API_KEY" => "ck" }, handoff: FakeLoopbackHandoff.new(code: "tempcode"))
+
+    When "converging"
+    outcomes = adoption.converge(owner_repo: "jp/snappy", checkout: checkout)
+
+    Then "the owner's App was created and remembered, the config names it, the three repo secrets are set, the install link is the one finding"
+    outcomes.map { |outcome| [outcome.class.name.split("::").last, outcome.step] } == [
+      ["Changed", ".github/workflows/ai-commands.yml"],
+      ["Changed", "jp's App"],
+      ["Changed", ".github/ai-flow.yml"],
+      ["Changed", "repo secret CURSOR_API_KEY"],
+      ["Changed", "repo secret AI_FLOW_APP_ID"],
+      ["Changed", "repo secret AI_FLOW_APP_PRIVATE_KEY"],
+      ["Finding", "ai-flow-jp App"],
+      ["Settled", "dependencies.rb ai-flow pin"],
+      ["Settled", "dev.yml agent role"],
+    ]
+    executor.opened == ["http://127.0.0.1:4000/"]
+    executor.credentials.slice(*JP_STORE.keys.grep(/app/)) == JP_STORE.except("ai-flow cursor_api_key")
+    AiFlow::RepoConfig.load(checkout).app_slug == "ai-flow-jp"
+    github.repo_secret_value("jp/snappy", "CURSOR_API_KEY") == "ck"
+    github.repo_secret_value("jp/snappy", "AI_FLOW_APP_ID") == "4242"
+    github.repo_secret_value("jp/snappy", "AI_FLOW_APP_PRIVATE_KEY") == "pem"
+    outcomes.fetch(6).remedy == "install it on jp/snappy (one click): https://github.com/apps/ai-flow-jp/installations/new"
+    github.calls.none? { |call| call.first == :org_app_installations || call.first == :org_secret }
+
+    Cleanup
+    FileUtils.rm_rf(checkout)
+  end
+
+  test "a user account's second repo: the store answers, no browser, secrets set, the install click is the one finding" do
+    Given "the owner's App and Cursor key already in the store"
+    checkout = dev_checkout
+    github = user_github
+    executor = AdoptionExecutor.new(credentials: JP_STORE)
+
+    When
+    outcomes = adoption(github, executor: executor).converge(owner_repo: "jp/snappy", checkout: checkout)
+
+    Then
+    executor.opened == []
+    outcomes.map { |outcome| [outcome.class.name.split("::").last, outcome.step] } == [
+      ["Changed", ".github/workflows/ai-commands.yml"],
+      ["Settled", "jp's App"],
+      ["Changed", ".github/ai-flow.yml"],
+      ["Changed", "repo secret CURSOR_API_KEY"],
+      ["Changed", "repo secret AI_FLOW_APP_ID"],
+      ["Changed", "repo secret AI_FLOW_APP_PRIVATE_KEY"],
+      ["Finding", "ai-flow-jp App"],
+      ["Settled", "dependencies.rb ai-flow pin"],
+      ["Settled", "dev.yml agent role"],
+    ]
+    github.repo_secret_value("jp/snappy", "AI_FLOW_APP_PRIVATE_KEY") == "pem"
+
+    Cleanup
+    FileUtils.rm_rf(checkout)
+  end
+
+  test "a user account's repo run twice settles everything but the install click" do
+    Given
+    checkout = dev_checkout
+    adoption = adoption(user_github, executor: AdoptionExecutor.new(credentials: JP_STORE))
+    adoption.converge(owner_repo: "jp/snappy", checkout: checkout)
+
+    When
+    outcomes = adoption.converge(owner_repo: "jp/snappy", checkout: checkout)
+
+    Then
+    outcomes.map(&:class).tally == { AiFlow::Adoption::Outcome::Settled => 8, AiFlow::Adoption::Outcome::Finding => 1 }
+    outcomes.find { |outcome| outcome.is_a?(AiFlow::Adoption::Outcome::Finding) }&.step == "ai-flow-jp App"
 
     Cleanup
     FileUtils.rm_rf(checkout)
@@ -173,7 +284,7 @@ class AiFlow::AdoptionTest < Minitest::Test
     github = seeded_github
 
     When "converging on a path that does not exist"
-    AiFlow::Adoption.new(github: github, root: AI_FLOW_ROOT).converge(owner_repo: "acme/widgets", checkout: "/nonexistent/checkout")
+    adoption(github).converge(owner_repo: "acme/widgets", checkout: "/nonexistent/checkout")
 
     Then
     raises AiFlow::Adoption::NoCheckoutError
@@ -185,7 +296,7 @@ class AiFlow::AdoptionTest < Minitest::Test
     checkout = Dir.mktmpdir("ai-flow-adopt-")
 
     When
-    AiFlow::Adoption.new(github: FakeGitHub.new, root: AI_FLOW_ROOT).converge(owner_repo: "acme/typo", checkout: checkout)
+    adoption(FakeGitHub.new).converge(owner_repo: "acme/typo", checkout: checkout)
 
     Then
     raises AiFlow::GitHub::NotFound

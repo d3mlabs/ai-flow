@@ -3,6 +3,7 @@
 
 require "test_helper"
 require "support/fakes"
+require "support/adoption_fakes"
 require "fileutils"
 require "json"
 require "stringio"
@@ -195,10 +196,10 @@ class AiFlow::CliTest < Minitest::Test
     ["acme/widgets", "--knowledge-repo", "k"] | "\"k\" is not an owner/repo"
   end
 
-  test "adopt renders one line per step, a remedy line under each finding, and exits 1 while anything is reported" do
-    Given "an empty checkout"
+  test "adopt renders one line per step, a remedy under each finding (indented when it spans lines), and exits 1 while anything is reported" do
+    Given "an empty checkout on a machine where dev has not installed ai-flow"
     checkout = Dir.mktmpdir("ai-flow-adopt-")
-    cli, stdout, stderr = build_cli
+    cli, stdout, stderr = build_cli(executor: AdoptionExecutor.new(ai_flow_installed: false))
 
     When "adopting into it"
     status = cli.run(["adopt", "acme/widgets", "--checkout", checkout, "--knowledge-repo", "acme/knowledge"])
@@ -215,6 +216,10 @@ class AiFlow::CliTest < Minitest::Test
         changed  org secret AI_FLOW_APP_PRIVATE_KEY: acme/widgets added to its selected repositories
         finding  ai-flow App: installed in acme but not on acme/widgets
                  → add the repository at https://github.com/organizations/acme/settings/installations/55
+        finding  dependencies.rb ai-flow pin: dev does not have ai-flow installed here (dev: 'ai-flow' names no locked target — run dev deps update)
+                 → add `gh "d3mlabs/ai-flow", "^1", assets: "ai-flow-*.zip"` to dependencies.rb, in the group the agent host holds, then dev deps update ai-flow && dev up
+        finding  dev.yml agent role: no dev.yml
+                 → the repo is not dev-managed; ai-flow's jobs run dev up
       #{AiFlow::Cli::Adopt::HOST_SIDE}
     REPORT
 
@@ -229,7 +234,7 @@ class AiFlow::CliTest < Minitest::Test
     github.seed_repository("acme/widgets", id: 777)
     AiFlow::Adoption::SECRETS.each { |name| github.seed_org_secret("acme", name, visibility: "selected", repositories: []) }
     github.seed_app_installation("acme", id: 56, app_slug: "acme-ai-flow", repository_selection: "all")
-    cli, stdout, _stderr = build_cli(github: github)
+    cli, stdout, _stderr = build_cli(github: github, executor: AdoptionExecutor.new)
 
     When "adopting with no --app"
     cli.run(["adopt", "acme/widgets", "--checkout", checkout])
@@ -243,11 +248,12 @@ class AiFlow::CliTest < Minitest::Test
   end
 
   test "adopt exits 0 once every step is settled" do
-    Given "a repo adopted in full: files present, secrets shared, App on it"
+    Given "a repo adopted in full: files present, secrets shared, App on it, dev's two lines in place"
     checkout = Dir.mktmpdir("ai-flow-adopt-")
+    File.write(File.join(checkout, "dev.yml"), DEV_YML_WITH_AGENT_ROLE)
     github = seeded_github
     github.seed_app_installation("acme", id: 56, app_slug: "acme-ai-flow", repository_selection: "all")
-    cli, stdout, _stderr = build_cli(github: github)
+    cli, stdout, _stderr = build_cli(github: github, executor: AdoptionExecutor.new)
     cli.run(["adopt", "acme/widgets", "--checkout", checkout, "--app", "acme-ai-flow"])
     stdout.truncate(0)
     stdout.rewind
@@ -257,8 +263,48 @@ class AiFlow::CliTest < Minitest::Test
 
     Then
     status == 0
-    stdout.string.lines.count { |line| line.include?("  settled  ") } == 6
+    stdout.string.lines.count { |line| line.include?("  settled  ") } == 8
     !stdout.string.include?("finding")
+
+    Cleanup
+    FileUtils.rm_rf(checkout)
+  end
+
+  test "adopt on a user account's repo reads as: App from the store, repo secrets set, one install click, the role block to add" do
+    Given "a checkout with no dev.yml role, the owner's App and Cursor key in the store"
+    checkout = Dir.mktmpdir("ai-flow-adopt-")
+    File.write(File.join(checkout, "dev.yml"), "name: snappy\n")
+    github = FakeGitHub.new
+    github.seed_repository("jp/snappy", id: 778, owner_kind: "User")
+    store = {
+      "ai-flow app/jp/id" => "4242", "ai-flow app/jp/slug" => "ai-flow-jp", "ai-flow app/jp/client_id" => "Iv1.abc",
+      "ai-flow app/jp/private_key" => "pem", "ai-flow cursor_api_key" => "ck",
+    }
+    cli, stdout, _stderr = build_cli(github: github, executor: AdoptionExecutor.new(credentials: store))
+
+    When
+    status = cli.run(["adopt", "jp/snappy", "--checkout", checkout])
+
+    Then
+    status == 1
+    stdout.string == <<~REPORT
+      ai-flow adopt jp/snappy
+        changed  .github/workflows/ai-commands.yml: written from templates/caller-workflow.yml — commit and push it
+        settled  jp's App: ai-flow-jp (id 4242), from the credential store
+        changed  .github/ai-flow.yml: written from templates/ai-flow.yml with app: ai-flow-jp — commit and push it
+        changed  repo secret CURSOR_API_KEY: set on jp/snappy
+        changed  repo secret AI_FLOW_APP_ID: set on jp/snappy
+        changed  repo secret AI_FLOW_APP_PRIVATE_KEY: set on jp/snappy
+        finding  ai-flow-jp App: whether it is installed on jp/snappy cannot be read with a user account's gh login
+                 → install it on jp/snappy (one click): https://github.com/apps/ai-flow-jp/installations/new
+        settled  dependencies.rb ai-flow pin: installed by dev up at /Users/Shared/dev/gh/d3mlabs/ai-flow/v1.1.2
+        finding  dev.yml agent role: no agent runner role
+                 → add to dev.yml:
+                   runner_roles:
+                     agent: { from: d3mlabs/ai-flow }
+                   then dev runner register --role agent --slots K from this checkout on the agent host
+      #{AiFlow::Cli::Adopt::HOST_SIDE}
+    REPORT
 
     Cleanup
     FileUtils.rm_rf(checkout)
@@ -267,7 +313,7 @@ class AiFlow::CliTest < Minitest::Test
   test "adopt defaults the checkout to the working directory" do
     Given "a checkout as the working directory"
     checkout = Dir.mktmpdir("ai-flow-adopt-")
-    cli, _stdout, _stderr = build_cli
+    cli, _stdout, _stderr = build_cli(executor: AdoptionExecutor.new)
 
     When "adopting from inside it"
     Dir.chdir(checkout) { cli.run(["adopt", "acme/widgets"]) }
@@ -282,7 +328,7 @@ class AiFlow::CliTest < Minitest::Test
 
   test "a repository GitHub does not know is one stderr line, exit 1" do
     Given
-    cli, stdout, stderr = build_cli(github: FakeGitHub.new)
+    cli, stdout, stderr = build_cli(github: FakeGitHub.new, executor: AdoptionExecutor.new)
 
     When
     status = cli.run(["adopt", "acme/typo", "--checkout", Dir.tmpdir])

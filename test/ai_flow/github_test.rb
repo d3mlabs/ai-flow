@@ -532,9 +532,11 @@ class AiFlow::GitHubTest < Minitest::Test
     nil
   end
 
-  test "repository reads the id and visibility the org-side steps key on" do
+  test "repository reads the id, visibility and owner kind the adoption steps key on" do
     Given
-    executor = CannedExecutor.new(out: JSON.generate({ "id" => 777, "full_name" => "acme/widgets", "visibility" => "public" }))
+    executor = CannedExecutor.new(out: JSON.generate({
+      "id" => 777, "full_name" => "acme/widgets", "visibility" => "public", "owner" => { "login" => "acme", "type" => "Organization" },
+    }))
 
     When
     repository = AiFlow::GitHub.new(executor: executor).repository("acme/widgets")
@@ -542,8 +544,72 @@ class AiFlow::GitHubTest < Minitest::Test
     Then
     executor.command_lines == ["gh api repos/acme/widgets"]
     repository.id == 777
-    repository.owner == "acme"
+    repository.owner.login == "acme"
+    repository.owner.kind == AiFlow::GitHub::Owner::Kind::Organization
+    !repository.owner.user?
     repository.public?
+
+    Cleanup
+    nil
+  end
+
+  test "convert_app_manifest POSTs the code to the conversion endpoint and reads the App, its key included" do
+    Given "GitHub's conversion answer"
+    executor = CannedExecutor.new(out: JSON.generate({
+      "id" => 4242, "slug" => "ai-flow-jp", "client_id" => "Iv1.abc", "pem" => "-----BEGIN RSA PRIVATE KEY-----\nk\n",
+      "webhook_secret" => "ignored", "client_secret" => "ignored",
+    }))
+
+    When
+    app = AiFlow::GitHub.new(executor: executor).convert_app_manifest("tempcode")
+
+    Then
+    executor.command_lines == ["gh api -X POST app-manifests/tempcode/conversions"]
+    app.id == 4242
+    app.slug == "ai-flow-jp"
+    app.client_id == "Iv1.abc"
+    app.private_key == "-----BEGIN RSA PRIVATE KEY-----\nk\n"
+
+    Cleanup
+    nil
+  end
+
+  test "repo_secret? is true when the secret's metadata reads, false on gh's 404" do
+    Given "a present secret and an absent one"
+    present = AiFlow::GitHub.new(executor: CannedExecutor.new(out: JSON.generate({ "name" => "CURSOR_API_KEY" })))
+    absent = AiFlow::GitHub.new(executor: FailingExecutor.new(stderr: "gh: Not Found (HTTP 404)\n"))
+
+    Expect
+    present.repo_secret?("jp/snappy", "CURSOR_API_KEY") == true
+    absent.repo_secret?("jp/snappy", "CURSOR_API_KEY") == false
+  end
+
+  test "set_repo_secret runs gh secret set with the value on stdin, never in argv" do
+    Given
+    executor = CannedExecutor.new
+
+    When
+    AiFlow::GitHub.new(executor: executor).set_repo_secret("jp/snappy", "AI_FLOW_APP_PRIVATE_KEY", "pem-text")
+
+    Then
+    executor.command_lines == ["gh secret set AI_FLOW_APP_PRIVATE_KEY --repo jp/snappy"]
+    executor.stdins == ["pem-text"]
+
+    Cleanup
+    nil
+  end
+
+  test "set_repo_secret raises a typed Error carrying gh's words when gh refuses" do
+    Given
+    github = AiFlow::GitHub.new(executor: FailingExecutor.new(stderr: "gh: HTTP 403: Resource not accessible by integration\n"))
+
+    When
+    write = -> { github.set_repo_secret("jp/snappy", "CURSOR_API_KEY", "v") }
+
+    Then
+    error = assert_raises(AiFlow::GitHub::Error) { write.call }
+    error.message.include?("gh secret set CURSOR_API_KEY --repo jp/snappy failed")
+    error.message.include?("HTTP 403")
 
     Cleanup
     nil

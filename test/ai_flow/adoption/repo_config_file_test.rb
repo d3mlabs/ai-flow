@@ -12,21 +12,22 @@ class AiFlow::Adoption::RepoConfigFileTest < Minitest::Test
   # The step over the shipped template, against a checkout carrying
   # `content` at .github/ai-flow.yml (nothing when nil). Returns the
   # outcome and the file as the step left it.
-  def converge(content, knowledge_repo: nil)
+  def converge(content, knowledge_repo: nil, app_slug: nil)
     Dir.mktmpdir("ai-flow-adopt-") do |checkout|
       unless content.nil?
         FileUtils.mkdir_p(File.join(checkout, ".github"))
         File.write(File.join(checkout, AiFlow::RepoConfig::PATH), content)
       end
       step = AiFlow::Adoption::RepoConfigFile.new(template: TEMPLATE)
-      outcome = step.converge(checkout, knowledge_repo: knowledge_repo)
+      outcome = step.converge(checkout, knowledge_repo: knowledge_repo, app_slug: app_slug)
       return [outcome, File.read(File.join(checkout, AiFlow::RepoConfig::PATH)), AiFlow::RepoConfig.load(checkout)]
     end
   end
 
-  test "the shipped template carries the line a knowledge repo is filled into" do
-    Expect "the substitution target exists exactly once, commented out"
+  test "the shipped template carries the lines a knowledge repo and an App are filled into" do
+    Expect "each substitution target exists exactly once, commented out"
     File.read(TEMPLATE).scan(AiFlow::Adoption::RepoConfigFile::KNOWLEDGE_REPO_LINE).size == 1
+    File.read(TEMPLATE).scan(AiFlow::Adoption::RepoConfigFile::APP_LINE).size == 1
   end
 
   test "an absent config is written from the template as is when no knowledge repo is named" do
@@ -47,13 +48,45 @@ class AiFlow::Adoption::RepoConfigFileTest < Minitest::Test
 
     Then "the generated file reads back through RepoConfig with that repo, and the rest of the template survives"
     config.knowledge_repo == "acme/knowledge"
+    config.app_slug.nil?
     written.include?("knowledge_repo: acme/knowledge")
     !written.include?(AiFlow::Adoption::RepoConfigFile::KNOWLEDGE_REPO_LINE)
+    written.include?(AiFlow::Adoption::RepoConfigFile::APP_LINE)
     written.include?("models:")
     outcome == AiFlow::Adoption::Outcome::Changed.new(
       step: ".github/ai-flow.yml",
       detail: "written from templates/ai-flow.yml with knowledge_repo: acme/knowledge — commit and push it",
     )
+  end
+
+  test "an absent config is written with the owner's App filled in beside the knowledge repo" do
+    When "converging with both"
+    outcome, written, config = converge(nil, knowledge_repo: "acme/knowledge", app_slug: "ai-flow-jp")
+
+    Then
+    config.app_slug == "ai-flow-jp"
+    written.include?("app: ai-flow-jp")
+    !written.include?(AiFlow::Adoption::RepoConfigFile::APP_LINE)
+    outcome == AiFlow::Adoption::Outcome::Changed.new(
+      step: ".github/ai-flow.yml",
+      detail: "written from templates/ai-flow.yml with knowledge_repo: acme/knowledge, app: ai-flow-jp — commit and push it",
+    )
+  end
+
+  test "a present config naming the owner's App is settled; one naming another, or none, is a finding" do
+    When
+    outcome, after, _config = converge(content, app_slug: "ai-flow-jp")
+
+    Then
+    after == content
+    outcome.class == kind
+    outcome.detail == detail
+
+    Where
+    content                       | kind                                    | detail
+    "app: ai-flow-jp\n"           | AiFlow::Adoption::Outcome::Settled      | "present, names ai-flow-jp"
+    "app: ai-flow-other\n"        | AiFlow::Adoption::Outcome::Finding      | "names app ai-flow-other, not ai-flow-jp"
+    "models:\n  default: opus\n"  | AiFlow::Adoption::Outcome::Finding      | "sets no app"
   end
 
   test "a present config is the adopter's: left as is, settled" do
@@ -119,7 +152,7 @@ class AiFlow::Adoption::RepoConfigFileTest < Minitest::Test
     AiFlow::Adoption::RepoConfigFile.new(template: template).converge(dir, knowledge_repo: "acme/knowledge")
 
     Then
-    raises AiFlow::Adoption::RepoConfigFile::TemplateWithoutKnowledgeRepoError
+    raises AiFlow::Adoption::RepoConfigFile::TemplateWithoutLineError
 
     Cleanup
     FileUtils.rm_rf(dir)

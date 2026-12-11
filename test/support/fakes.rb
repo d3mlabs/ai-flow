@@ -421,9 +421,11 @@ class FakeGitHub < AiFlow::GitHub
   # The org-side adoption reads (ai-flow#160): repositories, org secrets
   # and App installations are seeded; unseeded ones answer NotFound the
   # way gh does.
-  def seed_repository(owner_repo, id:, visibility: "private")
+  def seed_repository(owner_repo, id:, visibility: "private", owner_kind: "Organization")
     @repositories ||= {}
-    @repositories[owner_repo] = AiFlow::GitHub::Repository.new(id: id, full_name: owner_repo, visibility: visibility)
+    @repositories[owner_repo] = AiFlow::GitHub::Repository.new(
+      id: id, full_name: owner_repo, visibility: visibility, owner_kind: AiFlow::GitHub::Owner::Kind.deserialize(owner_kind),
+    )
   end
 
   def repository(owner_repo)
@@ -494,6 +496,40 @@ class FakeGitHub < AiFlow::GitHub
     raise AiFlow::GitHub::Forbidden,
       "gh api user/installations/#{installation_id}/repositories failed: gh: You must authenticate with an access token " \
         "authorized to a GitHub App, a personal access token, or basic auth in order to list repositories for an installation. (HTTP 403)"
+  end
+
+  # The personal-account adoption writes (plans#89): the App a manifest
+  # code converts to, and repository secrets by name (values kept, so a
+  # test can see they went in; never read back, as GitHub never does).
+  def seed_app_conversion(code, app)
+    @app_conversions ||= {}
+    @app_conversions[code] = app
+  end
+
+  def convert_app_manifest(code)
+    @calls << [:convert_app_manifest, code]
+    (@app_conversions || {}).fetch(code) { raise AiFlow::GitHub::NotFound, "gh api app-manifests/#{code}/conversions failed: HTTP 404" }
+  end
+
+  def seed_repo_secret(owner_repo, name)
+    @repo_secrets ||= {}
+    @repo_secrets[[owner_repo, name]] = :seeded
+  end
+
+  def repo_secret?(owner_repo, name)
+    @calls << [:repo_secret?, owner_repo, name]
+    (@repo_secrets || {}).key?([owner_repo, name])
+  end
+
+  def set_repo_secret(owner_repo, name, value)
+    @calls << [:set_repo_secret, owner_repo, name]
+    @repo_secrets ||= {}
+    @repo_secrets[[owner_repo, name]] = value
+  end
+
+  # @return [String, Symbol, nil] what a repo secret was set to (:seeded when only seeded)
+  def repo_secret_value(owner_repo, name)
+    (@repo_secrets || {})[[owner_repo, name]]
   end
 
   def api(path, method: nil, payload: nil)

@@ -84,7 +84,8 @@ module AiFlow
         checks = ProposalChecks.new(github: @github, agent: @agent, executor: @executor)
         Gate.new(env: @env, checks: checks, stdout: @stdout).run(args)
       when "adopt"
-        Adopt.new(adoption: Adoption.new(github: @github, root: @root), stdout: @stdout).run(args)
+        adoption = Adoption.new(github: @github, root: @root, executor: @executor, env: @env, input: $stdin, output: @stdout)
+        Adopt.new(adoption: adoption, stdout: @stdout).run(args)
       when "version", "--version"
         # The version first, as one word: the reusable workflows read it
         # to check the dispatcher is their series. The Ruby is this
@@ -102,7 +103,7 @@ module AiFlow
       # about — this exe's, or the subcommand's.
       @stderr.puts("ai-flow: #{e.message}")
       EXIT_USAGE
-    rescue GitHub::Error, Adoption::NoCheckoutError => e
+    rescue GitHub::Error, Adoption::NoCheckoutError, Adoption::CredentialStore::Error => e
       @stderr.puts("ai-flow: #{e.message}")
       EXIT_REPORTED
     end

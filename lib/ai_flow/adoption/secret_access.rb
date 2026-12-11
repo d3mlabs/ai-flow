@@ -28,7 +28,7 @@ module AiFlow
       # @return [Outcome]
       sig { params(repository: GitHub::Repository, name: String).returns(Outcome) }
       def converge(repository, name)
-        org = repository.owner
+        org = repository.owner.login
         step = "org secret #{name}"
         secret = begin
           @github.org_secret(org, name)
