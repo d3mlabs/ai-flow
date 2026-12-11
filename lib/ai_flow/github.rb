@@ -197,6 +197,32 @@ module AiFlow
     # A repository as the org-side adoption steps need it: the numeric id
     # is what the org-secret selected-repositories API keys on, and the
     # visibility decides whether a `private` org secret can reach it.
+    # The account a repository belongs to. GitHub's two kinds of owner —
+    # a user and an organization — are one noun to the App model (either
+    # owns Apps and installs them) and two to adoption: an org has
+    # org-level secrets and an installations listing its owner can read,
+    # a user has neither.
+    class Owner < T::Struct
+      extend T::Sig
+
+      # GitHub's `type` on an owner object.
+      class Kind < T::Enum
+        enums do
+          User = new("User")
+          Organization = new("Organization")
+        end
+      end
+
+      const :login, String
+      const :kind, Kind
+
+      # @return [Boolean] whether the owner is a user account
+      sig { returns(T::Boolean) }
+      def user?
+        kind == Kind::User
+      end
+    end
+
     class Repository < T::Struct
       extend T::Sig
 
@@ -204,12 +230,12 @@ module AiFlow
       const :full_name, String
       # GitHub's word: "public", "private", or "internal" (enterprise).
       const :visibility, String
+      const :owner_kind, Owner::Kind
 
-      # @return [String] the owner half of full_name — the org, for an
-      #   org-owned repo
-      sig { returns(String) }
+      # @return [Owner] the account the full_name is under
+      sig { returns(Owner) }
       def owner
-        full_name.split("/", 2).fetch(0)
+        Owner.new(login: full_name.split("/", 2).fetch(0), kind: owner_kind)
       end
 
       # @return [Boolean] whether the repo is public
@@ -217,6 +243,18 @@ module AiFlow
       def public?
         visibility == "public"
       end
+    end
+
+    # A GitHub App as its owner holds it: what the App-manifest conversion
+    # answers with and what a job needs to mint installation tokens. The
+    # private key is the PEM text; the client id is the App's newer
+    # identifier (`actions/create-github-app-token` is moving to it,
+    # ai-flow#78).
+    class App < T::Struct
+      const :id, Integer
+      const :slug, String
+      const :client_id, String
+      const :private_key, String
     end
 
     # An organization Actions secret: its name and which repos see it.
@@ -651,7 +689,52 @@ module AiFlow
     sig { params(owner_repo: String).returns(Repository) }
     def repository(owner_repo)
       data = api("repos/#{owner_repo}")
-      Repository.new(id: data.fetch("id"), full_name: data.fetch("full_name"), visibility: data.fetch("visibility"))
+      Repository.new(
+        id: data.fetch("id"), full_name: data.fetch("full_name"), visibility: data.fetch("visibility"),
+        owner_kind: Owner::Kind.deserialize(data.fetch("owner").fetch("type")),
+      )
+    end
+
+    # Finish GitHub's App-manifest flow: the temporary code the browser
+    # was redirected with, exchanged once (within an hour) for the App it
+    # created. The one call that ever returns the App's private key.
+    #
+    # @param code [String] the `code` query parameter of the redirect
+    # @return [App]
+    sig { params(code: String).returns(App) }
+    def convert_app_manifest(code)
+      data = api("app-manifests/#{code}/conversions", method: "POST")
+      App.new(
+        id: data.fetch("id"), slug: data.fetch("slug"), client_id: data.fetch("client_id"), private_key: data.fetch("pem"),
+      )
+    end
+
+    # Whether a repository Actions secret exists (its value is never
+    # readable — the API answers name and timestamps only).
+    #
+    # @param owner_repo [String]
+    # @param name [String]
+    # @return [Boolean]
+    sig { params(owner_repo: String, name: String).returns(T::Boolean) }
+    def repo_secret?(owner_repo, name)
+      api("repos/#{owner_repo}/actions/secrets/#{name}")
+      true
+    rescue NotFound
+      false
+    end
+
+    # Set a repository Actions secret. `gh secret set` does the libsodium
+    # sealing the REST write needs; the value goes in on stdin, never argv.
+    #
+    # @param owner_repo [String]
+    # @param name [String]
+    # @param value [String]
+    # @return [void]
+    # @raise [Error] when gh refuses (no `repo` scope on this login, say)
+    sig { params(owner_repo: String, name: String, value: String).void }
+    def set_repo_secret(owner_repo, name, value)
+      _out, err, ok = @executor.capture("gh", "secret", "set", name, "--repo", owner_repo, stdin: value)
+      raise Error, "gh secret set #{name} --repo #{owner_repo} failed: #{err.strip}" unless ok
     end
 
     # An organization Actions secret's metadata (never its value — the API

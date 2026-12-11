@@ -11,24 +11,29 @@ module AiFlow
     class Adopt
       extend T::Sig
 
-      # The two acts of adoption that are the repo's, not this command's:
+      # The acts of adoption that are the repo's, not this command's:
       # printed under every report and in the usage.
-      HOST_SIDE = "Installing the dispatcher on the repo's hosts is the repo's dependency declaration " \
-        "(README, adoption checklist); runner-group admission is `dev runner register --org` from its checkout."
+      HOST_SIDE = "The `ai-flow` pin in dependencies.rb and the `agent` role in dev.yml are the repo's lines (reported above " \
+        "when absent); the agent lane is `dev runner register --role agent --slots K` from its checkout on the agent host."
 
       USAGE = T.let(<<~USAGE.freeze, String)
-        usage: ai-flow adopt <owner/repo> [--checkout DIR] [--knowledge-repo OWNER/REPO] [--app SLUG]
+        usage: ai-flow adopt <owner/repo> [--checkout DIR] [--knowledge-repo OWNER/REPO] [--app SLUG] [--create-app]
 
-        Run from the adopting repository's checkout (or name it with --checkout).
-        Writes the caller workflow and .github/ai-flow.yml when absent, re-pins a
-        caller's `uses:` to this release's series tag (`@v<major>`), puts the
-        repository on each org secret's selected list, and reports what it cannot
-        change: a caller calling another workflow, a secret it cannot reach, the
-        App not installed. Exit 1 when anything was reported.
+        Run from the adopting repository's checkout (or name it with --checkout),
+        after `dev up` has installed ai-flow there. Writes the caller workflow and
+        .github/ai-flow.yml when absent, re-pins a caller's `uses:` to this
+        release's series tag (`@v<major>`), and wires the identity: for a user
+        account, the owner's App (from dev's credential store, or created through
+        GitHub's manifest flow with one browser confirm) and the three repository
+        secrets; for an organization, the repository on each org secret's
+        selected list. Reports what it cannot change: a caller calling another
+        workflow, a secret it cannot reach, the App to install (one click), the
+        two dev-side lines. Exit 1 when anything was reported.
 
           --checkout DIR             the adopting repo's working tree (default: the current directory)
           --knowledge-repo OWNER/REPO  pre-fill knowledge_repo: in a generated .github/ai-flow.yml
-          --app SLUG                 the ai-flow App's slug in this org (default: the one installation named ai-flow, plain or prefixed)
+          --app SLUG                 the ai-flow App's slug in this org (default: the owner's App, or the one installation named ai-flow, plain or prefixed)
+          --create-app               for an organization with no App in the store: create one through the manifest flow (a user account needs no asking)
 
         #{HOST_SIDE}
       USAGE
@@ -54,10 +59,12 @@ module AiFlow
         checkout = T.let(Dir.pwd, String)
         knowledge_repo = T.let(nil, T.nilable(String))
         app_slug = T.let(nil, T.nilable(String))
+        create_app = T.let(false, T::Boolean)
         parser = OptionParser.new do |opts|
           opts.on("--checkout DIR", String) { |dir| checkout = dir }
           opts.on("--knowledge-repo OWNER/REPO", String) { |repo| knowledge_repo = repository_name(repo) }
           opts.on("--app SLUG", String) { |slug| app_slug = slug }
+          opts.on("--create-app") { create_app = true }
         end
         positionals = begin
           T.cast(parser.parse(args), T::Array[String])
@@ -68,7 +75,7 @@ module AiFlow
 
         owner_repo = repository_name(positionals.fetch(0))
         outcomes = @adoption.converge(
-          owner_repo: owner_repo, checkout: checkout, knowledge_repo: knowledge_repo, app_slug: app_slug,
+          owner_repo: owner_repo, checkout: checkout, knowledge_repo: knowledge_repo, app_slug: app_slug, create_app: create_app,
         )
         render(owner_repo, outcomes)
         outcomes.any?(Adoption::Outcome::Finding) ? EXIT_REPORTED : EXIT_OK
@@ -95,7 +102,11 @@ module AiFlow
         @stdout.puts("ai-flow adopt #{owner_repo}")
         outcomes.each do |outcome|
           @stdout.puts("  #{label(outcome)}  #{outcome.step}: #{outcome.detail}")
-          @stdout.puts("           → #{outcome.remedy}") if outcome.is_a?(Adoption::Outcome::Finding)
+          next unless outcome.is_a?(Adoption::Outcome::Finding)
+
+          first, *rest = outcome.remedy.lines(chomp: true)
+          @stdout.puts("           → #{first}")
+          rest.each { |line| @stdout.puts("             #{line}") }
         end
         @stdout.puts(HOST_SIDE)
       end

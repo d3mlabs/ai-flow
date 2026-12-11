@@ -245,11 +245,21 @@ comparison that settled it:
 | Audit trail           | anonymous-ish          | indistinguishable from the human        | first-class bot actor                                                                                |
 
 
-Setup is a one-time org task: register the App (permissions: contents,
-issues, pull requests — read/write; **never** `workflows`, a deliberate
-security wall — see [docs/attribution.md](docs/attribution.md)), install it
-on participating repos, and store `AI_FLOW_APP_ID` /
-`AI_FLOW_APP_PRIVATE_KEY` as org secrets. Those three grants are required:
+The App is the **owner's**: one per organization or user account, acting
+only on the repos it is installed on. An organization registers it once
+(permissions: contents, issues, pull requests — read/write; **never**
+`workflows`, a deliberate security wall — see
+[docs/attribution.md](docs/attribution.md)), installs it on participating
+repos, and stores `AI_FLOW_APP_ID` / `AI_FLOW_APP_PRIVATE_KEY` as org
+secrets. A user account gets the same App from `ai-flow adopt`: the
+command creates it through GitHub's App manifest flow (one confirm click
+in the browser), keeps its id, slug, client id and private key in dev's
+credential store (`dev cred get ai-flow app/<owner>/…`, macOS keychain or
+a 0600 file) and sets them as repository secrets on each repo the owner
+adopts — nobody's key is ever copied between owners. Lost the key? Mint a
+new one on the App's settings page and `dev cred set ai-flow
+app/<owner>/private_key < key.pem`; the next `adopt` reports the secret as
+present (rotate it with `gh secret set`). Those three grants are required:
 the first token mint of a job checks the installation holds them and fails
 closed naming the gap, rather than surfacing a missing grant as a push
 failure at the end of a long `/build`. One grant is optional — **Packages:
@@ -288,30 +298,48 @@ requesting human, whose accountability lives on the PR (`Requested by @login`, P
 
 ## Adoption checklist (per repo)
 
-`ai-flow adopt <owner/repo>` does steps 1, 2 and 6 and reports the App
-half of step 2. Run it from the adopting repo's checkout (or point
-`--checkout` at one) with a gh login that administers the org:
+Adoption is one commit, one command and two clicks. The commit is the
+repo's two dev-side lines — the `ai-flow` pin in `dependencies.rb` and the
+`agent` runner role in `dev.yml` (step 1 and step 3 below) — followed by
+`dev deps update ai-flow && dev up`, which installs ai-flow and puts
+`ai-flow adopt` on the repo's PATH. The command, from the checkout, with a
+gh login that administers the owner (`repo` scope for a user account):
 
 ```sh
 cd ~/src/my-repo
-~/src/ai-flow/exe/ai-flow adopt my-org/my-repo --knowledge-repo my-org/knowledge
+ai-flow adopt my-owner/my-repo --knowledge-repo my-org/knowledge
 ```
 
 It prints one line per step — `changed`, `settled`, or `finding` with the
 remedy under it — and exits 1 while any finding remains. It writes the
 caller workflow when absent and re-pins a caller that calls the same
-workflow at another ref (`@main`, an old series, a sha) to `@v1` (commit
-and push the written files yourself). It puts the repo on each org
-secret's selected-repositories list, writes `.github/ai-flow.yml` when
-absent, and never edits console state it cannot derive: a caller of a
-different workflow (a fork's) is reported as drift, a secret the org lacks
-is reported with the `gh secret set` command, and the App not being
-installed on the repo is reported with the settings page where it is
-added. Re-running is safe; every step settles once done. Pass `--app
-<slug>` when your org registered the App under a name other than
-`ai-flow`. Two steps are the repo's own and not the command's: installing
-the dispatcher on its hosts (step 1, second half) and runner-group
-admission (step 3). The by-hand equivalents:
+workflow at another ref (`@main`, an old series, a sha) to `@v1`, writes
+`.github/ai-flow.yml` when absent (commit and push the written files
+yourself), and reports the two dev-side lines when they are missing rather
+than editing dev's files. What it does for the identity depends on who
+owns the repo, read from GitHub:
+
+- **An organization.** The repo goes on each org secret's
+  selected-repositories list. A secret the org lacks is reported with the
+  `gh secret set` command; the App not being installed on the repo is
+  reported with the settings page where it is added (click one). Pass
+  `--app <slug>` when the org registered the App under a name other than
+  `ai-flow`; pass `--create-app` to have `adopt` register the org's App
+  through the manifest flow instead.
+- **A user account.** Org secrets do not exist and d3mlabs' App is not
+  yours, so `adopt` wires the owner's own: the App from dev's credential
+  store, or — on the first repo — created through GitHub's manifest flow,
+  the browser opening on the confirm page (click one); then the three
+  repository secrets set from the store (`CURSOR_API_KEY` from the
+  environment, the store, or a hidden prompt the first time). The App's
+  slug is written as `app:` in `.github/ai-flow.yml`. **One finding is
+  expected and stays until you act on it**: *whether the App is installed
+  cannot be read with a user account's gh login*, with the one-click
+  install link (click two). The second repo under the same owner asks
+  nothing: the store answers.
+
+Re-running is safe; every step settles once done (a present secret is
+never overwritten — rotate with `gh secret set`). The by-hand equivalents:
 
 1. Copy `templates/caller-workflow.yml` to `.github/workflows/ai-commands.yml`
   (works for code repos and the org plans repo alike), and declare ai-flow
@@ -322,10 +350,15 @@ admission (step 3). The by-hand equivalents:
    every other tool the repo declares. The caller's `@v1` is the shell of
    that 1.x dispatcher, and every job checks the two agree — a major bump
    is an edit to both.
-2. Ensure the org secrets are available to the repo (or add repo secrets):
-  `CURSOR_API_KEY` (authenticates the headless `agent` CLI on the runner)
-   and `AI_FLOW_APP_ID` / `AI_FLOW_APP_PRIVATE_KEY` (the ai-flow GitHub App —
-   required unless the caller sets `allow_token_fallback: true`). Install
+2. Ensure the three secrets reach the repo: `CURSOR_API_KEY`
+   (authenticates the headless `agent` CLI on the runner) and
+   `AI_FLOW_APP_ID` / `AI_FLOW_APP_PRIVATE_KEY` (the owner's ai-flow GitHub
+   App — required unless the caller sets `allow_token_fallback: true`). In
+   an organization they are org secrets; on a user account they are
+   repository secrets of the owner's own App (`adopt` sets them; by hand,
+   `gh secret set <name> --repo <owner/repo>` from a file, never an
+   argument). The App that signs must be the one installed on the repo —
+   another owner's key does not reach it. Install
    the App on the repo — and, if the repo pins an `image` floor, on the
    package's source repo too, with Packages: Read-only granted on the App
    (see the identity section). Our org secrets use `selected` visibility, so add
@@ -515,7 +548,7 @@ the table below says what ai-flow needs on top in each case.
 | | **Private repo** | **Public repo** |
 |---|---|---|
 | **Organization** | Org-scoped slots in a pinned runner group (`dev runner register --org --role agent --slots N` from an ai-flow checkout; `--org --ai-flow` is the one-release alias), or repo-scoped slots for a repo that wants its own (`dev runner register --ai-flow --repo-scope` from its checkout). | Org-scoped slots in a pinned runner group only. The settings below are required. |
-| **User account** | Repo-scoped slots (`dev runner register --ai-flow --slots N` from the checkout). A user account has no runner groups; none is needed for a private repo. | Self-hosted runners are not supported. Move the repo into an organization — free for public repos, and nothing else about the setup changes — or wait for hosted-runner mode ([ai-flow#142](https://github.com/d3mlabs/ai-flow/issues/142), not yet available). |
+| **User account** | Repo-scoped slots (`runner_roles: agent: { from: d3mlabs/ai-flow }` in the repo's `dev.yml`, then `dev runner register --role agent --slots N` from the checkout on the agent host). A user account has no runner groups; none is needed for a private repo. | Self-hosted runners are not supported. Move the repo into an organization — free for public repos, and nothing else about the setup changes — or wait for hosted-runner mode ([ai-flow#142](https://github.com/d3mlabs/ai-flow/issues/142), not yet available). |
 
 **Organization, private repo.** Org-scoped slots take jobs from every
 repo the `ai-flow` group selects, through the two pinned workflows;

@@ -4,12 +4,13 @@
 # - ai-flow installed on the repo's hosts as a dependency of the repo's own
 #   (a 1.x release; see the README's adoption checklist): the job's
 #   `dev up` installs it like every other tool the repo declares
-# - the org-level CURSOR_API_KEY secret (or a repo secret)
-# - the org-level AI_FLOW_APP_ID / AI_FLOW_APP_PRIVATE_KEY secrets (the
-#   ai-flow GitHub App — required; jobs fail without them unless you opt
-#   into degraded mode with `with: { allow_token_fallback: true }`)
-# - this repo in each org secret's selected-repos list (our org secrets use
-#   `selected` visibility; see the README's adoption checklist, step 2)
+# - the CURSOR_API_KEY secret and the AI_FLOW_APP_ID / AI_FLOW_APP_PRIVATE_KEY
+#   secrets of the owner's ai-flow GitHub App (required; jobs fail without
+#   them unless you opt into degraded mode with
+#   `with: { allow_token_fallback: true }`): org secrets with this repo on
+#   their selected-repos list in an organization, repository secrets on a
+#   user account — `ai-flow adopt` sets the latter from the owner's App
+#   (see the README's adoption checklist, step 2)
 # - self-hosted runners labeled per command: ai-ask / ai-edit / ai-split /
 #   ai-build / ai-learn (one box can carry all five labels; see the
 #   d3mlabs/ai-flow README)
