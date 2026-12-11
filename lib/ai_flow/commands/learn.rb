@@ -45,6 +45,13 @@ module AiFlow
       SCAN_FLAG = "--scan"
       PROMOTE_FLAG = "--promote"
 
+      # Under the container strategy the agent can enter one tree: the
+      # slot's own repo in its containerized checkout. The org knowledge
+      # repo's promote pass runs in a fresh clone of another repo, which no
+      # container on this host holds (plans#61: out of scope until a need
+      # appears) — refused with the line, never a host-side spawn.
+      class UncontainedRepoError < StandardError; end
+
       SKILLS_DIR = ".cursor/skills/learnings"
       INDEX_PATH = ".cursor/rules/learnings-index.mdc"
 
@@ -370,6 +377,14 @@ module AiFlow
         return promote(segment) if segment.flags.include?(PROMOTE_FLAG)
 
         capture(segment)
+      rescue PersistentWorkspace::BusyError => e
+        # Only the container strategy's capture workspace can be held (the
+        # slot's persistent tree, plans#61 D3); as for /build, the holder
+        # is doing this repo's work and this pass is to be re-run — a
+        # panel, not a red job.
+        refuse(segment,
+          "⏳ **/learn** — the persistent workspace for #{@context.owner_repo} is held by another run, so this " \
+          "one did not start (#{e.message}); re-run `/learn` when it is free.")
       end
 
       # ---- /build build-time capture (plans#13 capture path 2) ----
@@ -644,6 +659,8 @@ module AiFlow
         org = promote_into_org(slug, knowledge_repo, File.read(skill_path), index_line: index_line_for(slug))
         removal = drop_local_entry(slug, org.pr)
         @result_writer.write(@context, [[segment, promote_result(slug, knowledge_repo, org, removal)]])
+      rescue UncontainedRepoError => e
+        refuse(segment, "ℹ️ **/learn --promote** — #{e.message}.")
       end
 
       # The slug is the learning's name — its skill folder. A domain prefix
@@ -690,6 +707,13 @@ module AiFlow
           .returns(Promotion)
       end
       def promote_into_org(slug, knowledge_repo, skill_text, index_line:)
+        if @executor.isolation&.containerized_checkout?
+          raise UncontainedRepoError,
+            "this slot spawns the agent inside #{@context.owner_repo}'s container, which holds no checkout of " \
+            "#{knowledge_repo} — promote `#{slug}` from a host whose agent runs on the host, or draft the " \
+            "org-tier lesson on #{knowledge_repo} directly"
+        end
+
         branch = "ai/learn-promote-#{@context.owner_repo.split("/").last}-#{slug}"
         existing = @github.open_pull_request_for_head(knowledge_repo, branch)
         in_clone(knowledge_repo, branch, refine: !existing.nil?) do |clone|
@@ -982,7 +1006,7 @@ module AiFlow
         # lesson or an org-only revision has no repo counterpart to drop.
         lines << removal_note(drop_local_entry(slug, org.pr)) if File.exist?(File.join(@workdir, SKILLS_DIR, slug, "SKILL.md"))
         SlugRouting.new(slug: slug, note: lines.join("\n"), routed: true)
-      rescue GitHub::Error => e
+      rescue GitHub::Error, UncontainedRepoError => e
         SlugRouting.new(slug: slug, note: "⚠️ org routing for `#{slug}` failed (kept repo-local): #{e.message}", routed: false)
       end
 
@@ -1369,6 +1393,12 @@ module AiFlow
       def land_patch(capture, patch, result)
         source = capture.source
         existing = capture.existing
+        # The landing is dispatcher-side git with no agent pass, so it stays
+        # a worktree of the job checkout under every strategy. Under the
+        # container strategy the build checkout was a clone of its own
+        # (plans#61 D3), so the base it pinned is not in the job checkout's
+        # object store until fetched — a reachable commit, origin serves it.
+        run!(["git", "fetch", "origin", capture.base_sha], chdir: @workdir) if @executor.isolation&.containerized_checkout?
         worktree_at(source.branch, capture.base_sha) do |worktree|
           apply_patch(worktree, patch)
           promotion_notes = result ? route_promotions(worktree, result).map(&:note) : []
@@ -1426,12 +1456,18 @@ module AiFlow
 
       # ---- Workspaces ----
 
-      # An isolated worktree per capture (never disturbs the job's checked-out
-      # PR branch, safe under concurrency). Refine bases on the existing
-      # draft's branch; a fresh capture bases on the default branch.
+      # An isolated checkout per capture (never disturbs the job's
+      # checked-out PR branch, safe under concurrency), on `branch`. Refine
+      # bases on the existing draft's branch; a fresh capture bases on the
+      # default branch. A disposable worktree by default; under the
+      # container strategy the slot's persistent clone (plans#61 D3): the
+      # agent pass needs a checkout dev keeps a container for, and the
+      # slot has one tree — /build's — so the capture shares it, resynced
+      # cold on entry as every run is, the lock serializing the two.
       #
-      # @yieldparam worktree [String] the worktree's path
+      # @yieldparam worktree [String] the checkout's path
       # @return [Object] the block's value
+      # @raise [PersistentWorkspace::BusyError] when the slot's tree is held
       sig do
         type_parameters(:Result)
           .params(
@@ -1443,14 +1479,24 @@ module AiFlow
       def in_worktree(branch, refine:, &blk)
         default = @github.default_branch(@context.owner_repo)
         base_ref = refine ? branch : default
-        run!(["git", "fetch", "origin", base_ref], chdir: @workdir)
-        worktree_at(branch, "origin/#{base_ref}", &blk)
+        unless @executor.isolation&.containerized_checkout?
+          run!(["git", "fetch", "origin", base_ref], chdir: @workdir)
+          return worktree_at(branch, "origin/#{base_ref}", &blk)
+        end
+
+        workspace = PersistentWorkspace.new(repo: @context.owner_repo, job_checkout: @workdir, executor: @executor)
+        workspace.acquire(base_ref: base_ref) do |checkout|
+          run!(["git", "checkout", "-B", branch], chdir: checkout)
+          yield checkout
+        end
       end
 
       # An isolated worktree for `branch` starting at a commit the job
       # checkout already has — a fetched remote ref, or a capture's pinned
       # base sha (the build worktree shared this object store, so the sha
-      # it was added from is here).
+      # it was added from is here; a build clone's base is fetched first,
+      # see land_patch). No agent runs in it, so it is a worktree under
+      # every strategy.
       #
       # @param branch [String] the branch to (re)create at the start point
       # @param start_point [String] a commit-ish known to the job checkout

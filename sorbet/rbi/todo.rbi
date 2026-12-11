@@ -72,6 +72,7 @@ module AiFlow::AdoptionTest::When; end
 module AiFlow::AgentIsolationTest::Cleanup; end
 module AiFlow::AgentIsolationTest::Expect; end
 module AiFlow::AgentIsolationTest::Then; end
+module AiFlow::AgentIsolationTest::Where; end
 module AiFlow::AgentOutputTest::Cleanup; end
 module AiFlow::AgentOutputTest::Expect; end
 module AiFlow::AgentOutputTest::Then; end
@@ -120,6 +121,7 @@ module AiFlow::DispatcherTest::Cleanup; end
 module AiFlow::DispatcherTest::Then; end
 module AiFlow::ExecutorTest::Cleanup; end
 module AiFlow::ExecutorTest::Then; end
+module AiFlow::ExecutorTest::Where; end
 module AiFlow::GitHubTest::Cleanup; end
 module AiFlow::GitHubTest::Expect; end
 module AiFlow::GitHubTest::Given; end
@@ -131,6 +133,7 @@ module AiFlow::OrgInvariantsTest::Cleanup; end
 module AiFlow::OrgInvariantsTest::Then; end
 module AiFlow::PersistentWorkspaceTest::Cleanup; end
 module AiFlow::PersistentWorkspaceTest::Expect; end
+module AiFlow::PersistentWorkspaceTest::Then; end
 module AiFlow::PersistentWorkspaceTest::When; end
 module AiFlow::PersistentWorkspaceTest::Where; end
 module AiFlow::PlanBodyTest::Cleanup; end
@@ -160,5 +163,7 @@ module AiFlow::TokenProviderTest::Cleanup; end
 module AiFlow::TokenProviderTest::Then; end
 module AiFlow::ValueEqualityTest::Where; end
 module AiFlow::WorkspaceProvisionerTest::Cleanup; end
+module AiFlow::WorkspaceProvisionerTest::Then; end
+module AiFlow::WorkspaceProvisionerTest::Where; end
 module ThinShellTest::Then; end
 module ThinShellTest::Where; end

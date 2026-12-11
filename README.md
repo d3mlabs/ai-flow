@@ -485,8 +485,9 @@ never overwritten — rotate with `gh secret set`). The by-hand equivalents:
    knowledge repo `--promote` targets) and `learn: { on_build: false }` (opt
    out of `/build`'s capture pass) — plus the agent-lane opt-ins:
    `workspace: persistent` (one durable warm checkout for /build instead of
-   a disposable tmpdir) and `mcp:` (server allowlist + session start/stop
-   hooks); see
+   a disposable tmpdir; implied, as a clone of its own, on a slot whose
+   agent runs inside the project's container) and `mcp:` (server allowlist
+   + session start/stop hooks); see
    [docs/architecture.md](docs/architecture.md#mcp-policy-per-identity-per-workdir).
 7. Optional: copy `templates/hooks.json` to `.cursor/hooks.json` for plan
   auto-push via `dev plan`.
