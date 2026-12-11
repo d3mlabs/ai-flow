@@ -36,9 +36,14 @@ propose a retirement, a consolidation, or a glob-scoped sub-index split.
   the one subprocess boundary (auth injected per spawn).
   → .cursor/skills/architecture/dispatch-seams/
 - [architecture/workflows-wall] The App deliberately lacks the `workflows`
-  permission: agent-proposed workflow diffs never commit — they surface as
-  suggested patches, and workflow/caller changes are human-pushed.
-  → .cursor/skills/architecture/workflows-wall/
+ permission: agent-proposed workflow diffs never commit — they surface as
+ suggested patches, and workflow/caller changes are human-pushed.
+ → .cursor/skills/architecture/workflows-wall/
+- [architecture/agent-workspaces] The spawn strategy, not the command,
+ decides the form of any checkout the agent enters: under the container
+ strategy the only tree is the slot's persistent clone (implied, `dev
+ up`-equipped); every other tree is refused, never spawned host-side.
+ → .cursor/skills/architecture/agent-workspaces/
 
 ## org tier
 
