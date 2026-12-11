@@ -367,21 +367,51 @@ flowchart TD
 `ai-flow adopt <owner/repo>` is the one of the executable's four commands
 meant for a human's terminal (`dispatch` and `gate` are the workflows',
 `version` the job log's). `Cli` turns argv into the subcommand and is the
-one place a typed error becomes an exit status; `Adoption` runs four
-steps in order
-and returns one `Outcome` per step — `Changed`, `Settled`, or `Finding`
-with a remedy — which `Cli::Adopt` renders. Every step is a relationship
-between the repo and ai-flow's GitHub-side service, which is what ai-flow
-can derive: `CallerWorkflow` writes `.github/workflows/ai-commands.yml`
-from the caller template when absent and, when present, parses the ref its
-job `uses:` (`ReusableWorkflowRef`) — the same workflow at another ref is
-re-pinned in place to the series tag, a different workflow is a finding;
-`RepoConfigFile` writes `.github/ai-flow.yml` from its template,
-`knowledge_repo:` filled from `--knowledge-repo`; `SecretAccess` puts the
-repo on each of `Adoption::SECRETS`' selected-repositories list through
-`GitHub#add_org_secret_repository`, idempotently; `AppInstallation` reads
-the org's installations and reports whether the App covers the repo —
-installing needs the App's own credentials, so there is no write.
+one place a typed error becomes an exit status; `Adoption` resolves the
+repository once (`GitHub#repository`, whose `owner` carries the owner's
+kind, user or organization), runs its steps in order and returns one
+`Outcome` per step — `Changed`, `Settled`, or `Finding` with a remedy —
+which `Cli::Adopt` renders. Every step is a relationship between the repo
+and something ai-flow can derive or act on:
+
+- `CallerWorkflow` writes `.github/workflows/ai-commands.yml` from the
+  caller template when absent and, when present, parses the ref its job
+  `uses:` (`ReusableWorkflowRef`) — the same workflow at another ref is
+  re-pinned in place to the series tag, a different workflow is a finding.
+- `OwnerApp` resolves the owner's App. Its record (id, slug, client id,
+  private key) lives in dev's credential store under the `ai-flow`
+  namespace, reached through `CredentialStore` — `dev cred get` / `dev
+  cred set` over stdin, ai-flow's one seam to dev's store, never a
+  `require`. A full record is settled; a partial one is a finding naming
+  the `dev cred set` to run. With none, a user account (or an org with
+  `--create-app`) gets one through GitHub's App manifest flow:
+  `LoopbackHandoff` listens on `127.0.0.1` at a kernel-picked port,
+  `Browser` opens its page, which is `AppManifest`'s auto-submitting form
+  (`public: false`, no webhook, the three write and two read permissions,
+  never `workflows`); GitHub redirects the confirm back to the listener
+  with a code, `GitHub#convert_app_manifest` exchanges it, and the four
+  fields go to the store. The next repo under the same owner finds them
+  there.
+- `RepoConfigFile` writes `.github/ai-flow.yml` from its template,
+  `knowledge_repo:` filled from `--knowledge-repo` and `app:` from the
+  owner's App when there is one.
+- The secrets, by owner kind. An organization: `SecretAccess` puts the
+  repo on each of `Adoption::SECRETS`' selected-repositories list through
+  `GitHub#add_org_secret_repository`, idempotently. A user account:
+  `RepoSecrets` sets each absent repository secret through `gh secret set
+  --repo` over stdin, the App fields from the store and `CURSOR_API_KEY`
+  through `CursorApiKey` (the environment, then the store, then a hidden
+  prompt at a terminal, stored for next time); a present secret is left as
+  it is.
+- `AppInstallation` reads an org's installations and reports whether the
+  App covers the repo; on a user account the installations are not
+  readable with the adopter's login, so the finding carries the install
+  link (`/apps/<slug>/installations/new`). Installing is a click with the
+  owner's own session either way; there is no write.
+- `DevLines` reports dev's two lines when absent, and writes neither:
+  the `ai-flow` pin, checked as `dev deps path ai-flow` in the checkout
+  (installed by `dev up` or not — no parsing of `dependencies.rb`), and
+  the `agent` runner role, read from `dev.yml`'s `runner_roles`.
 
 `Adoption::SECRETS` is the documented literal for the three names the
 reusable workflow declares under `workflow_call.secrets` and the caller
@@ -390,12 +420,13 @@ template forwards; a test holds the three lists equal. The expected
 `v<major>` of the checkout's `VERSION`; a test holds the template at that
 tag.
 
-Two acts of adoption are not steps because they are the adopter's, not
-ai-flow's. Installing the dispatcher on the adopter's hosts is the
-adopter's own dependency declaration, read by its `dev up` like any tool
-it installs; `adopt` never reads or writes the adopter's manifest. Which
-release that is the job checks at run time (below, *Deployment*). Runner-
-group admission is `dev runner register --org` from the repo's checkout.
+The two dev-side lines are reported, not written, because both files are
+dev's: the pin's group is the adopter's choice (which hosts hold ai-flow)
+and the role's spelling is dev's to change. Installing the dispatcher on
+the adopter's hosts is therefore the adopter's own dependency declaration,
+read by its `dev up` like any tool it installs; which release that is the
+job checks at run time (below, *Deployment*). The agent lane is `dev
+runner register --role agent` from the repo's checkout on the agent host.
 
 ## Per-repo config: .github/ai-flow.yml
 
