@@ -647,6 +647,15 @@ sudo, the runner's home). What the strategy does change is the
 workspace's form — the agent's checkout is the slot's persistent clone,
 brought up with `dev up` ([Under the container
 strategy](#under-the-container-strategy-a-clone-implied-shared-with-learn)).
+What the wall itself costs is the strategy's too: `docker exec` is a
+client, so the `Executor`'s reap delivers each escalation step inside as
+well (`dev container exec -- pkill -<signal> -f <argv[0] pattern>`, exact
+because one container holds one slot's one agent), and a bare
+`cursor-agent` stays bare on the spawn — the container's PATH resolves
+it, where the `HostUser` spawn needs a path resolved on the dispatcher's
+PATH because sudo looks commands up through `secure_path`. The prompt
+contract tells the agent dev's commands run natively inside and there is
+no engine to want.
 
 ## MCP policy: per-identity, per-workdir
 

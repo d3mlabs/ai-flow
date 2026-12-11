@@ -146,8 +146,11 @@ module AiFlow
       # The isolated-mode prompt contract (empty when isolation is off, so
       # non-split hosts see zero prompt change). Appended by Agent#launch to
       # every pass's prompt — the one seam all commands cross. The opening
-      # clause names the boundary the strategy draws; the WANTED channel
-      # that follows is the same under both.
+      # clause names the boundary the strategy draws — and, for the
+      # container, what the wall means for the work: dev's commands are
+      # native inside and there is no engine, so a missing docker is the
+      # design, not a want; the WANTED channel that follows is the same
+      # under both.
       #
       # @param isolation [AiFlow::AgentIsolation, nil]
       # @return [String] "" or the contract block (no trailing newline)
@@ -159,7 +162,8 @@ module AiFlow
                    when AgentIsolation::HostUser
                      "you run as the unprivileged user `#{isolation.user}`"
                    when AgentIsolation::Container
-                     "you run inside the project's container, as its user; the host beyond the container is not yours"
+                     "you run inside the project's container, as its user — dev commands run natively there " \
+                       "and there is no container engine to reach for; the host beyond the container is not yours"
                    else T.absurd(isolation)
                    end
         <<~CONTRACT.strip

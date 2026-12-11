@@ -27,13 +27,18 @@ class AiFlow::DenialsTest < Minitest::Test
   end
 
   # plans#61: the container strategy draws its boundary at the container,
-  # not at a uid; the WANTED channel is the same contract.
+  # not at a uid; the WANTED channel is the same contract. The clause also
+  # tells the agent what the wall means for its work — dev's commands are
+  # native inside, and there is no engine to want — so a missing docker
+  # never becomes a WANTED line or a workaround.
   test "prompt contract under the container strategy names the container and keeps the WANTED line form" do
     Given "a container posture"
     contract = AiFlow::Denials.prompt_contract(AiFlow::AgentIsolation::Container.new)
 
     Expect "the contract names the container, no OS user, and the same channel"
     contract.include?("inside the project's container")
+    contract.include?("dev commands run natively")
+    contract.include?("no container engine")
     !contract.include?("unprivileged user")
     contract.include?("WANTED: <path or capability> — <why it would have helped>")
     contract.match?(/never work around/i)
