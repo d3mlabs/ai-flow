@@ -10,7 +10,7 @@
 require "dev/deps"
 
 Dev::Deps.define do
-  ruby "4.0.6"
+  ruby "4.0.6", tap: "d3mlabs/d3mlabs"
 
   # The headless Cursor agent CLI every command drives (Agent is the one
   # seam to it). A cask: Homebrew publishes no versions for it, so the pin
