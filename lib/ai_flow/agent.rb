@@ -555,18 +555,21 @@ module AiFlow
     # The agent CLI to spawn: `cursor-agent`, the one binary the cursor-cli
     # cask installs (a fresh runner slot has nothing else on its PATH —
     # #118), unless AI_FLOW_AGENT_BIN names another. A bare name is
-    # resolved through the dispatcher's PATH here, because the spawn goes
-    # through sudo (AgentIsolation::HostUser#spawn_prefix) and sudo looks the
-    # command up through sudoers' secure_path, not the caller's PATH —
-    # on a Linux host whose CLI lives under a Linuxbrew prefix that is
-    # `sudo: 'cursor-agent': command not found` (#138). A name no
-    # PATH entry holds stays bare so the spawn's own error names it.
+    # resolved through the dispatcher's PATH here when the spawn strategy
+    # cannot resolve it itself (AgentIsolation#resolves_bare_binary?): sudo
+    # looks the command up through sudoers' secure_path, not the caller's
+    # PATH — on a Linux host whose CLI lives under a Linuxbrew prefix that
+    # is `sudo: 'cursor-agent': command not found` (#138). Inside the
+    # project's container the name stays bare: the container's own PATH
+    # holds the CLI, and a host path may not exist there (plans#61). A
+    # name no PATH entry holds stays bare so the spawn's own error names it.
     #
     # @return [String]
     sig { returns(String) }
     def binary
       name = ENV.fetch("AI_FLOW_AGENT_BIN", "cursor-agent")
       return name if name.include?(File::SEPARATOR)
+      return name if @executor.isolation&.resolves_bare_binary?
 
       found = @path.split(File::PATH_SEPARATOR).map { |dir| File.join(dir, name) }
         .find { |candidate| File.file?(candidate) && File.executable?(candidate) }

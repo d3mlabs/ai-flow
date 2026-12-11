@@ -199,7 +199,10 @@ module AiFlow
     #
     # After the block returns, stdin closes (an ACP server exits on EOF);
     # a child that lingers past reap_timeout is TERMed, then KILLed — a
-    # hung agent must never wedge the dispatcher.
+    # hung agent must never wedge the dispatcher. Under a strategy whose
+    # child is only the agent's client (dev's exec into the container,
+    # plans#61), each signal also goes to the agent inside, named by the
+    # spawned argv[0], so it does not outlive its client.
     #
     # @param argv [Array<String>] command and arguments
     # @param chdir [String, nil] working directory
@@ -221,6 +224,8 @@ module AiFlow
       ).returns([String, T::Boolean])
     end
     def duplex(*argv, chdir: nil, env: {}, isolate: false, reap_timeout: 10, &blk)
+      posture = isolate ? @isolation : nil
+      process = File.basename(T.must(argv.first))
       argv, full_env = compose_spawn(argv, chdir: chdir, env: env, isolate: isolate)
       opts = chdir ? { chdir: chdir } : {}
       err = T.let("", String)
@@ -235,7 +240,7 @@ module AiFlow
         end
         # Reap before draining: the stderr read only finishes when the
         # child exits, so a lingering child must be signaled first.
-        reap(wait_thread, reap_timeout)
+        reap(wait_thread, reap_timeout, posture: posture, process: process, chdir: chdir)
         err = drain.value.to_s
         wait_thread.value
       end
@@ -311,17 +316,64 @@ module AiFlow
     #
     # @param wait_thread [Process::Waiter]
     # @param timeout [Numeric] seconds per escalation step
+    # @param posture [AiFlow::AgentIsolation, nil] the strategy this spawn
+    #   ran under, nil when it ran as the dispatcher
+    # @param process [String] the spawned argv[0]'s basename — what the
+    #   strategy's kill names inside
+    # @param chdir [String, nil] the spawn's workspace, where the kill runs
     # @return [void]
-    sig { params(wait_thread: Thread, timeout: Numeric).void }
-    def reap(wait_thread, timeout)
+    sig do
+      params(
+        wait_thread: Thread,
+        timeout: Numeric,
+        posture: T.nilable(AgentIsolation),
+        process: String,
+        chdir: T.nilable(String),
+      ).void
+    end
+    def reap(wait_thread, timeout, posture:, process:, chdir:)
       return if wait_thread.join(timeout)
 
       pid = T.unsafe(wait_thread).pid
-      best_effort_kill("TERM", pid)
+      signal_agent("TERM", pid, posture: posture, process: process, chdir: chdir)
       return if wait_thread.join(timeout)
 
-      best_effort_kill("KILL", pid)
+      signal_agent("KILL", pid, posture: posture, process: process, chdir: chdir)
       wait_thread.join
+    end
+
+    # One escalation step, delivered both ways: inside first, through the
+    # strategy's kill when it has one (the agent is the target; its client
+    # follows on its own), then to the child, which is what guarantees the
+    # wait ends. A kill inside that fails is said on stderr and never
+    # raised — the run's work is done by now, and the line is the one
+    # trace of an agent left running in its container; pkill matching
+    # nothing (the agent already gone) is silent, as it should be.
+    #
+    # @param signal [String] TERM or KILL
+    # @param pid [Integer] the spawn's child
+    # @param posture [AiFlow::AgentIsolation, nil]
+    # @param process [String]
+    # @param chdir [String, nil]
+    # @return [void]
+    sig do
+      params(
+        signal: String,
+        pid: Integer,
+        posture: T.nilable(AgentIsolation),
+        process: String,
+        chdir: T.nilable(String),
+      ).void
+    end
+    def signal_agent(signal, pid, posture:, process:, chdir:)
+      kill = posture&.agent_kill(signal: signal, process: process)
+      if kill
+        # T.unsafe: splatting a runtime-sized argv (srb.help/7019).
+        _out, err, ok = T.unsafe(self).capture(*kill, chdir: chdir)
+        failure = err.strip.lines.first&.strip.to_s
+        $stderr.puts "ai-flow: the agent's in-container #{signal} failed: #{failure}" if !ok && !failure.empty?
+      end
+      best_effort_kill(signal, pid)
     end
 
     # A signal that tolerates losing the race: the child may exit between

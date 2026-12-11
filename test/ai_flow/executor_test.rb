@@ -60,6 +60,29 @@ class MarkerContainerIsolation < AiFlow::AgentIsolation::Container
   end
 end unless defined?(MarkerContainerIsolation)
 
+# The container strategy with its in-container kill swapped for a recorder:
+# each kill appends "<signal> <process> <cwd>" to a log file, so the reap's
+# escalation inside the wall is observable without a container. The kill
+# runs as a real subprocess through the Executor, as dev's would.
+class RecordingKillIsolation < MarkerContainerIsolation
+  attr_reader :log
+
+  def initialize(log, fail_with: nil)
+    super()
+    @log = log
+    @fail_with = fail_with
+  end
+
+  def agent_kill(signal:, process:)
+    script = if @fail_with
+      "warn #{@fail_with.inspect}; exit 127"
+    else
+      "File.write(ARGV[0], ARGV[1] + ' ' + ARGV[2] + ' ' + Dir.pwd + \"\\n\", mode: 'a')"
+    end
+    [RbConfig.ruby, "-e", script, @log, signal, process]
+  end
+end unless defined?(RecordingKillIsolation)
+
 transform!(RSpock::AST::Transformation)
 class AiFlow::ExecutorTest < Minitest::Test
   RUBY = RbConfig.ruby
@@ -544,6 +567,95 @@ class AiFlow::ExecutorTest < Minitest::Test
 
     Cleanup
     nil
+  end
+
+  # plans#61 D4: under the container strategy the spawn's child is dev's
+  # exec into the container — a client whose death stops at the wall. Each
+  # escalation step also delivers the signal inside, from the workspace
+  # (dev resolves the container from the cwd), naming the agent by the
+  # spawned argv[0].
+  test "under the container strategy the reap signals the agent inside at each step — TERM, then KILL, from the workspace" do
+    Given "a container-strategy executor with a recording kill, a workspace, and a child that shrugs off TERM"
+    dir = Dir.mktmpdir("ai-flow-executor-kill-")
+    log = File.join(dir, "kills.log")
+    executor = AiFlow::Executor.new(isolation: RecordingKillIsolation.new(log))
+
+    When "the reap window passes twice"
+    _err, ok = executor.duplex(
+      RUBY, "-e", 'trap("TERM") {}; sleep 60',
+      chdir: dir, isolate: true, reap_timeout: 0.2,
+    ) { |_to_child, _from_child| nil }
+
+    Then "both signals went inside, in order, with the agent's name and the workspace as cwd"
+    !ok
+    File.read(log).lines.map(&:chomp) == [
+      "TERM #{File.basename(RUBY)} #{File.realpath(dir)}",
+      "KILL #{File.basename(RUBY)} #{File.realpath(dir)}",
+    ]
+
+    Cleanup
+    FileUtils.rm_rf(dir)
+  end
+
+  test "a child that exits clean on stdin EOF is never killed inside — the exec'd agent is gone with its client" do
+    Given "a container-strategy executor with a recording kill and a child that exits on EOF"
+    dir = Dir.mktmpdir("ai-flow-executor-kill-")
+    log = File.join(dir, "kills.log")
+    executor = AiFlow::Executor.new(isolation: RecordingKillIsolation.new(log))
+
+    When "the block finishes"
+    _err, ok = executor.duplex(
+      RUBY, "-e", "$stdin.read",
+      chdir: dir, isolate: true, reap_timeout: 5,
+    ) { |_to_child, _from_child| nil }
+
+    Then "clean exit, no kill recorded"
+    ok
+    !File.exist?(log)
+
+    Cleanup
+    FileUtils.rm_rf(dir)
+  end
+
+  test "a non-isolated duplex never reaches for the strategy's kill" do
+    Given "a container-strategy executor with a recording kill and a lingering child spawned without isolate:"
+    dir = Dir.mktmpdir("ai-flow-executor-kill-")
+    log = File.join(dir, "kills.log")
+    executor = AiFlow::Executor.new(isolation: RecordingKillIsolation.new(log))
+
+    When "the reap escalates"
+    _err, ok = executor.duplex(RUBY, "-e", "sleep 60", chdir: dir, reap_timeout: 0.2) { |_to_child, _from_child| nil }
+
+    Then "the child was reaped by signal alone"
+    !ok
+    !File.exist?(log)
+
+    Cleanup
+    FileUtils.rm_rf(dir)
+  end
+
+  # The kill inside is best-effort like the signals outside: a container
+  # without pkill, or dev refusing, must not fail a run whose agent work is
+  # done — but it is the one trace of an agent left running in the
+  # container (the parent plan's pile-up tripwire), so it is said on stderr.
+  test "an in-container kill that fails is reported on stderr and the reap still finishes by signal" do
+    Given "a container-strategy executor whose kill fails the way a missing pkill does"
+    dir = Dir.mktmpdir("ai-flow-executor-kill-")
+    log = File.join(dir, "kills.log")
+    executor = AiFlow::Executor.new(isolation: RecordingKillIsolation.new(log, fail_with: 'exec: "pkill": executable file not found'))
+
+    When "the reap escalates"
+    ok = T.let(nil, T.nilable(T::Boolean))
+    err = capture_io do
+      _err, ok = executor.duplex(RUBY, "-e", "sleep 60", chdir: dir, isolate: true, reap_timeout: 0.2) { |_to_child, _from_child| nil }
+    end.last
+
+    Then "duplex returned, the failure is named once per signal attempted"
+    ok == false
+    err.include?("ai-flow: the agent's in-container TERM failed: exec: \"pkill\": executable file not found")
+
+    Cleanup
+    FileUtils.rm_rf(dir)
   end
 
   test "the reap's kill tolerates a child that exited in the race window" do

@@ -20,7 +20,8 @@ module AiFlow
   #   keeps for the checkout, through `dev container exec`; the container
   #   is the boundary (no socket, no sudo, no runner home) and the
   #   container's user is the runner's own ids, so nothing surrounds the
-  #   prefix.
+  #   prefix except what the wall itself costs — the reap's kill must
+  #   reach inside, and a bare binary name resolves inside.
   #
   # Which strategy a slot runs is a registration-time fact `dev runner
   # register` writes into the runner service env (a LaunchAgent plist on a
@@ -151,6 +152,26 @@ module AiFlow
     # @return [void]
     sig { abstract.params(dir: String).void }
     def share_workspace(dir); end
+
+    # The command that delivers a signal to the agent itself when a signal
+    # to the spawn's own child cannot reach it; nil when signaling the
+    # child is enough. The Executor's reap sends every escalation step
+    # both ways: the child, so its pipes close and the wait ends, and this,
+    # so the agent does not outlive its client.
+    #
+    # @param signal [String] a signal name without the SIG prefix (TERM, KILL)
+    # @param process [String] the agent's process name — argv[0]'s basename
+    # @return [Array<String>, nil] argv the dispatcher runs from the workspace
+    sig { abstract.params(signal: String, process: String).returns(T.nilable(T::Array[String])) }
+    def agent_kill(signal:, process:); end
+
+    # Whether the spawn itself finds a bare agent-CLI name through the PATH
+    # it runs with; false when the prefix looks commands up elsewhere and
+    # the Agent must hand it a path resolved on the dispatcher's PATH.
+    #
+    # @return [Boolean]
+    sig { abstract.returns(T::Boolean) }
+    def resolves_bare_binary?; end
 
     # The one allowlist as a prefix renders it: PRESERVED_ENV_KEYS plus
     # this strategy's overlay keys, comma-joined for a `--preserve-env=`
@@ -322,6 +343,29 @@ module AiFlow
         FileUtils.chown(nil, @group, dir)
         FileUtils.chmod(0o2770, dir)
       end
+
+      # Nothing beyond the child: sudo relays the signals it can catch to
+      # the agent, and the agent user is shared by every slot on the host,
+      # so a kill by process name would not be exact.
+      #
+      # @param signal [String]
+      # @param process [String]
+      # @return [nil]
+      sig { override.params(signal: String, process: String).returns(T.nilable(T::Array[String])) }
+      def agent_kill(signal:, process:)
+        nil
+      end
+
+      # sudo looks the command up through sudoers' secure_path, not the
+      # caller's PATH — on a Linux host whose CLI lives under a Linuxbrew
+      # prefix that is `sudo: 'cursor-agent': command not found` (#138) —
+      # so the Agent resolves a bare name before the prefix sees it.
+      #
+      # @return [false]
+      sig { override.returns(T::Boolean) }
+      def resolves_bare_binary?
+        false
+      end
     end
 
     # The container boundary (plans#61): the agent spawns inside the
@@ -352,10 +396,51 @@ module AiFlow
       # (dev#961).
       SPAWN_VALUE = "container"
 
+      # dev's verb that runs an argv inside the checkout's container — the
+      # spawn's prefix and the reap's kill both enter through it.
+      DEV_EXEC = T.let(%w[dev container exec].freeze, T::Array[String])
+
+      # The characters a POSIX extended regexp reads as operators, escaped
+      # when a process name is spelled into pkill's pattern. `-` is not one
+      # outside a bracket, and escaping it is undefined in ERE.
+      ERE_OPERATORS = /[.\[\]{}()*+?|^$\\]/
+
       # @return [Array<String>]
       sig { override.returns(T::Array[String]) }
       def spawn_prefix
-        ["dev", "container", "exec", "--preserve-env=#{preserved_env}", "--"]
+        DEV_EXEC + ["--preserve-env=#{preserved_env}", "--"]
+      end
+
+      # `docker exec` is a client: its death — the Executor's TERM/KILL of
+      # the spawn's child — stops at the container wall, and the agent runs
+      # on. The kill goes through the same verb and is exact because one
+      # container holds one slot's one agent.
+      #
+      # The match is on the full command line (-f), anchored at argv[0],
+      # not on the process name: the cursor-cli cask's `cursor-agent` is a
+      # bash wrapper that `exec -a "$0"`s node, and node names its main
+      # thread, so the name pkill's -x would see is `MainThread`. argv[0]
+      # is the path the wrapper was invoked by (`/…/bin/cursor-agent`) or
+      # the bare name; the pattern takes either and skips a command line
+      # that merely mentions the name among its arguments.
+      #
+      # @param signal [String]
+      # @param process [String]
+      # @return [Array<String>]
+      sig { override.params(signal: String, process: String).returns(T.nilable(T::Array[String])) }
+      def agent_kill(signal:, process:)
+        literal = process.gsub(ERE_OPERATORS) { |operator| "\\#{operator}" }
+        DEV_EXEC + ["--", "pkill", "-#{signal}", "-f", "^([^ ]*/)?#{literal}( |$)"]
+      end
+
+      # docker exec looks the command up in the container's PATH, where the
+      # Linuxbrew prefix volume the lock populated holds the CLI; a path
+      # resolved on the host would name the dispatcher's tree.
+      #
+      # @return [true]
+      sig { override.returns(T::Boolean) }
+      def resolves_bare_binary?
+        true
       end
 
       # Nothing: the container's user has a file credential store by
