@@ -70,6 +70,7 @@ module AiFlow::AdoptionTest::Given; end
 module AiFlow::AdoptionTest::Then; end
 module AiFlow::AdoptionTest::When; end
 module AiFlow::AgentIsolationTest::Cleanup; end
+module AiFlow::AgentIsolationTest::Expect; end
 module AiFlow::AgentIsolationTest::Then; end
 module AiFlow::AgentOutputTest::Cleanup; end
 module AiFlow::AgentOutputTest::Expect; end

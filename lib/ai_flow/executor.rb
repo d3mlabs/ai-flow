@@ -38,8 +38,8 @@ module AiFlow
     # @param token_provider [AiFlow::TokenProvider, nil] nil (local runs)
     #   means ambient auth — the developer's own gh/git login
     # @param isolation [AiFlow::AgentIsolation, nil] nil (the env default
-    #   when AI_FLOW_AGENT_USER is unset) means the agent spawns as the
-    #   dispatcher — today's behavior, local dev and tests unchanged
+    #   when the service env names no strategy) means the agent spawns as
+    #   the dispatcher — today's behavior, local dev and tests unchanged
     sig { params(token_provider: T.nilable(TokenProvider), isolation: T.nilable(AgentIsolation)).void }
     def initialize(token_provider: nil, isolation: AgentIsolation.from_env)
       @token_provider = token_provider
@@ -250,13 +250,14 @@ module AiFlow
     # The one seam that turns a stream/duplex call into what popen3 runs —
     # argv and the full child env — so the isolation posture is composed
     # in exactly one place (plans#26). Under isolation the argv gains the
-    # sudo prefix and the env the agent overlay carries, and a chdir'd spawn
-    # gains the workspace's safe.directory as the next GIT_CONFIG slot
-    # (#101): git refuses the dispatcher-owned checkout for the agent uid,
-    # and this is the only way to tell it otherwise without writing a file.
-    # Appended after the full composition so it lands behind whatever auth
-    # slot the provider or the caller's overlay contributed, never on top
-    # of it.
+    # strategy's prefix (sudo, or dev's exec into the container) and the
+    # env the strategy's overlay carries, and a chdir'd spawn gains the
+    # workspace's safe.directory as the next GIT_CONFIG slot when the
+    # strategy asks for one (#101): git refuses the dispatcher-owned
+    # checkout for a different agent uid, and this is the only way to tell
+    # it otherwise without writing a file. Appended after the full
+    # composition so it lands behind whatever auth slot the provider or
+    # the caller's overlay contributed, never on top of it.
     #
     # @param argv [Array<String>] command and arguments
     # @param chdir [String, nil] working directory
@@ -277,7 +278,8 @@ module AiFlow
       return [argv, spawn_env(env)] unless isolation
 
       full_env = spawn_env(isolation.redirect_env.merge(env))
-      full_env = append_git_config(full_env, *isolation.safe_directory_config(chdir)) if chdir
+      safe_directory = chdir && isolation.safe_directory_config(chdir)
+      full_env = append_git_config(full_env, *safe_directory) if safe_directory
       [isolation.spawn_prefix + argv, full_env]
     end
 

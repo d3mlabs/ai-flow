@@ -563,10 +563,20 @@ the tree under test is the dispatcher.
 
 ## Agent hosts
 
-The OS-user split (plans#26, `AgentIsolation`) has one mechanism and two
-platforms. dev converges the host facts (`dev runner register`) and hands
-ai-flow what it needs through the runner service env; nothing below is
-read from the host directly.
+`AgentIsolation` is the agent's spawn strategy, a sealed role with two
+implementations the `Executor` composes against without asking which it
+holds: `HostUser` — the OS-user split (plans#26), one mechanism on two
+platforms, described in this section — and `Container` — the agent
+spawned inside the project's persistent container through `dev container
+exec --preserve-env=<allowlist> --` on a Linux host serving an
+image-built repo (plans#61). The runner service env selects: `AI_FLOW_AGENT_USER`
+names a `HostUser`, `AI_FLOW_AGENT_SPAWN=container` a `Container`, neither
+means no isolation, and both at once or a value ai-flow has no strategy
+for fail closed before any spawn. One `PRESERVED_ENV_KEYS` is the
+allowlist both prefixes render; a test holds the two renderings to the
+same set. dev converges the host facts (`dev runner register`) and hands
+ai-flow what it needs through that env; nothing below is read from the
+host directly.
 
 | | Mac (workstation, cellbound-3d's lane) | Linux dev host (the box, plans#59) |
 |---|---|---|
@@ -579,13 +589,17 @@ read from the host directly.
 | Agent CLI | `cursor-cli` cask, the operator's brew prefix | `cursor-cli` cask, the runner user's Linuxbrew prefix |
 | Container engine for the agent | its own colima VM, when the repo pins an `image` | none — the runner user's docker socket is root-equivalent and never crosses the user line; an image-built repo's agent runs *inside* the project's container (plans#61) |
 
-The spawn is identical on both: `sudo -n -H -u <agent> --preserve-env=<allowlist> --`
+The `HostUser` spawn is identical on both: `sudo -n -H -u <agent> --preserve-env=<allowlist> --`
 under a NOPASSWD SETENV rule, the agent CLI's credential store pointed at
 a file, the gem env left as the project's (dev's per-project gem home under
 the data root, group-writable), the fresh workspace leaf `chgrp`'d to the
 shared group and `2770`. What differs is who the grantor is and where durable paths
 live — facts dev owns, named above so a reader can tell which host a log
-line came from.
+line came from. Under `Container` nothing surrounds the prefix: the
+container's user is the runner's own ids over the bind-mounted checkout,
+so there is no `safe.directory` entry, no group share and no overlay —
+the boundary is what the container does not hold (the docker socket,
+sudo, the runner's home).
 
 ## MCP policy: per-identity, per-workdir
 

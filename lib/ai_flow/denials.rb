@@ -145,7 +145,9 @@ module AiFlow
 
       # The isolated-mode prompt contract (empty when isolation is off, so
       # non-split hosts see zero prompt change). Appended by Agent#launch to
-      # every pass's prompt — the one seam all commands cross.
+      # every pass's prompt — the one seam all commands cross. The opening
+      # clause names the boundary the strategy draws; the WANTED channel
+      # that follows is the same under both.
       #
       # @param isolation [AiFlow::AgentIsolation, nil]
       # @return [String] "" or the contract block (no trailing newline)
@@ -153,8 +155,15 @@ module AiFlow
       def prompt_contract(isolation)
         return "" unless isolation
 
+        boundary = case isolation
+                   when AgentIsolation::HostUser
+                     "you run as the unprivileged user `#{isolation.user}`"
+                   when AgentIsolation::Container
+                     "you run inside the project's container, as its user; the host beyond the container is not yours"
+                   else T.absurd(isolation)
+                   end
         <<~CONTRACT.strip
-          PERMISSION BOUNDARIES: you run as the unprivileged user `#{isolation.user}`; some paths and capabilities are deliberately out of reach. A denial is not a dead-end and not an error to fight: note it and continue with everything you can reach. When a permission boundary blocks useful work, end your final output with one line per blocked need, exactly this form:
+          PERMISSION BOUNDARIES: #{boundary}; some paths and capabilities are deliberately out of reach. A denial is not a dead-end and not an error to fight: note it and continue with everything you can reach. When a permission boundary blocks useful work, end your final output with one line per blocked need, exactly this form:
           WANTED: <path or capability> — <why it would have helped>
           Never work around a boundary (no privilege escalation, no permission changes, no copying protected files); the WANTED line is the escalation path — a human reviews every want.
         CONTRACT

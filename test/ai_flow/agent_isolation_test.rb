@@ -14,76 +14,92 @@ class AiFlow::AgentIsolationTest < Minitest::Test
   CURRENT_USER = T.must(Etc.getpwuid(Process.uid)).name
   PRIMARY_GROUP = T.must(Etc.getgrgid(Process.gid)).name
 
-  test "from_env is nil when AI_FLOW_AGENT_USER is unset — feature off by absence" do
-    Given "an env without the agent user"
-    saved = ENV.delete("AI_FLOW_AGENT_USER")
+  # The three service-env keys the selection reads, saved and restored
+  # around each test so the host's own posture (a test run under
+  # isolation) never leaks into or out of a case.
+  SERVICE_ENV_KEYS = %w[AI_FLOW_AGENT_USER AI_FLOW_AGENT_GROUP AI_FLOW_AGENT_SPAWN].freeze
 
-    When "reading the isolation config"
-    isolation = AiFlow::AgentIsolation.from_env
-
-    Then
-    isolation.nil?
-
-    Cleanup
-    ENV["AI_FLOW_AGENT_USER"] = saved if saved
+  def with_service_env(env)
+    saved = SERVICE_ENV_KEYS.to_h { |key| [key, ENV.delete(key)] }
+    env.each { |key, value| ENV[key] = value }
+    yield
+  ensure
+    saved&.each { |key, value| value ? ENV[key] = value : ENV.delete(key) }
   end
 
-  test "from_env accepts an agent user the passwd database knows" do
-    Given "the agent user set to a user that exists on this host"
-    saved_user = ENV["AI_FLOW_AGENT_USER"]
-    saved_group = ENV.delete("AI_FLOW_AGENT_GROUP")
-    ENV["AI_FLOW_AGENT_USER"] = CURRENT_USER
+  # ---- selection from the service env (plans#61 D5) ----
 
-    When "reading the isolation config"
-    isolation = T.must(AiFlow::AgentIsolation.from_env)
+  test "from_env is nil when neither strategy is named — feature off by absence" do
+    Given "a service env naming no agent user and no spawn strategy"
+    isolation = with_service_env({}) { AiFlow::AgentIsolation.from_env }
 
-    Then "user comes from env, group defaults to the legacy name"
-    isolation.user == CURRENT_USER
-    isolation.group == AiFlow::AgentIsolation::LEGACY_GROUP
+    Expect "no isolation"
+    isolation.nil?
+  end
 
-    Cleanup
-    saved_user ? ENV["AI_FLOW_AGENT_USER"] = saved_user : ENV.delete("AI_FLOW_AGENT_USER")
-    ENV["AI_FLOW_AGENT_GROUP"] = saved_group if saved_group
+  test "AI_FLOW_AGENT_USER selects the host-user strategy for a user the passwd database knows" do
+    Given "the agent user set to a user that exists on this host, no group"
+    isolation = with_service_env("AI_FLOW_AGENT_USER" => CURRENT_USER) { AiFlow::AgentIsolation.from_env }
+
+    Expect "a HostUser: user from env, group defaulting to the legacy name"
+    isolation.is_a?(AiFlow::AgentIsolation::HostUser)
+    T.cast(isolation, AiFlow::AgentIsolation::HostUser).user == CURRENT_USER
+    T.cast(isolation, AiFlow::AgentIsolation::HostUser).group == AiFlow::AgentIsolation::HostUser::LEGACY_GROUP
   end
 
   # plans#59: dev writes the data root's group into the service env on
   # every host it registers; the legacy default is for a Mac from before.
-  test "from_env takes the group dev wrote into the service env over the legacy default" do
+  test "the host-user strategy takes the group dev wrote into the service env over the legacy default" do
     Given "the service env naming the agent user and the data root's group"
-    saved_user = ENV["AI_FLOW_AGENT_USER"]
-    saved_group = ENV["AI_FLOW_AGENT_GROUP"]
-    ENV["AI_FLOW_AGENT_USER"] = CURRENT_USER
-    ENV["AI_FLOW_AGENT_GROUP"] = "dev"
+    isolation = with_service_env("AI_FLOW_AGENT_USER" => CURRENT_USER, "AI_FLOW_AGENT_GROUP" => "dev") do
+      AiFlow::AgentIsolation.from_env
+    end
 
-    When "reading the isolation config"
-    isolation = T.must(AiFlow::AgentIsolation.from_env)
-
-    Then
-    isolation.group == "dev"
-
-    Cleanup
-    saved_user ? ENV["AI_FLOW_AGENT_USER"] = saved_user : ENV.delete("AI_FLOW_AGENT_USER")
-    saved_group ? ENV["AI_FLOW_AGENT_GROUP"] = saved_group : ENV.delete("AI_FLOW_AGENT_GROUP")
+    Expect
+    T.cast(isolation, AiFlow::AgentIsolation::HostUser).group == "dev"
   end
 
   test "a configured agent user that does not exist on the host fails closed" do
-    Given "an agent user no host has"
-    saved = ENV["AI_FLOW_AGENT_USER"]
-    ENV["AI_FLOW_AGENT_USER"] = "ai-flow-no-such-user"
+    When "reading a service env naming a user no host has"
+    with_service_env("AI_FLOW_AGENT_USER" => "ai-flow-no-such-user") { AiFlow::AgentIsolation.from_env }
 
-    When "reading the isolation config"
-    AiFlow::AgentIsolation.from_env
-
-    Then
-    raises AiFlow::AgentIsolation::UnknownAgentUserError
-
-    Cleanup
-    saved ? ENV["AI_FLOW_AGENT_USER"] = saved : ENV.delete("AI_FLOW_AGENT_USER")
+    Then "the host was never converged — never fall back to spawning as the dispatcher"
+    raises AiFlow::AgentIsolation::HostUser::UnknownAgentUserError
   end
 
-  test "spawn_prefix is the sudo invocation with the env allowlist on the command" do
-    Given "an isolation config"
-    isolation = AiFlow::AgentIsolation.new(user: "ai-agent", group: "ai")
+  test "AI_FLOW_AGENT_SPAWN=container selects the container strategy — no user, no group needed" do
+    Given "the service env dev writes for an image-built repo's slot on a Linux host (dev#961)"
+    isolation = with_service_env("AI_FLOW_AGENT_SPAWN" => "container", "AI_FLOW_AGENT_GROUP" => "dev") do
+      AiFlow::AgentIsolation.from_env
+    end
+
+    Expect
+    isolation.is_a?(AiFlow::AgentIsolation::Container)
+  end
+
+  test "a spawn strategy this ai-flow does not know fails closed" do
+    When "reading a service env naming a strategy outside the contract"
+    with_service_env("AI_FLOW_AGENT_SPAWN" => "rootless-podman") { AiFlow::AgentIsolation.from_env }
+
+    Then "a newer dev or a typo — refuse rather than guess a strategy"
+    raises AiFlow::AgentIsolation::UnknownSpawnStrategyError
+  end
+
+  test "both strategies named at once fails closed — the service env is one slot's one fact" do
+    When "reading a service env carrying a user and a spawn strategy"
+    with_service_env("AI_FLOW_AGENT_USER" => CURRENT_USER, "AI_FLOW_AGENT_SPAWN" => "container") do
+      AiFlow::AgentIsolation.from_env
+    end
+
+    Then
+    raises AiFlow::AgentIsolation::ConflictingStrategiesError
+  end
+
+  # ---- the one allowlist, two renderings (plans#61 D4) ----
+
+  test "HostUser's spawn_prefix is the sudo invocation with the env allowlist on the command" do
+    Given "a host-user strategy"
+    isolation = AiFlow::AgentIsolation::HostUser.new(user: "ai-agent", group: "ai")
 
     When "building the spawn prefix"
     prefix = isolation.spawn_prefix
@@ -95,9 +111,43 @@ class AiFlow::AgentIsolationTest < Minitest::Test
     preserve.start_with?("--preserve-env=")
     AiFlow::AgentIsolation::PRESERVED_ENV_KEYS.all? { |key| preserve.include?(key) }
     preserve.include?("AGENT_CLI_CREDENTIAL_STORE")
+  end
 
-    Cleanup
-    nil
+  test "Container's spawn_prefix is dev's exec into the checkout's container with the same allowlist on the command" do
+    Given "a container strategy"
+    isolation = AiFlow::AgentIsolation::Container.new
+
+    When "building the spawn prefix"
+    prefix = isolation.spawn_prefix
+
+    Then "dev resolves the container from the cwd and execs docker exec (dev#960); the names ride valueless"
+    prefix.first(3) == ["dev", "container", "exec"]
+    prefix.last == "--"
+    preserve = prefix.fetch(3)
+    preserve == "--preserve-env=#{AiFlow::AgentIsolation::PRESERVED_ENV_KEYS.join(",")}"
+  end
+
+  # The parent plan's tripwire: an env key added to one strategy's
+  # allowlist and not the other's. There is one constant; each prefix
+  # renders it plus exactly its own overlay keys, nothing else.
+  test "both strategies render the one PRESERVED_ENV_KEYS — the rendered lists differ only by each strategy's own overlay" do
+    Given "both strategies"
+    host_user = AiFlow::AgentIsolation::HostUser.new(user: "ai-agent", group: "ai")
+    container = AiFlow::AgentIsolation::Container.new
+
+    When "reading the allowlist each prefix carries"
+    host_list = preserved_keys(host_user.spawn_prefix)
+    container_list = preserved_keys(container.spawn_prefix)
+
+    Then "the shared set is identical; the remainder is each strategy's redirect_env keys"
+    (host_list - host_user.redirect_env.keys) == AiFlow::AgentIsolation::PRESERVED_ENV_KEYS
+    (container_list - container.redirect_env.keys) == AiFlow::AgentIsolation::PRESERVED_ENV_KEYS
+    (host_list - host_user.redirect_env.keys) == (container_list - container.redirect_env.keys)
+  end
+
+  def preserved_keys(prefix)
+    flag = T.must(prefix.find { |word| word.start_with?("--preserve-env=") })
+    flag.delete_prefix("--preserve-env=").split(",")
   end
 
   # ai-flow#107: the agent installs gems into dev's per-project gem home
@@ -106,28 +156,33 @@ class AiFlow::AgentIsolationTest < Minitest::Test
   # met — bundler keys it by ABI alone, so native extensions built under one
   # 4.0.x loaded under another — and dev's project shadowenv overrode the
   # GEM_HOME half anyway.
-  test "neither the allowlist nor the overlay carries a gem or bundler key" do
-    Given "an isolation config"
-    isolation = AiFlow::AgentIsolation.new(user: "ai-agent", group: "ai")
+  test "neither the allowlist nor either overlay carries a gem or bundler key" do
+    Given "both strategies"
+    overlays = [
+      AiFlow::AgentIsolation::HostUser.new(user: "ai-agent", group: "ai"),
+      AiFlow::AgentIsolation::Container.new,
+    ].flat_map { |isolation| isolation.redirect_env.keys }
 
     Expect "the agent's gem env is the caller's, untouched"
-    (AiFlow::AgentIsolation::PRESERVED_ENV_KEYS + isolation.redirect_env.keys)
+    (AiFlow::AgentIsolation::PRESERVED_ENV_KEYS + overlays)
       .none? { |key| key.start_with?("GEM_", "BUNDLE_", "BUNDLER_") }
   end
 
   test "the allowlist carries a second GIT_CONFIG slot — safe.directory rides behind the auth header (#101)" do
-    Expect "both halves of slot 1 survive sudo's env_reset"
+    Expect "both halves of slot 1 survive the spawn boundary"
     AiFlow::AgentIsolation::PRESERVED_ENV_KEYS.include?("GIT_CONFIG_KEY_1")
     AiFlow::AgentIsolation::PRESERVED_ENV_KEYS.include?("GIT_CONFIG_VALUE_1")
   end
 
-  test "safe_directory_config names the workspace by the path git itself resolves (#101)" do
-    Given "an isolation and a workspace reached through a symlinked base (/tmp on macOS)"
-    isolation = AiFlow::AgentIsolation.new(user: "ai-agent", group: "ai")
+  # ---- HostUser: what surrounds the sudo prefix (plans#26) ----
+
+  test "HostUser's safe_directory_config names the workspace by the path git itself resolves (#101)" do
+    Given "a host-user strategy and a workspace reached through a symlinked base (/tmp on macOS)"
+    isolation = AiFlow::AgentIsolation::HostUser.new(user: "ai-agent", group: "ai")
     dir = Dir.mktmpdir("ai-flow-safe-dir-", "/tmp")
 
     When "building the git config entry"
-    key, value = isolation.safe_directory_config(dir)
+    key, value = T.must(isolation.safe_directory_config(dir))
 
     Then "safe.directory on the realpath — git compares against the resolved worktree, not the spelling"
     key == "safe.directory"
@@ -137,9 +192,9 @@ class AiFlow::AgentIsolationTest < Minitest::Test
     FileUtils.rm_rf(dir)
   end
 
-  test "redirect_env is the agent CLI's file credential store and nothing else" do
-    Given "an isolation config"
-    isolation = AiFlow::AgentIsolation.new(user: "ai-agent", group: "ai")
+  test "HostUser's redirect_env is the agent CLI's file credential store and nothing else" do
+    Given "a host-user strategy"
+    isolation = AiFlow::AgentIsolation::HostUser.new(user: "ai-agent", group: "ai")
 
     When "building the agent overlay"
     env = isolation.redirect_env
@@ -148,24 +203,21 @@ class AiFlow::AgentIsolationTest < Minitest::Test
          "no login keychain, and securityd's prompt lands in the runner " \
          "user's GUI session; gems need no redirect (ai-flow#107)"
     env == { "AGENT_CLI_CREDENTIAL_STORE" => "file" }
-
-    Cleanup
-    nil
   end
 
-  test "workspace_base is a world-traversable root — the agent user must reach the shared leaf" do
-    Given "an isolation"
-    isolation = AiFlow::AgentIsolation.new(user: CURRENT_USER, group: PRIMARY_GROUP)
+  test "HostUser's workspace_base is a world-traversable root — the agent user must reach the shared leaf" do
+    Given "a host-user strategy"
+    isolation = AiFlow::AgentIsolation::HostUser.new(user: CURRENT_USER, group: PRIMARY_GROUP)
 
     Expect "the base escapes the dispatcher's private per-user tempdir (0700 on macOS): " \
            "the group share on the leaf is worthless when the sidecar user cannot traverse to it"
     isolation.workspace_base == "/tmp"
   end
 
-  test "share_workspace makes a fresh dir group-owned, setgid, and group-writable" do
+  test "HostUser's share_workspace makes a fresh dir group-owned, setgid, and group-writable" do
     Given "a freshly created empty workspace parent"
     dir = Dir.mktmpdir("ai-flow-isolation-test-")
-    isolation = AiFlow::AgentIsolation.new(user: CURRENT_USER, group: PRIMARY_GROUP)
+    isolation = AiFlow::AgentIsolation::HostUser.new(user: CURRENT_USER, group: PRIMARY_GROUP)
 
     When "sharing it"
     isolation.share_workspace(dir)
@@ -174,6 +226,46 @@ class AiFlow::AgentIsolationTest < Minitest::Test
     stat = File.stat(dir)
     T.must(Etc.getgrgid(stat.gid)).name == PRIMARY_GROUP
     format("%o", stat.mode & 0o7777) == "2770"
+
+    Cleanup
+    FileUtils.rm_rf(dir)
+  end
+
+  # ---- Container: same uid on both sides, so nothing surrounds the prefix (plans#61 D3/D4) ----
+
+  test "Container's redirect_env is empty — the container's user has a file credential store by construction" do
+    Given "a container strategy"
+    isolation = AiFlow::AgentIsolation::Container.new
+
+    Expect
+    isolation.redirect_env == {}
+  end
+
+  test "Container needs no safe.directory — the dispatcher and the container's user are one uid" do
+    Given "a container strategy and a workspace"
+    isolation = AiFlow::AgentIsolation::Container.new
+    dir = Dir.mktmpdir("ai-flow-container-test-")
+
+    Expect "no git config entry for the spawn"
+    isolation.safe_directory_config(dir).nil?
+
+    Cleanup
+    FileUtils.rm_rf(dir)
+  end
+
+  test "Container does no group dance: default workspace base, share_workspace leaves the dir alone" do
+    Given "a container strategy and a fresh workspace parent"
+    isolation = AiFlow::AgentIsolation::Container.new
+    dir = Dir.mktmpdir("ai-flow-container-test-")
+    before = File.stat(dir)
+
+    When "sharing it"
+    isolation.share_workspace(dir)
+
+    Then "nothing to open across a uid line that does not exist"
+    isolation.workspace_base.nil?
+    File.stat(dir).mode == before.mode
+    File.stat(dir).gid == before.gid
 
     Cleanup
     FileUtils.rm_rf(dir)
