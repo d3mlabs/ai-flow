@@ -607,6 +607,53 @@ class AiFlow::AgentTest < Minitest::Test
     FileUtils.rm_rf(dir)
   end
 
+  # ai-flow#219: the CLI lost its backend mid-turn, said so as one last
+  # message chunk, and closed the turn normally; tools had been reached
+  # for, so the pass went on and /build read the empty diff as nothing to
+  # build. A turn the CLI ends on its own error line is a failed launch.
+  test "a turn the agent CLI ends on its error line raises, carrying the error" do
+    Given "a server whose turn reads files, then ends on the CLI's error line"
+    dir = Dir.mktmpdir("ai-flow-agent-test-")
+    server = FakeAcpServer.new(updates: [
+      { "sessionUpdate" => "tool_call", "toolCallId" => "t1", "title" => "Read lib/dev/runner_role.rb", "kind" => "read" },
+      { "sessionUpdate" => "agent_message_chunk", "content" => { "type" => "text", "text" => "I'll start by reading the files." } },
+      { "sessionUpdate" => "agent_message_chunk",
+        "content" => { "type" => "text", "text" => "\n\nError: RetriableError: [unavailable] PING timed out" } },
+    ])
+    executor = AcpFakeExecutor.new(server: server)
+
+    When "launching with force and capturing the failure"
+    error = begin
+      AiFlow::Agent.new(executor: executor).launch(prompt: "p", workdir: dir, command: AiFlow::Command::Build.new, force: true)
+      nil
+    rescue AiFlow::Agent::Error => e
+      e
+    end
+
+    Then "the error names the CLI's own failure"
+    T.must(error).message.include?("agent CLI reported an error")
+    T.must(error).message.include?("RetriableError: [unavailable] PING timed out")
+
+    Cleanup
+    FileUtils.rm_rf(dir)
+  end
+
+  test "an agent whose answer quotes an error earlier in its text is a completed turn" do
+    Given "a turn whose text mentions an error line and goes on to a summary"
+    dir = Dir.mktmpdir("ai-flow-agent-test-")
+    text = "The log ended with:\n\nError: RetriableError: [unavailable] PING timed out\n\nI re-ran it and it passed."
+    executor = AcpFakeExecutor.new(server: FakeAcpServer.new(result_text: text))
+
+    When "launching"
+    answer = AiFlow::Agent.new(executor: executor).launch(prompt: "p", workdir: dir, command: AiFlow::Command::Ask.new)
+
+    Then
+    answer == text
+
+    Cleanup
+    FileUtils.rm_rf(dir)
+  end
+
   test "a mutating pass whose only silence is empty text still names the streamed log" do
     Given "a force turn with no text and no tool call"
     dir = Dir.mktmpdir("ai-flow-agent-test-")
