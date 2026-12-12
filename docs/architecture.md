@@ -725,8 +725,12 @@ the bind-mounted checkout means no `safe.directory` entry, no group
 share, no overlay env, and a bare `cursor-agent` resolves on the
 container's PATH — the adopter's ai-flow pin exports the `cursor-cli`
 cask, so the checkout's `dev up` inside the container installs it into
-the Linuxbrew prefix volume. What the wall itself costs is the
-strategy's instead.
+the Linuxbrew prefix volume. A spawn that dies before it speaks the
+protocol is told by what it printed and its exit status: `docker exec`
+reports a command it could not start on stdout, as the OCI runtime's
+error, and exits 127; the dispatcher quotes that line and, recognizing
+it, names the container as where the CLI was looked for. What the wall
+itself costs is the strategy's instead.
 The agent's checkout is the slot's persistent clone, brought up with
 `dev up` ([Under the container
 strategy](#under-the-container-strategy-a-clone-implied-shared-with-learn));
