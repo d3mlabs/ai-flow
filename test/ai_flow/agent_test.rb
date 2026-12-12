@@ -356,6 +356,51 @@ class AiFlow::AgentTest < Minitest::Test
     FileUtils.rm_rf(dir)
   end
 
+  # plans#61 D4: the host-PATH lookup exists only because sudo uses
+  # secure_path. Under the container strategy docker exec resolves the
+  # name in the container's PATH — the Linuxbrew prefix volume the lock
+  # populated — and a path resolved on the host would name the
+  # dispatcher's tree, which the container may not hold at that spelling.
+  test "under the container strategy a bare binary name stays bare even when the dispatcher's PATH holds it" do
+    Given "a PATH holding an executable cursor-agent, and an executor under the container strategy"
+    dir = Dir.mktmpdir("ai-flow-agent-test-")
+    bin = File.join(dir, "linuxbrew-bin")
+    FileUtils.mkdir_p(bin)
+    cli = File.join(bin, "cursor-agent")
+    File.write(cli, "#!/bin/sh\n")
+    File.chmod(0o755, cli)
+    executor = ContainerReportingAcpExecutor.new
+
+    When "launching with that PATH"
+    AiFlow::Agent.new(executor: executor, path: bin).launch(prompt: "p", workdir: dir, command: AiFlow::Command::Ask.new)
+
+    Then "the argv names the bare CLI — the container's PATH resolves it"
+    executor.captures == [["cursor-agent", "acp"]]
+
+    Cleanup
+    FileUtils.rm_rf(dir)
+  end
+
+  test "under the host-user strategy the same PATH resolves the name — sudo would not" do
+    Given "a PATH holding an executable cursor-agent, and an executor under the host-user strategy"
+    dir = Dir.mktmpdir("ai-flow-agent-test-")
+    bin = File.join(dir, "linuxbrew-bin")
+    FileUtils.mkdir_p(bin)
+    cli = File.join(bin, "cursor-agent")
+    File.write(cli, "#!/bin/sh\n")
+    File.chmod(0o755, cli)
+    executor = IsolationReportingAcpExecutor.new
+
+    When "launching with that PATH"
+    AiFlow::Agent.new(executor: executor, path: bin).launch(prompt: "p", workdir: dir, command: AiFlow::Command::Ask.new)
+
+    Then
+    executor.captures == [[cli, "acp"]]
+
+    Cleanup
+    FileUtils.rm_rf(dir)
+  end
+
   test "a name no PATH entry resolves stays bare — the spawn's own error says what is missing" do
     Given "a PATH with no cursor-agent on it"
     dir = Dir.mktmpdir("ai-flow-agent-test-")

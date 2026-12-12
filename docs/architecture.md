@@ -599,7 +599,15 @@ line came from. Under `Container` nothing surrounds the prefix: the
 container's user is the runner's own ids over the bind-mounted checkout,
 so there is no `safe.directory` entry, no group share and no overlay —
 the boundary is what the container does not hold (the docker socket,
-sudo, the runner's home).
+sudo, the runner's home). What the wall itself costs is the strategy's
+too: `docker exec` is a client, so the `Executor`'s reap delivers each
+escalation step inside as well (`dev container exec -- pkill -<signal>
+-f <argv[0] pattern>`, exact because one container holds one slot's one
+agent), and a bare `cursor-agent` stays bare on the spawn — the
+container's PATH resolves it, where the `HostUser` spawn needs a path
+resolved on the dispatcher's PATH because sudo looks commands up through
+`secure_path`. The prompt contract tells the agent dev's commands run
+natively inside and there is no engine to want.
 
 ## MCP policy: per-identity, per-workdir
 

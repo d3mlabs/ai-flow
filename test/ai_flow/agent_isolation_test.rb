@@ -5,6 +5,8 @@ require "test_helper"
 require "etc"
 require "tmpdir"
 require "fileutils"
+require "rbconfig"
+require "shellwords"
 
 transform!(RSpock::AST::Transformation)
 class AiFlow::AgentIsolationTest < Minitest::Test
@@ -269,5 +271,82 @@ class AiFlow::AgentIsolationTest < Minitest::Test
 
     Cleanup
     FileUtils.rm_rf(dir)
+  end
+
+  # ---- the reap's reach (plans#61 D4) ----
+
+  test "HostUser has no kill beyond the child — sudo relays, and the agent user is every slot's" do
+    Given "a host-user strategy"
+    isolation = AiFlow::AgentIsolation::HostUser.new(user: "ai-agent", group: "ai")
+
+    Expect
+    isolation.agent_kill(signal: "TERM", process: "cursor-agent").nil?
+  end
+
+  test "Container's agent_kill is dev's exec into the container running pkill on the agent's command line" do
+    Given "a container strategy"
+    isolation = AiFlow::AgentIsolation::Container.new
+
+    When "building the kill for a signal"
+    argv = T.must(isolation.agent_kill(signal: "KILL", process: "cursor-agent"))
+
+    Then "the same verb as the spawn, no allowlist, the signal and a full-command-line match"
+    argv.first(4) == ["dev", "container", "exec", "--"]
+    argv.fetch(4, nil) == "pkill"
+    argv.fetch(5, nil) == "-KILL"
+    argv.fetch(6, nil) == "-f"
+    argv.length == 8
+  end
+
+  # The cursor-cli cask's `cursor-agent` is a bash wrapper that `exec -a
+  # "$0"`s node, and node names its main thread, so the process name
+  # pkill's -x sees is `MainThread` — never `cursor-agent`. The match is
+  # on the command line (-f), anchored at argv[0], which the wrapper sets
+  # to the path it was invoked by.
+  test "the kill's pattern matches the agent by its argv[0], whether a path or bare, and nothing that merely mentions it" do
+    Given "three sleepers: argv[0] a path to cursor-agent, argv[0] bare, and the name only as an argument"
+    pattern = T.must(T.must(AiFlow::AgentIsolation::Container.new.agent_kill(signal: "TERM", process: "cursor-agent")).last)
+    by_path = Process.spawn("bash", "-c", 'exec -a /brew/bin/cursor-agent sleep 60')
+    bare = Process.spawn("bash", "-c", "exec -a cursor-agent sleep 60")
+    mention = Process.spawn(RbConfig.ruby, "-e", "sleep 60", "--", "cursor-agent", "acp")
+    sleep 0.2
+
+    When "asking pgrep what the pattern matches"
+    matched = `pgrep -f #{Shellwords.escape(pattern)}`.split.map(&:to_i)
+
+    Then "the two agents, not the mention"
+    matched.include?(by_path)
+    matched.include?(bare)
+    !matched.include?(mention)
+
+    Cleanup
+    [by_path, bare, mention].each { |pid| end_sleeper(pid) }
+  end
+
+  def end_sleeper(pid)
+    Process.kill("KILL", pid)
+    Process.wait(pid)
+  rescue Errno::ESRCH, Errno::ECHILD
+    nil
+  end
+
+  test "a process name with regexp metacharacters is matched literally" do
+    Given "an AI_FLOW_AGENT_BIN basename a regexp would read as a wildcard"
+    pattern = T.must(AiFlow::AgentIsolation::Container.new.agent_kill(signal: "TERM", process: "agent.v2")).last
+
+    Expect "the dot is escaped; nothing else is"
+    pattern == "^([^ ]*/)?agent\\.v2( |$)"
+  end
+
+  # ---- where a bare agent-CLI name resolves (plans#61 D4) ----
+
+  test "HostUser needs the binary resolved on the host — sudo looks commands up through secure_path (#138)" do
+    Expect
+    !AiFlow::AgentIsolation::HostUser.new(user: "ai-agent", group: "ai").resolves_bare_binary?
+  end
+
+  test "Container resolves a bare name itself — the container's PATH holds the Linuxbrew prefix the lock populated" do
+    Expect
+    AiFlow::AgentIsolation::Container.new.resolves_bare_binary?
   end
 end
