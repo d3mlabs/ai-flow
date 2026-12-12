@@ -504,13 +504,26 @@ holder, `lsof`) and exits clean, to be re-run when the workspace is free;
 for that run. Children never inherit the lock (FD_CLOEXEC), so its
 lifetime is exactly the dispatcher process's.
 
-One checkout per host slot (ai-flow#116): a host that offers the repo N
-runners (dev#470's slots, `AI_FLOW_RUNNER_SLOT` in each slot's service env
-— `RunnerSlot`) keeps N warm trees, `<repo>` for slot 1 and `<repo>-<n>`
-for the rest, so two concurrent builds never share a working tree. How
-many runners a repo can reach on a host is the runner layer's decision
-(slots × runner-group visibility); nothing here counts or routes, and the
-lock stays as the backstop for the overlap that layer cannot see.
+One checkout per host slot: a host that offers the repo N runners
+(`AI_FLOW_RUNNER_SLOT` in each slot's service env — `RunnerSlot`) keeps N
+trees, `<repo>` for slot 1 and `<repo>-<n>` for the rest, so two
+concurrent builds never share a working tree. How many runners a repo can
+reach on a host is the runner layer's decision (slots × runner-group
+visibility); nothing here counts or routes, and the lock stays as the
+backstop for the overlap that layer cannot see.
+
+A tree is warm only for the builds that land on it, and GitHub chooses
+the slot a job lands on. With N visible slots each tree sees a fraction of
+the repo's builds and rebuilds its own `Intermediate/`, action history and
+PCH from cold. A repo whose builds depend on that state therefore keeps
+one visible slot per host — `dev runner register --slots 1`, or a runner
+group that excludes the host's other slots — and lets its jobs queue on
+GitHub's side. Fan-out across slots is for repos whose checkouts start
+cold in seconds. What a tree does not hold is shared by every slot on the
+host regardless: the engine and toolchain trees and the DDC store under
+dev's data root, and the Linuxbrew prefix. Design notes:
+[ai-flow#116](https://github.com/d3mlabs/ai-flow/issues/116),
+[plans#92](https://github.com/d3mlabs/plans/issues/92).
 
 The workspace root is durable by design: `AI_FLOW_WORKSPACE_ROOT`, default
 under isolation the platform's durable shared root —
@@ -532,7 +545,9 @@ read it. The workspace therefore takes a *clone form* at the same path
 and under the same lock: a full `gh repo clone` once per slot, then an
 incremental `git fetch` on every entry, followed by the same cold resync
 (`reset --hard`, detach on `origin/<base>`, `clean -fd`). The job
-checkout is never consulted. The health check is form-aware — a
+checkout is never consulted. Because the persistence is implied, the
+one-visible-slot rule above applies to every repo on such a slot, opted
+in or not. The health check is form-aware — a
 worktree's `.git` is a file, a clone's a directory — so the residue a slot
 re-registered the other way leaves behind is recreated in the right form
 rather than resynced in place.

@@ -38,7 +38,10 @@ models:
 # for repos whose builds are too expensive to start cold; leave unset
 # otherwise. A slot whose agent runs inside the project's container (an
 # image-built repo on a Linux agent host) uses it regardless, as a clone
-# of its own — the key then changes nothing.
+# of its own — the key then changes nothing. The checkout is per runner
+# slot and warm only for the builds that land on it, so a repo that relies
+# on it keeps one visible agent slot per host (`dev runner register
+# --slots 1`) and lets its jobs queue.
 # workspace: persistent
 
 # MCP policy (optional; deny-all when the section is absent — unapproved
