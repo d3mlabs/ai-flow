@@ -14,12 +14,29 @@ module AiFlow
   # worktrees and clones, /edit the job checkout, /learn its worktree and
   # clone (ai-flow#140). A checkout without dev.yml is not a dev project
   # and needs nothing.
+  #
+  # Under the container strategy the checkout is a container's
+  # (AgentIsolation#containerized_checkout?), and the verb is `dev up`:
+  # the same one the job runs in its own checkout, idempotent, which
+  # brings the checkout's persistent container up — the one the agent is
+  # about to be spawned into — and runs the install inside it (plans#61
+  # D2). `dev deps install` alone would equip the host side of a tree
+  # whose commands run inside.
   class WorkspaceProvisioner
     extend T::Sig
 
     DEV_PROJECT_FILE = "dev.yml"
 
-    # `dev deps install` failed; the agent must not run on what is left.
+    # The verb for a host-side checkout: the locked toolchain and gems,
+    # nothing brought up.
+    DEPS_INSTALL = T.let(%w[dev deps install].freeze, T::Array[String])
+
+    # The verb for a containerized checkout: the container up, the
+    # install inside it.
+    UP = T.let(%w[dev up].freeze, T::Array[String])
+
+    # `dev deps install` (or `dev up`) failed; the agent must not run on
+    # what is left.
     class ProvisionError < StandardError; end
 
     # @param executor [AiFlow::Executor] the process boundary
@@ -39,11 +56,23 @@ module AiFlow
     def provision(repo, checkout)
       return unless File.exist?(File.join(checkout, DEV_PROJECT_FILE))
 
-      $stdout.puts "ai-flow provision: dev deps install (#{repo})"
-      err, ok = @executor.stream("dev", "deps", "install", chdir: checkout) { |line| $stdout.puts(line) }
+      argv = verb
+      $stdout.puts "ai-flow provision: #{argv.join(" ")} (#{repo})"
+      # T.unsafe: splatting a runtime-chosen argv into stream's rest param
+      # is beyond Sorbet's static splat support (srb.help/7019).
+      err, ok = T.unsafe(@executor).stream(*argv, chdir: checkout) { |line| $stdout.puts(line) }
       return if ok
 
-      raise ProvisionError, "#{repo} could not be provisioned — dev deps install failed: #{err.strip}"
+      raise ProvisionError, "#{repo} could not be provisioned — #{argv.join(" ")} failed: #{err.strip}"
+    end
+
+    private
+
+    # @return [Array<String>] the dev verb the spawn strategy's checkout
+    #   wants
+    sig { returns(T::Array[String]) }
+    def verb
+      @executor.isolation&.containerized_checkout? ? UP : DEPS_INSTALL
     end
   end
 end

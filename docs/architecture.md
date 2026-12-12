@@ -191,7 +191,7 @@ flowchart TD
     buildCmd --> resultWriter
     buildSplitCmd --> resultWriter
     buildCmd --> commitIdentity["CommitIdentity<br/>(bot author, human co-author<br/>trailer — attribution.md)"]
-    batchCmd --> provisioner["WorkspaceProvisioner<br/>(dev deps install in any dev.yml<br/>checkout before the agent spawns)"]
+    batchCmd --> provisioner["WorkspaceProvisioner<br/>(dev deps install — dev up under the<br/>container strategy — in any dev.yml<br/>checkout before the agent spawns)"]
     buildCmd --> provisioner
     resultWriter --> hostPosture["HostPosture<br/>(dev runner status --check verdict,<br/>one drift line in the reply)"]
 
@@ -518,6 +518,50 @@ under isolation the platform's durable shared root —
 on a Linux dev host — never `/tmp`, which macOS purges on reboot and after
 ~3 days without access and a Linux tmpfs empties on reboot.
 
+### Under the container strategy: a clone, implied, shared with /learn
+
+When the slot's spawn strategy is `Container` (plans#61 — see [Agent
+hosts](#agent-hosts)), the persistent workspace is the agent's checkout
+whether or not the repo opted in: dev keeps one persistent container per
+checkout path and mounts exactly that tree, so the agent's checkout must
+sit at a stable path (the container is reused warm instead of created per
+disposable tmpdir) and must be a repository of its own — a linked
+worktree's `.git` file points into the job checkout's git dir, which is
+not among the container's mounts, so git inside the container could not
+read it. The workspace therefore takes a *clone form* at the same path
+and under the same lock: a full `gh repo clone` once per slot, then an
+incremental `git fetch` on every entry, followed by the same cold resync
+(`reset --hard`, detach on `origin/<base>`, `clean -fd`). The job
+checkout is never consulted. The health check is form-aware — a
+worktree's `.git` is a file, a clone's a directory — so the residue a slot
+re-registered the other way leaves behind is recreated in the right form
+rather than resynced in place.
+
+Three consequences follow in the commands. `/build`'s `Target repos:`
+line may name only the slot's own repo under this strategy (a second
+repo's clone has no container to enter — `Build::UncontainedTargetError`,
+refused before any checkout). `/learn`'s capture pass runs in the same
+slot tree — one container holds one slot's one agent — resynced onto the
+draft's base and the draft branch cut in it, with the lock serializing it
+against `/build`; a held workspace is a ⏳ panel and a clean exit, as for
+`/build`. `/learn --promote` and a pass's `PROMOTE:` routing, whose agent
+pass runs in a clone of the org knowledge repo, are refused with the
+reason on the panel (`Learn::UncontainedRepoError`) — the lesson stays
+repo-local. The landing worktree a `/build`'s capture uses runs no agent,
+so it stays a disposable worktree of the job checkout; the base it pins
+is fetched into the job checkout first, since the build clone's object
+store is its own.
+
+`WorkspaceProvisioner` equips a containerized checkout with `dev up`
+instead of `dev deps install`: the same idempotent verb the job runs in
+its own checkout, which brings the checkout's persistent container up —
+the one the agent is about to be spawned into — and installs inside it.
+And because the container's user is the runner's own ids, nothing
+surrounds the spawn: no `safe.directory` entry, no group share on fresh
+workspace parents, and no agent-side `chmod` before the dispatcher
+removes a tmpdir (`AgentIsolation#separate_identity?` is false, so
+`Executor#release_workspace` removes outright).
+
 ## Deployment: a released tree, pinned by the adopter
 
 ai-flow reaches a job as a released tree the adopter's lock pins, not a
@@ -599,7 +643,10 @@ line came from. Under `Container` nothing surrounds the prefix: the
 container's user is the runner's own ids over the bind-mounted checkout,
 so there is no `safe.directory` entry, no group share and no overlay —
 the boundary is what the container does not hold (the docker socket,
-sudo, the runner's home).
+sudo, the runner's home). What the strategy does change is the
+workspace's form — the agent's checkout is the slot's persistent clone,
+brought up with `dev up` ([Under the container
+strategy](#under-the-container-strategy-a-clone-implied-shared-with-learn)).
 
 ## MCP policy: per-identity, per-workdir
 

@@ -36,7 +36,9 @@ models:
 # (Unreal Intermediate/, Binaries/, …) stays warm across runs. Git state
 # still resyncs cold on every entry, and a flock serializes writers. Only
 # for repos whose builds are too expensive to start cold; leave unset
-# otherwise.
+# otherwise. A slot whose agent runs inside the project's container (an
+# image-built repo on a Linux agent host) uses it regardless, as a clone
+# of its own — the key then changes nothing.
 # workspace: persistent
 
 # MCP policy (optional; deny-all when the section is absent — unapproved

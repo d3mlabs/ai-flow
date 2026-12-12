@@ -47,6 +47,13 @@ module AiFlow
       # child command was malformed (ai-flow#115).
       class BadBaseError < Error; end
 
+      # Under the container strategy the agent can enter one tree: the
+      # slot's own repo in its containerized checkout. An issue whose
+      # `Target repos:` names another repo asks for a checkout no container
+      # on this host holds (plans#61: out of scope until a need appears) —
+      # refused here with the line, never a host-side spawn.
+      class UncontainedTargetError < Error; end
+
       # The App deliberately lacks the `workflows` permission (see
       # docs/attribution.md): GitHub rejects any App push touching workflow
       # files wholesale, and a workflow pushed to a branch could execute on
@@ -1176,11 +1183,16 @@ module AiFlow
       # lists) clones via gh. Repos with `workspace: persistent` in their
       # ai-flow.yml instead reuse one durable flock-guarded checkout for the
       # primary target (PersistentWorkspace), keeping ignored build state
-      # warm across runs.
+      # warm across runs. Under the container strategy that opt-in is
+      # implied — the agent's checkout is the one tree dev keeps a
+      # container for, at its stable path (plans#61 D3) — and the own repo
+      # is the only target that has one.
       #
       # @yieldparam checkouts [Hash{String => String}] "owner/repo" =>
       #   checkout path, in declared order (primary first)
       # @return [Object] the block's value
+      # @raise [UncontainedTargetError] under the container strategy, when
+      #   a target is not the job's own repo
       sig do
         type_parameters(:Result)
           .params(
@@ -1190,11 +1202,20 @@ module AiFlow
       end
       def in_workspaces(code_repos, &blk)
         primary = T.must(code_repos.first)
+        if @executor.isolation&.containerized_checkout?
+          foreign = code_repos - [@context.owner_repo]
+          unless foreign.empty?
+            raise UncontainedTargetError,
+              "this slot spawns the agent inside #{@context.owner_repo}'s container, which holds no checkout " \
+              "of #{foreign.join(", ")} — a /build here can target only #{@context.owner_repo}; build the " \
+              "other repos' changes from an issue on their own repo"
+          end
+          in_persistent_workspace(primary, code_repos, &blk)
         # Persistent mode applies only when the primary target is the job's
         # own repo: the opt-in is read from the job checkout (the workspace
         # doesn't exist yet), and only the own-repo path has a local git
         # dir for the durable worktree to attach to.
-        if primary == @context.owner_repo && RepoConfig.load(@workdir).persistent_workspace?
+        elsif primary == @context.owner_repo && RepoConfig.load(@workdir).persistent_workspace?
           in_persistent_workspace(primary, code_repos, &blk)
         else
           in_disposable_workspaces(code_repos, &blk)
@@ -1273,7 +1294,7 @@ module AiFlow
       end
       def in_persistent_workspace(primary, code_repos, &blk)
         workspace = PersistentWorkspace.new(repo: primary, job_checkout: @workdir, executor: @executor)
-        workspace.acquire(default_branch: @github.default_branch(primary)) do |workspace_path|
+        workspace.acquire(base_ref: @github.default_branch(primary)) do |workspace_path|
           checkouts = T.let({ primary => workspace_path }, T::Hash[String, String])
           secondaries = code_repos - [primary]
           next yield checkouts if secondaries.empty?

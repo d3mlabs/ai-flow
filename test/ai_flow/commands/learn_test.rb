@@ -22,11 +22,14 @@ class AiFlow::Commands::LearnTest < Minitest::Test
     attr_reader :command_lines, :refreshes, :shared_workspaces
 
     # `fail_on` substrings make matching command lines fail, for the
-    # best-effort routing paths.
-    def initialize(staged: [], staged_queue: nil, fail_on: [])
+    # best-effort routing paths. `isolation` is the spawn strategy the
+    # capture workspace's shape is read from (nil: a disposable worktree,
+    # as the host-user strategy also gets).
+    def initialize(staged: [], staged_queue: nil, fail_on: [], isolation: nil)
       @staged = staged
       @staged_queue = staged_queue
       @fail_on = fail_on
+      @isolation = isolation
       @command_lines = []
       @refreshes = 0
       @shared_workspaces = []
@@ -188,6 +191,120 @@ class AiFlow::Commands::LearnTest < Minitest::Test
 
     Cleanup
     nil
+  end
+
+  # ---- the container strategy's capture workspace (plans#61 D3) ----
+  # The agent pass needs a checkout dev keeps a container for, and the slot
+  # has one tree — /build's persistent clone — so the capture shares it:
+  # a clone of its own at the stable path, the draft branch cut in it.
+
+  def with_workspace_root
+    root = Dir.mktmpdir("ai-flow-learn-test-root-")
+    ENV["AI_FLOW_WORKSPACE_ROOT"] = root
+    yield root
+  ensure
+    ENV.delete("AI_FLOW_WORKSPACE_ROOT")
+    FileUtils.rm_rf(root) if root
+  end
+
+  test "under the container strategy a /learn captures in the slot's persistent clone, not a tmpdir worktree" do
+    Given "a dictated lesson and the container strategy"
+    github = FakeGitHub.new
+    executor = RecordingExecutor.new(staged: [INDEX, SKILL], isolation: AiFlow::AgentIsolation::Container.new)
+    agent = FakeAgent.new(["drafted design/factory-over-class-methods"])
+
+    When "learning"
+    workspace = with_workspace_root do |root|
+      run_learn(github: github, executor: executor, body: "/learn prefer a factory over class methods", agent: agent)
+      File.join(root, "d3mlabs-demo")
+    end
+    command_lines = executor.command_lines
+
+    Then "a gh clone at the stable path, the draft branch cut there, the agent spawned there; no worktree, no release"
+    command_lines.include?("gh repo clone #{REPO} #{workspace}")
+    command_lines.include?("git checkout -B ai/learn-c55")
+    agent.launches.first[:workdir] == workspace
+    command_lines.none? { |line| line.include?("worktree") }
+    command_lines.none? { |line| line.include?("release_workspace") }
+    github.calls.include?([:create_pull_request, REPO, "ai/learn-c55", "main"])
+
+    Cleanup
+    nil
+  end
+
+  test "under the container strategy a held workspace is a ⏳ panel and a clean exit, as for /build" do
+    Given "the slot's workspace lock owned by another holder"
+    github = FakeGitHub.new
+    executor = RecordingExecutor.new(staged: [INDEX, SKILL], isolation: AiFlow::AgentIsolation::Container.new)
+    agent = FakeAgent.new(["drafted design/factory-over-class-methods"])
+
+    When "learning"
+    with_workspace_root do |root|
+      File.open(File.join(root, "d3mlabs-demo.lock"), File::CREAT | File::RDWR) do |holder|
+        holder.flock(File::LOCK_EX)
+        run_learn(github: github, executor: executor, body: "/learn prefer a factory over class methods", agent: agent)
+      end
+    end
+
+    Then "no agent pass; the panel names the hold and the re-run"
+    agent.prompts.empty?
+    github.comment_edits.fetch(55).include?("⏳ **/learn** — the persistent workspace for #{REPO} is held by another run")
+    github.comment_edits.fetch(55).include?("re-run `/learn` when it is free")
+
+    Cleanup
+    nil
+  end
+
+  test "under the container strategy --promote is refused — the knowledge repo's clone has no container on this slot" do
+    Given "a promotable workdir and the container strategy"
+    dir = Dir.mktmpdir("ai-flow-learn-test-")
+    promotable_workdir(dir)
+    github = FakeGitHub.new
+    executor = RecordingExecutor.new(isolation: AiFlow::AgentIsolation::Container.new)
+    agent = FakeAgent.new([])
+
+    When "promoting"
+    with_workspace_root do
+      run_learn(github: github, executor: executor, body: "/learn --promote typed-errors", agent: agent, workdir: dir)
+    end
+
+    Then "no clone, no agent pass; the panel says where the promotion can run from"
+    executor.command_lines.none? { |line| line.start_with?("gh repo clone") }
+    agent.prompts.empty?
+    github.comment_edits.fetch(55).include?("ℹ️ **/learn --promote**")
+    github.comment_edits.fetch(55).include?("holds no checkout of d3mlabs/knowledge")
+    github.calls.none? { |call| Array(call).first == :create_pull_request }
+
+    Cleanup
+    FileUtils.rm_rf(dir) if dir
+  end
+
+  test "under the container strategy a PROMOTE declaration is kept repo-local with the reason on the panel" do
+    Given "a knowledge-repo config, the container strategy, and a pass declaring an org-tier lesson"
+    dir = org_configured_workdir(Dir.mktmpdir("ai-flow-learn-test-"))
+    github = FakeGitHub.new
+    executor = RecordingExecutor.new(
+      staged: [INDEX, ".cursor/skills/learnings/http-retries/SKILL.md"],
+      isolation: AiFlow::AgentIsolation::Container.new,
+    )
+    agent = FakeAgent.new(["drafted\nPROMOTE: http-retries"]) do |_prompt, workdir|
+      write_learning(workdir, "http-retries")
+    end
+
+    When "learning"
+    with_workspace_root do
+      run_learn(github: github, executor: executor, body: "/learn retries", agent: agent, workdir: dir)
+    end
+
+    Then "one agent pass (no promote pass); no org PR; the repo proposal opened and the panel carries the reason"
+    agent.prompts.size == 1
+    github.calls.none? { |call| call.is_a?(Array) && call.first == :create_pull_request && call.fetch(1) == "d3mlabs/knowledge" }
+    github.calls.any? { |call| call.is_a?(Array) && call.first == :create_pull_request && call.fetch(1) == REPO }
+    github.comment_edits.fetch(55).include?("kept repo-local")
+    github.comment_edits.fetch(55).include?("holds no checkout of d3mlabs/knowledge")
+
+    Cleanup
+    FileUtils.rm_rf(dir) if dir
   end
 
   test "a dictated /learn drafts a new learning PR on its own comment-scoped branch" do
