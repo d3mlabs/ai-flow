@@ -70,6 +70,14 @@ module AiFlow
     # same stance as the old --force flag.
     READONLY_TOOL_KINDS = T.let(%w[read search fetch think].freeze, T::Array[String])
 
+    # The agent CLI's own failure, as it tells it: one `Error: <Class>:
+    # <message>` line on the message channel, then a turn closed as if
+    # complete (ai-flow#219: `Error: RetriableError: [unavailable] PING
+    # timed out` after the backend connection dropped). Matched on the
+    # turn's last line only — the failure ends the turn — so an agent
+    # that quotes such a line in the middle of an answer is not misread.
+    CLI_ERROR_LINE = T.let(/\AError: [A-Z]\w*Error: .+\z/, Regexp)
+
     # @param executor [AiFlow::Executor]
     # @param path [String] the PATH a bare agent-CLI name resolves through
     #   (the dispatcher's own, by default) — see #binary
@@ -190,6 +198,10 @@ module AiFlow
         detail = "see the streamed agent log above" if detail.empty?
         raise Error, "agent run failed (stop: #{stop_reason || "none"}): #{detail}"
       end
+      # The CLI reports its own failure as prose and still closes the turn
+      # normally, so the stop reason does not see it — the text does.
+      cli_error = final_text.strip.lines.last.to_s.strip
+      raise Error, "agent run failed: the agent CLI reported an error — #{cli_error}" if CLI_ERROR_LINE.match?(cli_error)
       # A pass permitted to change the checkout that never reached for a
       # tool changed nothing: the turn was an answer where work was asked —
       # a plan or quota refusal, an auth error told as prose, a question
