@@ -19,7 +19,7 @@ ruby:
         link: https://github.com/d3mlabs/homebrew-d3mlabs/releases/download/ruby@4.0.6-4.0.6/ruby%404.0.6-4.0.6.x86_64_linux.bottle.tar.gz
 cask:
   cursor-cli:
-    group: project
+    group: agent
     cask: true
 bundler:
   sorbet-runtime:

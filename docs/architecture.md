@@ -593,7 +593,7 @@ serve ai-flow is read from this repo's `dev.yml`, `dependencies.rb` and
 | `deploy: gh` | `dev.yml` `commands:` | `dev deploy gh --release <v>` moves the series tag `v<major>` (and the latest designation when the series is the newest) to that release; `--dry-run` reports heads and candidate |
 | role `agent` — five command labels, group `ai-flow`, the two reusable workflows, `job_identity: ai-agent` | `dev.yml` `runner_roles:` | `dev runner register --org --role agent --slots N` from a checkout: the group pinned to the workflows at `v<major>`, the `ai-agent` identity converged; a host records no version of ai-flow |
 | role `orchestrator` — `ai-orchestrator`, its own group open to every repo | `dev.yml` `runner_roles:` | `--role orchestrator` re-enrolls the thin `/build --split` pool the same way |
-| `brew "cursor-cli", cask: true` | `dependencies.rb` | `dev up` in the checkout installs the agent CLI on the host; the Ruby and gem pins beside it are what the released tree ships, so it installs self-contained |
+| `group(:agent) { brew "cursor-cli", cask: true }`, the `ai-flow` target's `deps: [agent]` and `exports: [agent]` | `dependencies.rb`, `dev.yml` | a release's `release.json` exports the agent CLI, so an adopter's `gh "d3mlabs/ai-flow"` row locks the cask under its own placement and the job's `dev up` installs it on the host and in the project's container alike; `dev up` in the checkout installs it on the host; the Ruby and gem pins beside it are what the released tree ships, so it installs self-contained |
 
 The reusable workflows are a shell whose contract holds across a major:
 check out the adopter, `uses: d3mlabs/dev/up@main` (`dev up` in that
@@ -698,7 +698,7 @@ here so a reader can tell which host a log line came from.
 | Service env carrier | LaunchAgent plist | systemd unit drop-in (`UMask=0002` + `Environment=`) |
 | Workspace base (fresh) / persistent root | `/tmp` / `/Users/Shared/ai-flow/workspaces` | `/tmp` / `/var/lib/dev/ai-flow/workspaces` |
 | Shared data root (category-4/5 denials) | `/Users/Shared/dev` | `/var/lib/dev` |
-| Agent CLI | `cursor-cli` cask, the operator's brew prefix | `cursor-cli` cask, the runner user's Linuxbrew prefix (on the host; in the container, the Linuxbrew prefix volume) |
+| Agent CLI | `cursor-cli` cask, the operator's brew prefix | `cursor-cli` cask, the runner user's Linuxbrew prefix (on the host; in the container, the Linuxbrew prefix volume) — in each case locked by the adopter's ai-flow pin, which exports it |
 | Container engine for the agent | its own colima VM, when the repo pins an `image` | none; an image-built repo's agent runs inside the project's container |
 
 ### What each strategy owns
@@ -723,7 +723,10 @@ gem home under the data root, group-writable.
 Under `Container` nothing surrounds the prefix: one uid on both sides of
 the bind-mounted checkout means no `safe.directory` entry, no group
 share, no overlay env, and a bare `cursor-agent` resolves on the
-container's PATH. What the wall itself costs is the strategy's instead.
+container's PATH — the adopter's ai-flow pin exports the `cursor-cli`
+cask, so the checkout's `dev up` inside the container installs it into
+the Linuxbrew prefix volume. What the wall itself costs is the
+strategy's instead.
 The agent's checkout is the slot's persistent clone, brought up with
 `dev up` ([Under the container
 strategy](#under-the-container-strategy-a-clone-implied-shared-with-learn));

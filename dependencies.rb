@@ -16,8 +16,14 @@ Dev::Deps.define do
   # seam to it). A cask: Homebrew publishes no versions for it, so the pin
   # is the name alone, and the upstream cask carries Linux builds, so the
   # binary lands in the Linuxbrew prefix like any other. Declared here
-  # because an agent host's shape is ai-flow's to state, not dev's.
-  brew "cursor-cli", cask: true
+  # because an agent host's shape is ai-flow's to state, not dev's; in
+  # its own group because the `ai-flow` target exports it (dev.yml), so
+  # an adopter's `gh "d3mlabs/ai-flow"` row locks the CLI wherever that
+  # row is placed — the host, and the project's container when the agent
+  # runs inside it — without the adopter declaring the tool.
+  group(:agent) do
+    brew "cursor-cli", cask: true
+  end
 
   # Runtime: sorbet-runtime backs the inline sigs and sealed result
   # hierarchies. The one gem the deployed tree's executables need.
