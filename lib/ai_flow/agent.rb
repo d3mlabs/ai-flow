@@ -159,7 +159,7 @@ module AiFlow
       # this is what replaces the dispatcher's full-permission token with the
       # read-only one for the agent subprocess.
       agent_env = @executor.agent_auth_env
-      err, _ok = @executor.duplex(binary, "acp", chdir: workdir, env: agent_env, isolate: true) do |to_agent, from_agent|
+      err, _ok, exit_status = @executor.duplex(binary, "acp", chdir: workdir, env: agent_env, isolate: true) do |to_agent, from_agent|
         client = AcpClient.new(
           input: from_agent,
           output: to_agent,
@@ -184,10 +184,17 @@ module AiFlow
       declared, final_text = Denials.extract_declared(final_text)
       declared.each { |want| record_want(word, want) }
       log_group("ai-flow agent stderr (/#{word})", err) unless err.strip.empty?
-      raise Error, "agent CLI not found — install the Cursor agent CLI on this runner" if err.include?("No such file")
+      raise Error, cli_not_found_message if cli_not_found?(err, protocol_error)
 
       if protocol_error
-        detail = [protocol_error.message, err.strip.empty? ? nil : "stderr: #{err.strip}"].compact.join("; ")
+        # A spawn that died before it spoke is told by what it printed
+        # (the protocol error quotes the stream's noise) and its exit
+        # status; stderr where there was any.
+        detail = [
+          protocol_error.message,
+          err.strip.empty? ? nil : "stderr: #{err.strip}",
+          exit_status.nil? ? nil : "exit #{exit_status}",
+        ].compact.join("; ")
         raise Error, "agent run failed: #{detail}"
       end
       # A completed turn is the success criterion; transport exit noise
@@ -536,6 +543,37 @@ module AiFlow
     sig { params(text: String, max: Integer).returns(String) }
     def truncate(text, max = 120)
       text.length > max ? "#{text[0, max - 1]}…" : text
+    end
+
+    # How a spawn says the agent binary was not there: the host-user
+    # spawn's popen3 ENOENT (on stderr), or docker's OCI runtime failing
+    # to start the command inside the container — on stdout, which the
+    # protocol error quotes.
+    CLI_NOT_FOUND = T.let(["No such file", "executable file not found"].freeze, T::Array[String])
+
+    # @param err [String] the spawn's stderr
+    # @param protocol_error [AcpClient::ProtocolError, nil]
+    # @return [Boolean] whether the spawn said the agent binary was not there
+    sig { params(err: String, protocol_error: T.nilable(AcpClient::ProtocolError)).returns(T::Boolean) }
+    def cli_not_found?(err, protocol_error)
+      said = [err, protocol_error&.message].compact
+      CLI_NOT_FOUND.any? { |phrase| said.any? { |text| text.include?(phrase) } }
+    end
+
+    # Where the CLI was looked for and what puts it there, by strategy:
+    # the container's PATH is the checkout's lock, which an ai-flow pin
+    # fills (ai-flow#221); a host's is the operator's to install.
+    #
+    # @return [String]
+    sig { returns(String) }
+    def cli_not_found_message
+      case @executor.isolation
+      when AgentIsolation::Container
+        "agent CLI not found in the project's container: its PATH holds no `#{binary}`. The checkout's lock " \
+          "brings the CLI (the cursor-cli cask, which an ai-flow pin exports); `dev up` in the container installs it"
+      else
+        "agent CLI not found — install the Cursor agent CLI on this runner"
+      end
     end
 
     # The run log's word for who executed the pass: the strategy's

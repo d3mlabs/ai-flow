@@ -159,10 +159,11 @@ end unless defined?(FakeAcpServer)
 class AcpFakeExecutor < AiFlow::Executor
   attr_reader :captures, :envs, :isolates, :chdirs, :server
 
-  def initialize(server: FakeAcpServer.new, err: "", ok: true)
+  def initialize(server: FakeAcpServer.new, err: "", ok: true, status: nil)
     @server = server
     @err = err
     @ok = ok
+    @status = status || (ok ? 0 : 1)
     @captures = []
     @envs = []
     @isolates = []
@@ -184,6 +185,31 @@ class AcpFakeExecutor < AiFlow::Executor
       thread.join(5)
       [client_reads, server_writes, server_reads].each { |io| io.close unless io.closed? }
     end
-    [@err, @ok]
+    [@err, @ok, @status]
   end
 end unless defined?(AcpFakeExecutor)
+
+# The spawn that dies before it speaks the protocol: duplex hands the
+# block a stdout carrying the given lines and then EOF — the shape of
+# `docker exec` failing to start the command, whose OCI error arrives on
+# stdout — and reports the exit status the child died with.
+class DyingAcpExecutor < AcpFakeExecutor
+  def initialize(lines:, status:, err: "", **kwargs)
+    super(ok: false, status: status, err: err, **kwargs)
+    @lines = lines
+  end
+
+  def duplex(*argv, chdir: nil, env: {}, isolate: false, reap_timeout: 10)
+    @captures << argv
+    client_reads, agent_writes = IO.pipe
+    agent_reads, client_writes = IO.pipe
+    @lines.each { |line| agent_writes.puts(line) }
+    agent_writes.close
+    begin
+      yield client_writes, client_reads
+    ensure
+      [client_writes, client_reads, agent_reads].each { |io| io.close unless io.closed? }
+    end
+    [@err, @ok, @status]
+  end
+end unless defined?(DyingAcpExecutor)

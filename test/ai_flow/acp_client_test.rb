@@ -240,6 +240,59 @@ class AiFlow::AcpClientTest < Minitest::Test
     nil
   end
 
+  test "a stream that ends mid-request names what the agent printed before it ended — docker's exec failure arrives on stdout, as noise" do
+    Given "a stream carrying one non-JSON line, then EOF"
+    client_reads, server_writes = IO.pipe
+    server_reads, client_writes = IO.pipe
+    server_writes.puts "OCI runtime exec failed: exec failed: unable to start container process: exec: \"cursor-agent\": executable file not found in $PATH\r"
+    server_writes.close
+    client = AiFlow::AcpClient.new(
+      input: client_reads, output: client_writes,
+      on_update: ->(_params) { nil }, on_permission: ->(_params) { :allow },
+    )
+
+    When "running against it"
+    error = begin
+      client.run(prompt: "p", cwd: "/work", model: nil)
+      nil
+    rescue AiFlow::AcpClient::ProtocolError => e
+      e
+    end
+
+    Then
+    T.must(error).message ==
+      "agent ended the stream during initialize; it printed: OCI runtime exec failed: exec failed: unable to start container process: exec: \"cursor-agent\": executable file not found in $PATH"
+
+    Cleanup
+    [client_reads, server_reads, client_writes].each { |io| io.close unless io.closed? }
+  end
+
+  test "a stream's end quotes only the last five noise lines — JSON that is not a message counts as noise, blank lines do not" do
+    Given "a stream carrying seven noise lines (JSON scalars and arrays among them) and a blank one, then EOF"
+    client_reads, server_writes = IO.pipe
+    server_reads, client_writes = IO.pipe
+    ["one", "[2]", "3", "four", "   ", "[\"five\"]", "six", "seven"].each { |line| server_writes.puts(line) }
+    server_writes.close
+    client = AiFlow::AcpClient.new(
+      input: client_reads, output: client_writes,
+      on_update: ->(_params) { nil }, on_permission: ->(_params) { :allow },
+    )
+
+    When "running against it"
+    error = begin
+      client.run(prompt: "p", cwd: "/work", model: nil)
+      nil
+    rescue AiFlow::AcpClient::ProtocolError => e
+      e
+    end
+
+    Then
+    T.must(error).message == "agent ended the stream during initialize; it printed: 3 | four | [\"five\"] | six | seven"
+
+    Cleanup
+    [client_reads, server_reads, client_writes].each { |io| io.close unless io.closed? }
+  end
+
   test "stream EOF mid-conversation raises ProtocolError, not a hang" do
     Given "pipes with no server behind them"
     client_reads, server_writes = IO.pipe
@@ -258,8 +311,8 @@ class AiFlow::AcpClientTest < Minitest::Test
       e
     end
 
-    Then
-    T.must(error).message.include?("initialize")
+    Then "nothing printed, nothing quoted"
+    T.must(error).message == "agent ended the stream during initialize"
 
     Cleanup
     [client_reads, server_reads, client_writes].each { |io| io.close unless io.closed? }
