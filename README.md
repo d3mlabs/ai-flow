@@ -209,7 +209,8 @@ in `exe/`.
 tool rather than a checkout: the version every consumer follows by its
 major, the `ai-flow` build target with its `release:` and `deploy: gh`
 channel and the two runner roles (`agent`, `orchestrator`) a host enrolls
-in, and the host's needs (`cursor-cli`) beside the Ruby toolchain and gems.
+in, and the agent CLI (`cursor-cli`, group `agent`, which the `ai-flow`
+target exports to every adopter's pin) beside the Ruby toolchain and gems.
 See *Releasing and deploying* under Development.
 - `lib/ai_flow/` — comment parsing, anchor resolution, the `Agent#launch`
 seam (the one place that invokes the `agent` CLI — swap the backend here),
@@ -420,17 +421,22 @@ never overwritten — rotate with `gh secret set`). The by-hand equivalents:
    creates it; [dev#495](https://github.com/d3mlabs/dev/issues/495)) —
    unlike the `ai-flow` group of the agent slots, whose selected repos are
    each repo's build concurrency on a host and are admitted deliberately.
-4. Install the Cursor `agent` CLI on each runner and make sure it — plus
-   `dev` and shadowenv — is on the runner service's PATH. On a dev-managed
-   host `dev up` in the ai-flow checkout does it on both platforms: this
-   repo's `dependencies.rb` declares the `cursor-cli` cask (the upstream
-   cask carries Linux builds, so the binary lands in the Linuxbrew prefix
-   like any other); elsewhere, `curl https://cursor.com/install -fsS | bash`. Ruby itself and the dispatcher's gems are not
-   prerequisites, and nothing of ai-flow's is read from the runner's
-   environment: the job runs `dev up` in the adopter's checkout, which
-   installs what the adopter declared — the ai-flow release among it,
-   self-contained with the Ruby and gems that release ships — and puts the
-   tree's `bin` on the project PATH, where `ai-flow dispatch` runs. The
+4. Make sure `dev` and shadowenv are on the runner service's PATH. The
+   Cursor `agent` CLI comes with the adopter's ai-flow pin: this repo's
+   `dependencies.rb` declares the `cursor-cli` cask in a group the
+   `ai-flow` target exports, so a release records it and the job's `dev
+   up` in the adopter's checkout locks and installs it wherever the
+   adopter's `gh "d3mlabs/ai-flow"` row is placed — the host, and the
+   project's container when the agent runs inside it (the upstream cask
+   carries Linux builds, so the binary lands in the Linuxbrew prefix like
+   any other). A `dev up` in an ai-flow checkout installs it on the host
+   too; off dev, `curl https://cursor.com/install -fsS | bash`. Ruby
+   itself and the dispatcher's gems are not prerequisites, and nothing of
+   ai-flow's is read from the runner's environment: the job runs `dev up`
+   in the adopter's checkout, which installs what the adopter declared —
+   the ai-flow release among it, self-contained with the Ruby and gems
+   that release ships — and puts the tree's `bin` on the project PATH,
+   where `ai-flow dispatch` runs. The
    dispatcher a job runs is therefore the one the adopter installed, and
    the adopter moves it as it moves any dependency (under dev, `dev deps
    update ai-flow`). Every command that spawns

@@ -8,6 +8,12 @@ name: ai-flow
 targets:
   ai-flow:
     desc: The deployed tool (exe, lib, templates, VERSION, the manifest and its locks)
+    # The agent CLI is what the tool runs (deps) and what an adopter's
+    # pin on a release brings along (exports): a consumer's `gh` row locks
+    # the cask under that row's own placement, so a host and a project's
+    # container both land it (dependencies.rb, group :agent).
+    deps: [agent]
+    exports: [agent]
     # The checkout is the stage. The manifest and both locks ship, which
     # is what makes the installed tree self-contained: dev converges them
     # into it and writes bin/ — never ours to ship. Listed positively so a
