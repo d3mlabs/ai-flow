@@ -1,4 +1,4 @@
-# typed: true
+# typed: false — rspock Where tables are load-time rewritten and have no static typing.
 # frozen_string_literal: true
 
 require "test_helper"
@@ -251,6 +251,21 @@ class AiFlow::AgentIsolationTest < Minitest::Test
 
     Cleanup
     FileUtils.rm_rf(dir)
+  end
+
+  # plans#61 D3/D4: the two facts the workspace callers read off the
+  # strategy — whether a second identity writes the tree (the group dance
+  # and its release), and whether the checkout is a container's (a stable
+  # clone, equipped by `dev up`).
+  test "#{strategy} states its identity and checkout facts: separate_identity? #{separate}, containerized_checkout? #{containerized}" do
+    Expect
+    isolation.separate_identity? == separate
+    isolation.containerized_checkout? == containerized
+
+    Where
+    strategy      | isolation | separate | containerized
+    "HostUser"    | AiFlow::AgentIsolation::HostUser.new(user: "ai-agent", group: "ai") | true | false
+    "Container"   | AiFlow::AgentIsolation::Container.new | false | true
   end
 
   test "Container does no group dance: default workspace base, share_workspace leaves the dir alone" do

@@ -40,8 +40,11 @@ class AiFlow::Commands::BuildTest < Minitest::Test
     # `conflicts` are the unmerged paths a stopped rebase leaves: reported
     # by the first `--diff-filter=U` listing (before the agent), resolved
     # (empty) by every later one.
+    # `isolation` is the spawn strategy the workspace shape is read from
+    # (nil: disposable worktrees, as the host-user strategy also gets).
     def initialize(dirty: true, workflows_patch: "", capture_patch: "", capture_staged: [], fail_on: [],
-      clean_dirs: [], dev_project: false, conflicts: [], hook_stderr: "simulated hook failure")
+      clean_dirs: [], dev_project: false, conflicts: [], hook_stderr: "simulated hook failure", isolation: nil)
+      @isolation = isolation
       @dirty = dirty
       @hook_stderr = hook_stderr
       @conflicts = conflicts
@@ -603,6 +606,71 @@ class AiFlow::Commands::BuildTest < Minitest::Test
     FileUtils.rm_rf(root)
   end
 
+  # ---- the container strategy's workspace (plans#61 D3) ----
+  # The agent's checkout is the one tree dev keeps a container for: the
+  # slot's persistent path, a clone of its own (a worktree's git dir is
+  # outside the container's mounts), brought up by `dev up` before the
+  # spawn — with no `workspace: persistent` opt-in needed.
+
+  test "under the container strategy /build uses the slot's persistent clone without the opt-in and provisions it with dev up" do
+    Given "a workdir with no ai-flow.yml, a dev project, and the container strategy"
+    dir = Dir.mktmpdir("ai-flow-build-test-")
+    root = Dir.mktmpdir("ai-flow-build-test-root-")
+    ENV["AI_FLOW_WORKSPACE_ROOT"] = root
+    github = FakeGitHub.new
+    github.seed_issue(REPO, 7, title: "Carve system", body: "# Carve system\n")
+    executor = RecordingExecutor.new(dev_project: true, isolation: AiFlow::AgentIsolation::Container.new)
+    workspace = File.join(root, "d3mlabs-demo")
+
+    When "building"
+    capture_io { run_build(github: github, executor: executor, workdir: dir) }
+    command_lines = executor.command_lines
+
+    Then "a clone at the stable path, no worktree, dev up in it, the lock beside it, the PR opens"
+    command_lines.include?("gh repo clone #{REPO} #{workspace}")
+    command_lines.none? { |line| line.include?("worktree") }
+    command_lines.include?("dev up")
+    executor.stream_chdirs.include?(workspace)
+    command_lines.none? { |line| line.include?("dev deps install") }
+    command_lines.none? { |line| line.include?("release_workspace") }
+    File.exist?("#{workspace}.lock")
+    github.calls.include?([:create_pull_request, REPO, "ai/7-carve-system", "main"])
+
+    Cleanup
+    ENV.delete("AI_FLOW_WORKSPACE_ROOT")
+    FileUtils.rm_rf(dir) if dir
+    FileUtils.rm_rf(root) if root
+  end
+
+  test "under the container strategy a target other than the slot's repo is refused before any checkout — no container holds it" do
+    Given "an issue whose Target repos: line names a second repo, and the container strategy"
+    dir = Dir.mktmpdir("ai-flow-build-test-")
+    root = Dir.mktmpdir("ai-flow-build-test-root-")
+    ENV["AI_FLOW_WORKSPACE_ROOT"] = root
+    github = FakeGitHub.new
+    github.seed_issue(
+      REPO, 7, title: "Carve system",
+      body: "# Carve system\nTarget repos: #{REPO}, d3mlabs/other\n",
+    )
+    executor = RecordingExecutor.new(isolation: AiFlow::AgentIsolation::Container.new)
+
+    When "building"
+    error = assert_raises(AiFlow::Commands::Build::UncontainedTargetError) do
+      run_build(github: github, executor: executor, workdir: dir)
+    end
+
+    Then "the typed refusal names the slot's repo and the foreign one; nothing was cloned, no PR"
+    error.message.include?("d3mlabs/other")
+    error.message.include?("can target only #{REPO}")
+    executor.command_lines.none? { |line| line.start_with?("gh repo clone") }
+    github.calls.none? { |call| Array(call).first == :create_pull_request }
+
+    Cleanup
+    ENV.delete("AI_FLOW_WORKSPACE_ROOT")
+    FileUtils.rm_rf(dir) if dir
+    FileUtils.rm_rf(root) if root
+  end
+
   # A persistent workspace pre-seeded with an mcp session config — the
   # session-hook tests' fixture: the workspace dir must pre-exist (healthy
   # resync path) so RepoConfig.load reads the real file from the checkout.
@@ -615,6 +683,9 @@ class AiFlow::Commands::BuildTest < Minitest::Test
     workspace = File.join(root, "d3mlabs-demo")
     FileUtils.mkdir_p(File.join(workspace, ".github"))
     File.write(File.join(workspace, ".github", "ai-flow.yml"), config)
+    # A linked worktree's `.git` is a file pointing into the job
+    # checkout's git dir — what the health check reads to keep the tree.
+    File.write(File.join(workspace, ".git"), "gitdir: #{dir}/.git/worktrees/d3mlabs-demo\n")
     yield dir, workspace
   ensure
     ENV.delete("AI_FLOW_WORKSPACE_ROOT")

@@ -1,4 +1,4 @@
-# typed: true
+# typed: false — rspock Where tables are load-time rewritten and have no static typing.
 # frozen_string_literal: true
 
 require "test_helper"
@@ -663,6 +663,39 @@ class AiFlow::ExecutorTest < Minitest::Test
 
     Cleanup
     FileUtils.rm_rf(dir)
+  end
+
+  # plans#61 D3: the release's first half (the agent opening what it owns
+  # to the group) exists for a second identity. Under the container
+  # strategy there is none, and a spawn through the container prefix in a
+  # tmpdir would only meet dev's refusal — so no spawn at all. The prefix
+  # here leaves a real trace when taken, which is how the two strategies
+  # are told apart without mocking the executor.
+  test "release_workspace spawns the agent-side chmod only for a separate identity — #{strategy} #{verdict}" do
+    Given "a populated workspace and a strategy whose prefix leaves a trace when taken"
+    dir = Dir.mktmpdir("ai-flow-executor-release-")
+    trace = File.join(Dir.mktmpdir("ai-flow-executor-trace-"), "spawned")
+    isolation = isolation_class.new(**isolation_args)
+    isolation.define_singleton_method(:spawn_prefix) { ["sh", "-c", "touch #{trace}; exec \"$@\"", "sh"] }
+    executor = AiFlow::Executor.new(isolation: isolation)
+    FileUtils.mkdir_p(File.join(dir, "repo", "share"))
+    File.write(File.join(dir, "repo", "share", "SKILL.md"), "x")
+
+    When "releasing it"
+    executor.release_workspace(dir)
+
+    Then "the tree is gone either way; the prefix was taken exactly when the identity is separate"
+    !File.exist?(dir)
+    File.exist?(trace) == spawned
+
+    Cleanup
+    FileUtils.rm_rf(dir) if dir
+    FileUtils.rm_rf(File.dirname(trace)) if trace
+
+    Where
+    strategy      | isolation_class                       | isolation_args                        | spawned | verdict
+    "HostUser"    | AiFlow::AgentIsolation::HostUser      | { user: "ai-agent", group: "ai" }     | true    | "spawns"
+    "Container"   | AiFlow::AgentIsolation::Container     | {}                                    | false   | "does not"
   end
 
   test "a workspace the dispatcher cannot fully remove is reported, never raised — the build already finished" do

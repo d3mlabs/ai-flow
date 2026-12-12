@@ -12,12 +12,28 @@ module AiFlow
   # /build runs so gitignored build state (e.g. Unreal's Intermediate/,
   # Binaries/) stays warm — the warm-machine philosophy applied to the
   # agent lane. Disposable tmpdir worktrees stay the default for every
-  # repo that doesn't opt in.
+  # repo that doesn't opt in — except under the container strategy
+  # (AgentIsolation#containerized_checkout?), where every checkout the
+  # agent enters is this one: dev keeps one container per checkout path,
+  # so the path must be stable, and /learn's capture pass shares the
+  # slot's tree with /build (one container holds one slot's one agent).
+  #
+  # Two forms, one per strategy, same path and lock (plans#61 D3):
+  #
+  # - A linked worktree of the job checkout (the host-user strategy and no
+  #   isolation): the job checkout's git dir holds the objects, the
+  #   worktree is added detached from it.
+  # - A clone — a repository of its own — under the container strategy:
+  #   the container mounts the checkout and nothing else of the host, so a
+  #   worktree's `.git` file, which points into the job checkout's git
+  #   dir, is unreadable inside; a clone's `.git` directory travels with
+  #   the tree. Fetched incrementally once it exists, exactly as the
+  #   worktree is.
   #
   # Two properties make reuse safe:
   #
   # - Every entry resyncs git state cold (fetch, reset --hard, detach on
-  #   origin/<default>, clean -fd — deliberately not -x, ignored files are
+  #   origin/<base>, clean -fd — deliberately not -x, ignored files are
   #   the warmth). Git rewrites only content-changed files, so mtimes stay
   #   old for untouched sources and incremental builds rebuild only what
   #   the branch touches. The stable absolute path keeps build tools'
@@ -83,7 +99,8 @@ module AiFlow
 
     # @param repo [String] "owner/repo" whose checkout persists
     # @param job_checkout [String] the runner's own repo checkout — the
-    #   git dir the persistent worktree attaches to
+    #   git dir the persistent worktree attaches to (the clone form, a
+    #   repository of its own, never touches it)
     # @param executor [AiFlow::Executor]
     # @param slot [RunnerSlot] the host slot this job runs on (default:
     #   the one dev recorded in the service env)
@@ -120,23 +137,25 @@ module AiFlow
     end
 
     # Hold the workspace for one run: take the lock, create or resync the
-    # checkout onto origin/<default_branch> (detached — the caller cuts
-    # its branch, same contract as the tmpdir worktree flow), yield the
-    # path. The lock releases when the block exits (or this process dies —
+    # checkout onto origin/<base_ref> (detached — the caller cuts its
+    # branch, same contract as the tmpdir worktree flow), yield the path.
+    # The lock releases when the block exits (or this process dies —
     # kernel semantics, no stale-lock ritual).
     #
-    # @param default_branch [String]
+    # @param base_ref [String] the remote branch the checkout detaches on
+    #   — the default branch for /build, a draft's branch for a /learn
+    #   refine
     # @yieldparam path [String] the synced checkout
     # @return [Object] the block's value
     # @raise [BusyError] when another holder owns the workspace
     sig do
       type_parameters(:Result)
         .params(
-          default_branch: String,
+          base_ref: String,
           blk: T.proc.params(path: String).returns(T.type_parameter(:Result)),
         ).returns(T.type_parameter(:Result))
     end
-    def acquire(default_branch:, &blk)
+    def acquire(base_ref:, &blk)
       FileUtils.mkdir_p(root)
       # Group-shared root (setgid + 2770 under isolation, no-op without):
       # the worktree leaf created inside inherits the shared group, same
@@ -149,56 +168,93 @@ module AiFlow
             "#{lock_path}; run `lsof #{lock_path}` on the runner box to find the holder"
         end
 
-        prepare(default_branch)
+        clone_form? ? prepare_clone(base_ref) : prepare_worktree(base_ref)
         yield path
       end
     end
 
     private
 
-    # Create or resync the checkout. Unhealthy residue (a crashed run, a
-    # reprovisioned job checkout that orphaned the worktree's git link) is
+    # @return [Boolean] whether the checkout is a repository of its own
+    #   (the container strategy) rather than a worktree of the job checkout
+    sig { returns(T::Boolean) }
+    def clone_form?
+      @executor.isolation&.containerized_checkout? == true
+    end
+
+    # Create or resync the worktree form. Unhealthy residue (a crashed
+    # run, a reprovisioned job checkout that orphaned the worktree's git
+    # link, a clone left by a slot since re-registered the other way) is
     # healed by recreating; healthy residue is resynced in place so
     # ignored build state survives.
     #
-    # @param default_branch [String]
+    # @param base_ref [String]
     # @return [void]
-    sig { params(default_branch: String).void }
-    def prepare(default_branch)
-      run!(["git", "fetch", "origin", default_branch], chdir: @job_checkout)
+    sig { params(base_ref: String).void }
+    def prepare_worktree(base_ref)
+      run!(["git", "fetch", "origin", base_ref], chdir: @job_checkout)
       FileUtils.rm_rf(path) unless healthy?
       # After any removal, so a just-nuked registration is forgotten
       # before the re-add.
       run!(["git", "worktree", "prune"], chdir: @job_checkout)
       if File.exist?(path)
-        resync(default_branch)
+        resync(base_ref)
       else
-        run!(["git", "worktree", "add", "--detach", path, "origin/#{default_branch}"], chdir: @job_checkout)
+        run!(["git", "worktree", "add", "--detach", path, "origin/#{base_ref}"], chdir: @job_checkout)
         @executor.share_workspace(path)
       end
     end
 
+    # Create or resync the clone form: a full clone once per slot (gh's,
+    # on the spawn's token — the same clone /build's secondary targets
+    # get), then an incremental fetch into it on every entry; the job
+    # checkout is never consulted. The same health rule: residue of the
+    # other form (a worktree left by a slot re-registered as a container
+    # one) is recreated, not resynced, since its git dir is outside the
+    # container's mounts.
+    #
+    # @param base_ref [String]
+    # @return [void]
+    sig { params(base_ref: String).void }
+    def prepare_clone(base_ref)
+      FileUtils.rm_rf(path) unless healthy?
+      if File.exist?(path)
+        run!(["git", "fetch", "origin", base_ref], chdir: path)
+      else
+        run!(["gh", "repo", "clone", @repo, path], chdir: root)
+      end
+      resync(base_ref)
+    end
+
     # A prior run's git state, whatever it left behind, back to a clean
-    # detached origin/<default>: reset heals index/merge residue against
-    # the old HEAD, the detach moves off any stale branch, clean -fd drops
+    # detached origin/<base>: reset heals index/merge residue against the
+    # old HEAD, the detach moves off any stale branch, clean -fd drops
     # untracked files — never -x, gitignored build state is the point.
     #
-    # @param default_branch [String]
+    # @param base_ref [String]
     # @return [void]
-    sig { params(default_branch: String).void }
-    def resync(default_branch)
+    sig { params(base_ref: String).void }
+    def resync(base_ref)
       run!(["git", "reset", "--hard"], chdir: path)
-      run!(["git", "checkout", "--detach", "origin/#{default_branch}"], chdir: path)
+      run!(["git", "checkout", "--detach", "origin/#{base_ref}"], chdir: path)
       run!(["git", "clean", "-fd"], chdir: path)
     end
 
-    # Whether the existing checkout is a live git worktree (its gitdir
-    # link can be severed by a reprovisioned runner checkout).
+    # Whether the existing checkout has this strategy's form and is a live
+    # repository: a worktree's `.git` is a file (its gitdir link can be
+    # severed by a reprovisioned runner checkout), a clone's a directory.
+    # The other form's residue is unhealthy by construction — a worktree
+    # inside the container has no git dir to read, a clone outside it
+    # would be resynced against refs the job checkout fetched and it did
+    # not.
     #
     # @return [Boolean]
     sig { returns(T::Boolean) }
     def healthy?
       return false unless File.exist?(path)
+
+      git_link = File.join(path, ".git")
+      return false unless clone_form? ? File.directory?(git_link) : File.file?(git_link)
 
       _out, _err, ok = @executor.capture("git", "rev-parse", "--git-dir", chdir: path)
       ok

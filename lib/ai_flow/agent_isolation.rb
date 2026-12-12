@@ -152,6 +152,33 @@ module AiFlow
     sig { abstract.params(dir: String).void }
     def share_workspace(dir); end
 
+    # Whether the agent writes as an identity other than the dispatcher's
+    # — what the group share on fresh workspaces and its release
+    # counterpart (the agent opening what it owns before the dispatcher
+    # removes the tree) exist for. False when the two are one uid and a
+    # tree the agent populated is the dispatcher's to remove outright.
+    #
+    # @return [Boolean]
+    sig { abstract.returns(T::Boolean) }
+    def separate_identity?; end
+
+    # Whether the agent's checkout is a container's: dev keeps one
+    # persistent container per checkout path and mounts exactly that tree
+    # (plans#61 D2/D3). Three things follow for every checkout the agent
+    # enters, and the callers that own each read this one fact: the
+    # checkout is a repository of its own — a clone, never a linked
+    # worktree, whose `.git` file points at a git dir outside the mount
+    # (PersistentWorkspace, /learn's capture workspace); it sits at a
+    # stable per-slot path, so the container is reused warm instead of
+    # created per disposable tmpdir (/build's persistence is implied);
+    # and it is equipped with `dev up`, the verb that brings the container
+    # up and installs inside it (WorkspaceProvisioner). A tree that is not
+    # the slot's own containerized checkout has no container to enter.
+    #
+    # @return [Boolean]
+    sig { abstract.returns(T::Boolean) }
+    def containerized_checkout?; end
+
     # The one allowlist as a prefix renders it: PRESERVED_ENV_KEYS plus
     # this strategy's overlay keys, comma-joined for a `--preserve-env=`
     # flag. Both strategies spell their flag from here, so a key added to
@@ -322,6 +349,20 @@ module AiFlow
         FileUtils.chown(nil, @group, dir)
         FileUtils.chmod(0o2770, dir)
       end
+
+      # @return [true] the agent is @user; the dispatcher is the runner
+      sig { override.returns(T::Boolean) }
+      def separate_identity?
+        true
+      end
+
+      # @return [false] the agent's checkouts are the host's trees — linked
+      #   worktrees of the job checkout, in a tmpdir or at the persistent
+      #   path, equipped by `dev deps install`
+      sig { override.returns(T::Boolean) }
+      def containerized_checkout?
+        false
+      end
     end
 
     # The container boundary (plans#61): the agent spawns inside the
@@ -387,6 +428,19 @@ module AiFlow
       #   own ids
       sig { override.params(dir: String).void }
       def share_workspace(dir); end
+
+      # @return [false] the container's user is the runner's own ids
+      sig { override.returns(T::Boolean) }
+      def separate_identity?
+        false
+      end
+
+      # @return [true] the agent enters the persistent container dev keeps
+      #   for the checkout it spawns in
+      sig { override.returns(T::Boolean) }
+      def containerized_checkout?
+        true
+      end
     end
   end
 end
