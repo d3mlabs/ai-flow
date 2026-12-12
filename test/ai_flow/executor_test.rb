@@ -495,6 +495,26 @@ class AiFlow::ExecutorTest < Minitest::Test
     nil
   end
 
+  test "duplex returns the child's exit status beside the verdict: a spawn that dies before it speaks is told by its code — #{code}" do
+    Given "a bare executor"
+    executor = AiFlow::Executor.new
+
+    When "the child exits with that code without a word"
+    _err, ok, status = executor.duplex(RUBY, "-e", "exit #{code}") { |_to_child, from_child| from_child.read }
+
+    Then
+    ok == verdict
+    status == code
+
+    Cleanup
+    nil
+
+    Where
+    code | verdict
+    0    | true
+    127  | false
+  end
+
   test "duplex(isolate: true) runs under the spawn prefix like stream" do
     Given "an executor with a benign injected isolation"
     isolation = MarkerIsolation.new(user: "ai-agent", group: "ai")

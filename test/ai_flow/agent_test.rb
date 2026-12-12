@@ -22,6 +22,13 @@ class ContainerReportingAcpExecutor < AcpFakeExecutor
   end
 end unless defined?(ContainerReportingAcpExecutor)
 
+# A spawn under the container strategy that dies before it speaks.
+class DyingContainerAcpExecutor < DyingAcpExecutor
+  def isolation
+    AiFlow::AgentIsolation::Container.new
+  end
+end unless defined?(DyingContainerAcpExecutor)
+
 # Overrides the agent's auth overlay with a recognizable marker, so the
 # launch's env plumbing is observable without real minting.
 class ReadOnlyAcpExecutor < AcpFakeExecutor
@@ -831,6 +838,51 @@ class AiFlow::AgentTest < Minitest::Test
 
     Then
     T.must(error).message.include?("agent CLI not found")
+
+    Cleanup
+    FileUtils.rm_rf(dir)
+  end
+
+  test "a spawn that dies before initialize is told by what it printed and its exit status" do
+    Given "a container whose docker exec failed to start, said on stdout, exit 1"
+    dir = Dir.mktmpdir("ai-flow-agent-test-")
+    executor = DyingContainerAcpExecutor.new(lines: ["Error response from daemon: container abc is not running"], status: 1)
+
+    When "launching and capturing the failure"
+    error = begin
+      AiFlow::Agent.new(executor: executor).launch(prompt: "p", workdir: dir, command: AiFlow::Command::Ask.new)
+      nil
+    rescue AiFlow::Agent::Error => e
+      e
+    end
+
+    Then
+    T.must(error).message ==
+      "agent run failed: agent ended the stream during initialize; it printed: Error response from daemon: container abc is not running; exit 1"
+
+    Cleanup
+    FileUtils.rm_rf(dir)
+  end
+
+  test "docker's own not-found — on stdout, exit 127 — is the install pointer too, naming the container as where the CLI was looked for" do
+    Given "a container whose PATH has no cursor-agent"
+    dir = Dir.mktmpdir("ai-flow-agent-test-")
+    executor = DyingContainerAcpExecutor.new(
+      lines: ["OCI runtime exec failed: exec failed: unable to start container process: exec: \"cursor-agent\": executable file not found in $PATH\r"],
+      status: 127,
+    )
+
+    When "launching and capturing the failure"
+    error = begin
+      AiFlow::Agent.new(executor: executor).launch(prompt: "p", workdir: dir, command: AiFlow::Command::Ask.new)
+      nil
+    rescue AiFlow::Agent::Error => e
+      e
+    end
+
+    Then
+    T.must(error).message.include?("agent CLI not found in the project's container")
+    T.must(error).message.include?("cursor-cli")
 
     Cleanup
     FileUtils.rm_rf(dir)

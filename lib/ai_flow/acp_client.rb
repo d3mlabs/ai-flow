@@ -45,6 +45,7 @@ module AiFlow
       @on_update = on_update
       @on_permission = on_permission
       @next_id = T.let(0, Integer)
+      @noise = T.let([], T::Array[String])
     end
 
     # The whole conversation: initialize, open a session in cwd, select the
@@ -110,6 +111,12 @@ module AiFlow
 
     private
 
+    # The non-JSON lines the stream carried, most recent last, as many as
+    # a stream's end quotes: a spawn that dies before it speaks the
+    # protocol says why on stdout (`docker exec` writes the OCI runtime's
+    # error there, not to stderr), and that line is the whole story.
+    NOISE_QUOTED = 5
+
     # One request/response round trip. While waiting, notifications and
     # agent-initiated requests dispatch inline — the permission exchange
     # happens inside the session/prompt wait.
@@ -117,14 +124,15 @@ module AiFlow
     # @param method [String]
     # @param params [Hash]
     # @return [Hash] the response's result
-    # @raise [ProtocolError]
+    # @raise [ProtocolError] the agent answered with an error, or ended
+    #   the stream — quoting what it printed before, when it printed
     sig { params(method: String, params: T::Hash[String, T.untyped]).returns(T::Hash[String, T.untyped]) }
     def request(method, params)
       id = (@next_id += 1)
       send_line({ "jsonrpc" => "2.0", "id" => id, "method" => method, "params" => params })
       loop do
         line = @input.gets
-        raise ProtocolError, "agent ended the stream during #{method}" unless line
+        raise ProtocolError, stream_ended(method) unless line
 
         message = parse(line)
         next unless message
@@ -181,14 +189,40 @@ module AiFlow
       option["optionId"].to_s
     end
 
+    # @param method [String] the request the stream ended during
+    # @return [String] the failure, quoting the stream's last noise lines
+    sig { params(method: String).returns(String) }
+    def stream_ended(method)
+      ended = "agent ended the stream during #{method}"
+      return ended if @noise.empty?
+
+      "#{ended}; it printed: #{@noise.last(NOISE_QUOTED).join(" | ")}"
+    end
+
     # @param line [String]
-    # @return [Hash, nil] nil for junk (protocol noise degrades, not crashes)
+    # @return [Hash, nil] nil for junk (protocol noise degrades, not
+    #   crashes); the junk is kept for a stream's end to quote
     sig { params(line: String).returns(T.nilable(T::Hash[String, T.untyped])) }
     def parse(line)
       parsed = JSON.parse(line)
-      parsed.is_a?(Hash) ? parsed : nil
-    rescue JSON::ParserError
+      return parsed if parsed.is_a?(Hash)
+
+      remember_noise(line)
       nil
+    rescue JSON::ParserError
+      remember_noise(line)
+      nil
+    end
+
+    # @param line [String]
+    # @return [void]
+    sig { params(line: String).void }
+    def remember_noise(line)
+      text = line.strip
+      return if text.empty?
+
+      @noise << text
+      @noise.shift while @noise.length > NOISE_QUOTED
     end
 
     # @param payload [Hash]

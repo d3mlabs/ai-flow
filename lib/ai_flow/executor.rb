@@ -159,7 +159,9 @@ module AiFlow
     #   configured (plans#26) — only Agent#launch passes true; gh/git spawns
     #   stay the dispatcher's own
     # @yieldparam line [String] one stdout line, as emitted
-    # @return [Array(String, Boolean)] stderr, success?
+    # @return [Array(String, Boolean, Integer or nil)] stderr, success?,
+    #   and the exit status (nil when the child was signaled or never
+    #   spawned)
     sig do
       params(
         argv: String,
@@ -216,7 +218,9 @@ module AiFlow
     #   stdin closes before escalating to signals
     # @yieldparam to_child [IO] the child's stdin (sync)
     # @yieldparam from_child [IO] the child's stdout
-    # @return [Array(String, Boolean)] stderr, success?
+    # @return [Array(String, Boolean, Integer or nil)] stderr, success?,
+    #   and the exit status (nil when the child was signaled or never
+    #   spawned)
     sig do
       params(
         argv: String,
@@ -225,7 +229,7 @@ module AiFlow
         isolate: T::Boolean,
         reap_timeout: Numeric,
         blk: T.proc.params(to_child: IO, from_child: IO).void,
-      ).returns([String, T::Boolean])
+      ).returns([String, T::Boolean, T.nilable(Integer)])
     end
     def duplex(*argv, chdir: nil, env: {}, isolate: false, reap_timeout: 10, &blk)
       posture = isolate ? @isolation : nil
@@ -248,10 +252,12 @@ module AiFlow
         err = drain.value.to_s
         wait_thread.value
       end
-      # success? is nil (not false) for a signaled child — coerce.
-      [err, status.success? == true]
+      # success? is nil (not false) for a signaled child — coerce. The
+      # exit status rides beside the verdict: a child that dies before it
+      # speaks is told by its code (127: the command was not found).
+      [err, status.success? == true, status.exitstatus]
     rescue Errno::ENOENT => e
-      [e.message, false]
+      [e.message, false, nil]
     end
 
     private
