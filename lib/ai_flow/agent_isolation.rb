@@ -5,45 +5,67 @@ require "etc"
 require "fileutils"
 
 module AiFlow
-  # The OS-user split's policy object (plans#26): everything ai-flow knows
-  # about running the agent as a different, unprivileged user lives here —
-  # the sudo spawn prefix, the env allowlist that survives sudo's env_reset,
-  # the env overlay the agent's side needs (the CLI's credential store), and
-  # the group-share applied to fresh workspaces so both identities can work
-  # in them. Opt-in via AI_FLOW_AGENT_USER on runner boxes (written into the
-  # runner service env by `dev runner register` — a LaunchAgent plist on a
-  # Mac, a systemd unit drop-in on a Linux dev host, plans#59); unset means
-  # today's behavior — dispatcher and agent share one user.
+  # The agent's spawn strategy: everything ai-flow knows about running the
+  # agent somewhere the dispatcher is not. Two strategies, one role —
+  # the Executor composes a spawn against the role and never asks which
+  # strategy it holds:
   #
-  # Nothing here is platform-specific in mechanism: sudo with
-  # `--preserve-env=<list>` under a SETENV rule, a world-traversable
-  # workspace base, a group share on the leaf. The platform facts dev
-  # converges differ — who the runner user is (the operator on a Mac,
-  # `runner` on Linux), which group both identities share — and arrive
-  # through the service env, never hardcoded here.
-  class AgentIsolation
+  # - HostUser (plans#26): the agent re-executes as a different,
+  #   unprivileged OS user through one non-interactive sudo rule; the
+  #   strategy owns what that uid line costs — the git safe.directory
+  #   entry, the world-traversable workspace base, the group share on
+  #   fresh workspaces, the agent CLI's file credential store.
+  # - Container (plans#61): on a Linux agent host, a repo whose lock pins
+  #   an `image` spawns the agent inside the persistent container dev
+  #   keeps for the checkout, through `dev container exec`; the container
+  #   is the boundary (no socket, no sudo, no runner home) and the
+  #   container's user is the runner's own ids, so nothing surrounds the
+  #   prefix.
+  #
+  # Which strategy a slot runs is a registration-time fact `dev runner
+  # register` writes into the runner service env (a LaunchAgent plist on a
+  # Mac, a systemd unit drop-in on a Linux dev host): AI_FLOW_AGENT_USER
+  # names a HostUser, AI_FLOW_AGENT_SPAWN=container a Container, neither
+  # means dispatcher and agent share one user (local dev and tests). The
+  # facts differ per host — who the runner user is, which group both
+  # identities share, whether the checkout is containerized — and arrive
+  # through the service env, never read from the host or the lock here.
+  #
+  # sealed! makes case dispatch exhaustive at the two renderings that
+  # differ per strategy (the launch's spawn line, the prompt contract): a
+  # third strategy fails `srb tc` there until handled.
+  module AgentIsolation
     extend T::Sig
+    extend T::Helpers
+    abstract!
+    sealed!
 
-    # AI_FLOW_AGENT_USER names a user this host does not have — the runner
-    # box was never converged (`dev runner register`), so isolation must
-    # fail closed rather than silently run the agent as the dispatcher.
-    class UnknownAgentUserError < StandardError; end
+    # The service-env keys the selection reads.
+    USER_KEY = "AI_FLOW_AGENT_USER"
+    GROUP_KEY = "AI_FLOW_AGENT_GROUP"
+    SPAWN_KEY = "AI_FLOW_AGENT_SPAWN"
 
-    # The group assumed when the service env carries no AI_FLOW_AGENT_GROUP:
-    # the Mac agent bootstrap's original group name. dev writes the
-    # variable on every host it registers today (plans#59 — one group,
-    # `dev`, across hosts), so this default serves only a Mac registered
-    # before that and not re-registered since; a Linux host always has the
-    # variable.
-    LEGACY_GROUP = "ai"
+    # The service env names both a user and a spawn strategy. dev writes
+    # one or the other per slot; two is a hand-edited unit or two devs'
+    # drop-ins stacked, and guessing which to honor would be a silent
+    # host-side spawn for a slot meant to be contained.
+    class ConflictingStrategiesError < StandardError; end
 
-    # The env keys that survive sudo's env_reset — exactly what
+    # AI_FLOW_AGENT_SPAWN carries a value this ai-flow has no strategy for
+    # — a newer dev or a typo. Fail closed rather than run the agent as
+    # the dispatcher.
+    class UnknownSpawnStrategyError < StandardError; end
+
+    # The env keys that cross the spawn boundary — sudo's env_reset on one
+    # strategy, docker exec's fresh environment on the other — exactly what
     # Executor injects (the auth header in GIT_CONFIG slot 0, the
     # workspace's safe.directory in slot 1 — see #safe_directory_config)
     # and Agent reads, nothing more. Values travel as env (not argv), so
-    # tokens stay off process listings. The agent overlay's keys ride the
-    # same allowlist (see #redirect_env). No gem or bundler key is here, and
-    # none belongs: the agent's gem env is the caller's (ai-flow#107).
+    # tokens stay off process listings. Each strategy's overlay keys ride
+    # the same list (see #redirect_env). One constant, two renderings: the
+    # test suite holds them to the same set. No gem or bundler key is
+    # here, and none belongs: the agent's gem env is the caller's
+    # (ai-flow#107).
     PRESERVED_ENV_KEYS = T.let(
       %w[
         GH_TOKEN
@@ -60,147 +82,311 @@ module AiFlow
       T::Array[String],
     )
 
-    # @return [String] the OS user the agent spawns as
-    sig { returns(String) }
-    attr_reader :user
-
-    # @return [String] the group both identities share — what
-    #   #share_workspace hands fresh workspaces to
-    sig { returns(String) }
-    attr_reader :group
-
     class << self
       extend T::Sig
 
-      # @return [AiFlow::AgentIsolation, nil] nil when AI_FLOW_AGENT_USER
-      #   is unset (feature off); group from AI_FLOW_AGENT_GROUP (the data
-      #   root's group dev writes), LEGACY_GROUP when absent
-      # @raise [UnknownAgentUserError] when the configured user does not
-      #   exist
+      # Select the strategy the runner service env names (plans#61 D5).
+      #
+      # @return [AiFlow::AgentIsolation, nil] nil when the env names
+      #   neither strategy (feature off)
+      # @raise [ConflictingStrategiesError] when it names both
+      # @raise [UnknownSpawnStrategyError] when AI_FLOW_AGENT_SPAWN is not
+      #   a strategy this ai-flow has
+      # @raise [HostUser::UnknownAgentUserError] when the named user does
+      #   not exist on this host
       sig { returns(T.nilable(AgentIsolation)) }
       def from_env
-        user = ENV["AI_FLOW_AGENT_USER"].to_s.strip
-        return nil if user.empty?
+        user = ENV[USER_KEY].to_s.strip
+        spawn = ENV[SPAWN_KEY].to_s.strip
+        if !user.empty? && !spawn.empty?
+          raise ConflictingStrategiesError,
+            "#{USER_KEY}=#{user} and #{SPAWN_KEY}=#{spawn} are both set — a slot runs one spawn " \
+              "strategy; re-run `dev runner register` to rewrite the service env"
+        end
+        return HostUser.from_service_env(user: user, group: ENV[GROUP_KEY].to_s.strip) unless user.empty?
+        return nil if spawn.empty?
+        return Container.new if spawn == Container::SPAWN_VALUE
 
-        ensure_known!(user)
-        group = ENV["AI_FLOW_AGENT_GROUP"].to_s.strip
-        new(user: user, group: group.empty? ? LEGACY_GROUP : group)
-      end
-
-      private
-
-      # @param user [String] the passwd name to check
-      # @return [void]
-      # @raise [UnknownAgentUserError]
-      sig { params(user: String).void }
-      def ensure_known!(user)
-        # getpwnam raises ArgumentError for an unknown user rather than
-        # returning nil; the rescue below is the real absence path.
-        Etc.getpwnam(user)
-        nil
-      rescue ArgumentError
-        raise UnknownAgentUserError,
-          "AI_FLOW_AGENT_USER=#{user} but this host has no such user — " \
-          "run `dev runner register` to converge the agent bootstrap"
+        raise UnknownSpawnStrategyError,
+          "#{SPAWN_KEY}=#{spawn} is not a spawn strategy this ai-flow has (#{Container::SPAWN_VALUE}) — " \
+            "update ai-flow or re-run `dev runner register`"
       end
     end
 
-    # @param user [String] the OS user the agent spawns as
-    # @param group [String] the shared group both identities belong to
-    sig { params(user: String, group: String).void }
-    def initialize(user:, group:)
-      @user = user
-      @group = group
-    end
-
-    # The argv prefix that re-executes the agent as @user. No wrapper
-    # script (a pinned wrapper that execs arbitrary argv restricts
-    # nothing): one sudoers SETENV rule, with the allowlist traveling on
-    # the command so it lives here, not in sudoers — dev provisions a
-    # generic sidecar-user posture. -n never prompts (the rule is
-    # NOPASSWD; anything else is a hard failure), -H + env_reset give the
-    # agent its own HOME.
+    # The argv prefix that places the agent where the strategy says. What
+    # follows it is the agent's own argv; the Executor prepends this in
+    # exactly one place (compose_spawn).
     #
     # @return [Array<String>]
-    sig { returns(T::Array[String]) }
-    def spawn_prefix
-      preserved = PRESERVED_ENV_KEYS + redirect_env.keys
-      ["sudo", "-n", "-H", "-u", @user, "--preserve-env=#{preserved.join(",")}", "--"]
-    end
+    sig { abstract.returns(T::Array[String]) }
+    def spawn_prefix; end
 
-    # The env the agent's side of the split needs and the dispatcher's does
-    # not: the agent CLI stores credentials in an owner-only file under the
-    # agent's home instead of the macOS keychain — a hidden, never-logged-in
-    # user has no login keychain, and securityd raises its "Keychain Not
-    # Found" dialog in the *runner user's* GUI session (caught live at the
-    # plans#36 ceremony). On Linux the file store is the only one a headless
-    # user has anyway; the key is harmless there.
-    #
-    # Gems are not redirected (ai-flow#107): the project's shadowenv sets
-    # GEM_HOME to dev's per-project, per-Ruby gem home under the data root
-    # (dev#294), which the agent writes through the shared group, so
-    # bundler installs there with no key from here. The GEM_HOME/BUNDLE_PATH
-    # pair this used to carry pointed at one directory for every Ruby the
-    # agent met — bundler keys it by ABI alone, so native extensions built
-    # under one 4.0.x loaded under another — and it hid gems dev had already
-    # provisioned on the project's GEM_PATH.
+    # The env the agent's side needs and the dispatcher's does not. Its
+    # keys ride the allowlist (#preserved_env) so they cross the boundary
+    # with everything else.
     #
     # @return [Hash{String => String}]
-    sig { returns(T::Hash[String, String]) }
-    def redirect_env
-      { "AGENT_CLI_CREDENTIAL_STORE" => "file" }
-    end
+    sig { abstract.returns(T::Hash[String, String]) }
+    def redirect_env; end
 
     # The git config entry that lets the agent run git in a workspace the
-    # dispatcher created (#101). Git refuses a repository owned by another
-    # uid regardless of permissions, so the group share alone is not
-    # enough; `safe.directory` is the sanctioned exception, and it travels
-    # as env config on the spawn — nothing written to either user's
-    # ~/.gitconfig, gone with the run. One entry for the worktree path is
-    # all git matches against (a linked worktree's common dir under the
-    # job checkout needs no entry of its own). The realpath, because git
-    # compares the resolved worktree (/private/tmp/... on macOS), not the
-    # spelling the dispatcher created it under; on Linux the realpath is
-    # the spelling, and the call is a no-op.
+    # dispatcher created, when the two are different uids; nil when they
+    # are one and git needs no exception.
     #
     # @param workspace [String] the checkout the agent spawns in
-    # @return [Array(String, String)] a git config key and value
-    sig { params(workspace: String).returns([String, String]) }
-    def safe_directory_config(workspace)
-      ["safe.directory", File.realpath(workspace)]
-    end
+    # @return [Array(String, String), nil] a git config key and value
+    sig { abstract.params(workspace: String).returns(T.nilable([String, String])) }
+    def safe_directory_config(workspace); end
 
-    # Where fresh workspaces are created when the agent is another user.
-    # Dir.mktmpdir's default base is the dispatcher's per-user tempdir,
-    # which macOS creates 0700 (/var/folders/...) — the group share on the
-    # workspace leaf is worthless when the agent user cannot traverse the
-    # parents to reach it (uv_cwd EACCES at agent startup, caught live at
-    # the plans#36 ceremony). /tmp is world-traversable on every platform;
-    # the 2770 leaf from #share_workspace stays the actual boundary. On
-    # Linux the same holds: /tmp's sticky bit governs only who removes the
-    # leaf itself (the dispatcher, which created it), and the runner's
-    # systemd unit (svc.sh's) sets no PrivateTmp, so the agent and the
-    # dispatcher see one /tmp. A tmpfs-backed /tmp bounds a workspace by
-    # RAM — fine for the repos that build on a Linux agent host today,
-    # none of which carries an engine tree in its checkout.
+    # Where fresh workspaces are created; nil keeps Dir.mktmpdir's default.
     #
-    # @return [String]
-    sig { returns(String) }
-    def workspace_base
-      "/tmp"
-    end
+    # @return [String, nil]
+    sig { abstract.returns(T.nilable(String)) }
+    def workspace_base; end
 
-    # Open a freshly created (still empty) workspace parent to both
-    # identities: group-owned, setgid, group-writable — everything
-    # populated inside inherits the shared group, and the dispatcher's
-    # 0o002 umask keeps its own writes group-rw.
+    # Open a freshly created (still empty) workspace parent to the agent's
+    # identity; a no-op when the agent's identity is the dispatcher's.
     #
     # @param dir [String] the workspace parent, right after mktmpdir
     # @return [void]
-    sig { params(dir: String).void }
-    def share_workspace(dir)
-      FileUtils.chown(nil, @group, dir)
-      FileUtils.chmod(0o2770, dir)
+    sig { abstract.params(dir: String).void }
+    def share_workspace(dir); end
+
+    # The one allowlist as a prefix renders it: PRESERVED_ENV_KEYS plus
+    # this strategy's overlay keys, comma-joined for a `--preserve-env=`
+    # flag. Both strategies spell their flag from here, so a key added to
+    # the constant reaches both.
+    #
+    # @return [String]
+    sig { returns(String) }
+    def preserved_env
+      (PRESERVED_ENV_KEYS + redirect_env.keys).join(",")
+    end
+
+    # The OS-user split (plans#26): the agent re-executes as @user through
+    # one sudoers SETENV rule, with the allowlist traveling on the command
+    # so it lives here, not in sudoers — dev provisions a generic
+    # sidecar-user posture. Nothing here is platform-specific in
+    # mechanism: sudo with `--preserve-env=<list>`, a world-traversable
+    # workspace base, a group share on the leaf. The platform facts dev
+    # converges differ — who the runner user is (the operator on a Mac,
+    # `runner` on Linux), which group both identities share — and arrive
+    # through the service env.
+    class HostUser
+      extend T::Sig
+      include AgentIsolation
+
+      # AI_FLOW_AGENT_USER names a user this host does not have — the
+      # runner box was never converged (`dev runner register`), so
+      # isolation must fail closed rather than silently run the agent as
+      # the dispatcher.
+      class UnknownAgentUserError < StandardError; end
+
+      # The group assumed when the service env carries no
+      # AI_FLOW_AGENT_GROUP: the Mac agent bootstrap's original group
+      # name. dev writes the variable on every host it registers today
+      # (plans#59 — one group, `dev`, across hosts), so this default
+      # serves only a Mac registered before that and not re-registered
+      # since; a Linux host always has the variable.
+      LEGACY_GROUP = "ai"
+
+      # @return [String] the OS user the agent spawns as
+      sig { returns(String) }
+      attr_reader :user
+
+      # @return [String] the group both identities share — what
+      #   #share_workspace hands fresh workspaces to
+      sig { returns(String) }
+      attr_reader :group
+
+      class << self
+        extend T::Sig
+
+        # @param user [String] the agent user the service env names
+        # @param group [String] the group it names; "" takes LEGACY_GROUP
+        # @return [HostUser]
+        # @raise [UnknownAgentUserError] when the user does not exist on
+        #   this host
+        sig { params(user: String, group: String).returns(HostUser) }
+        def from_service_env(user:, group:)
+          ensure_known!(user)
+          new(user: user, group: group.empty? ? LEGACY_GROUP : group)
+        end
+
+        private
+
+        # @param user [String] the passwd name to check
+        # @return [void]
+        # @raise [UnknownAgentUserError]
+        sig { params(user: String).void }
+        def ensure_known!(user)
+          # getpwnam raises ArgumentError for an unknown user rather than
+          # returning nil; the rescue below is the real absence path.
+          Etc.getpwnam(user)
+          nil
+        rescue ArgumentError
+          raise UnknownAgentUserError,
+            "#{USER_KEY}=#{user} but this host has no such user — " \
+              "run `dev runner register` to converge the agent bootstrap"
+        end
+      end
+
+      # @param user [String] the OS user the agent spawns as
+      # @param group [String] the shared group both identities belong to
+      sig { params(user: String, group: String).void }
+      def initialize(user:, group:)
+        @user = user
+        @group = group
+      end
+
+      # The argv prefix that re-executes the agent as @user. No wrapper
+      # script (a pinned wrapper that execs arbitrary argv restricts
+      # nothing): one sudoers SETENV rule, the allowlist on the command.
+      # -n never prompts (the rule is NOPASSWD; anything else is a hard
+      # failure), -H + env_reset give the agent its own HOME.
+      #
+      # @return [Array<String>]
+      sig { override.returns(T::Array[String]) }
+      def spawn_prefix
+        ["sudo", "-n", "-H", "-u", @user, "--preserve-env=#{preserved_env}", "--"]
+      end
+
+      # The agent CLI stores credentials in an owner-only file under the
+      # agent's home instead of the macOS keychain — a hidden,
+      # never-logged-in user has no login keychain, and securityd raises
+      # its "Keychain Not Found" dialog in the *runner user's* GUI session
+      # (caught live at the plans#36 ceremony). On Linux the file store is
+      # the only one a headless user has anyway; the key is harmless there.
+      #
+      # Gems are not redirected (ai-flow#107): the project's shadowenv sets
+      # GEM_HOME to dev's per-project, per-Ruby gem home under the data
+      # root (dev#294), which the agent writes through the shared group, so
+      # bundler installs there with no key from here. The GEM_HOME/
+      # BUNDLE_PATH pair this used to carry pointed at one directory for
+      # every Ruby the agent met — bundler keys it by ABI alone, so native
+      # extensions built under one 4.0.x loaded under another — and it hid
+      # gems dev had already provisioned on the project's GEM_PATH.
+      #
+      # @return [Hash{String => String}]
+      sig { override.returns(T::Hash[String, String]) }
+      def redirect_env
+        { "AGENT_CLI_CREDENTIAL_STORE" => "file" }
+      end
+
+      # Git refuses a repository owned by another uid regardless of
+      # permissions (#101), so the group share alone is not enough;
+      # `safe.directory` is the sanctioned exception, and it travels as
+      # env config on the spawn — nothing written to either user's
+      # ~/.gitconfig, gone with the run. One entry for the worktree path
+      # is all git matches against (a linked worktree's common dir under
+      # the job checkout needs no entry of its own). The realpath, because
+      # git compares the resolved worktree (/private/tmp/... on macOS),
+      # not the spelling the dispatcher created it under; on Linux the
+      # realpath is the spelling, and the call is a no-op.
+      #
+      # @param workspace [String] the checkout the agent spawns in
+      # @return [Array(String, String)] a git config key and value
+      sig { override.params(workspace: String).returns(T.nilable([String, String])) }
+      def safe_directory_config(workspace)
+        ["safe.directory", File.realpath(workspace)]
+      end
+
+      # Dir.mktmpdir's default base is the dispatcher's per-user tempdir,
+      # which macOS creates 0700 (/var/folders/...) — the group share on
+      # the workspace leaf is worthless when the agent user cannot
+      # traverse the parents to reach it (uv_cwd EACCES at agent startup,
+      # caught live at the plans#36 ceremony). /tmp is world-traversable on
+      # every platform; the 2770 leaf from #share_workspace stays the
+      # actual boundary. On Linux the same holds: /tmp's sticky bit
+      # governs only who removes the leaf itself (the dispatcher, which
+      # created it), and the runner's systemd unit (svc.sh's) sets no
+      # PrivateTmp, so the agent and the dispatcher see one /tmp. A
+      # tmpfs-backed /tmp bounds a workspace by RAM — fine for the repos
+      # that build on a Linux agent host today, none of which carries an
+      # engine tree in its checkout.
+      #
+      # @return [String]
+      sig { override.returns(T.nilable(String)) }
+      def workspace_base
+        "/tmp"
+      end
+
+      # Group-owned, setgid, group-writable — everything populated inside
+      # inherits the shared group, and the dispatcher's 0o002 umask keeps
+      # its own writes group-rw.
+      #
+      # @param dir [String] the workspace parent, right after mktmpdir
+      # @return [void]
+      sig { override.params(dir: String).void }
+      def share_workspace(dir)
+        FileUtils.chown(nil, @group, dir)
+        FileUtils.chmod(0o2770, dir)
+      end
+    end
+
+    # The container boundary (plans#61): the agent spawns inside the
+    # persistent container dev keeps for the checkout it runs in, through
+    # `dev container exec` (dev#960) — dev resolves the container from the
+    # cwd, composes `docker exec -i -w <checkout> -e NAME… <name> <argv>`
+    # with the preserved names valueless (values from this spawn's env,
+    # dev#318), and execs it, so stdin/stdout/exit status pass straight
+    # through to the Executor's pipes. ai-flow never composes docker
+    # itself: the container's naming and mounts are dev's rule.
+    #
+    # Fail closed by construction: a checkout that is not containerized,
+    # or whose container is not up, is dev's refusal on the spawn — the
+    # agent never falls back to the host.
+    #
+    # Inside, the container's user is the runner's own ids (dev's
+    # ContainerUserAligner), so the dispatcher's git on the host and the
+    # agent's git in the container are one uid over one bind-mounted tree:
+    # no safe.directory, no group share, no world-traversable base. What
+    # the container does not hold — the docker socket, sudo, the runner's
+    # home — is the boundary.
+    class Container
+      extend T::Sig
+      include AgentIsolation
+
+      # The value `dev runner register` writes into AI_FLOW_AGENT_SPAWN
+      # for a job-identity role in a containerized checkout on Linux
+      # (dev#961).
+      SPAWN_VALUE = "container"
+
+      # @return [Array<String>]
+      sig { override.returns(T::Array[String]) }
+      def spawn_prefix
+        ["dev", "container", "exec", "--preserve-env=#{preserved_env}", "--"]
+      end
+
+      # Nothing: the container's user has a file credential store by
+      # construction (a headless image user, no keychain), and the gem env
+      # is the project's inside as outside.
+      #
+      # @return [Hash{String => String}]
+      sig { override.returns(T::Hash[String, String]) }
+      def redirect_env
+        {}
+      end
+
+      # @param workspace [String] the checkout the agent spawns in
+      # @return [nil] one uid on both sides — git needs no exception
+      sig { override.params(workspace: String).returns(T.nilable([String, String])) }
+      def safe_directory_config(workspace)
+        nil
+      end
+
+      # @return [nil] Dir.mktmpdir's default — there is no second user who
+      #   must traverse to the leaf
+      sig { override.returns(T.nilable(String)) }
+      def workspace_base
+        nil
+      end
+
+      # @param dir [String] the workspace parent, right after mktmpdir
+      # @return [void] nothing to open: the agent writes as the dispatcher's
+      #   own ids
+      sig { override.params(dir: String).void }
+      def share_workspace(dir); end
     end
   end
 end

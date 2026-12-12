@@ -140,9 +140,7 @@ module AiFlow
 
       log_group("ai-flow agent prompt (/#{word})", prompt)
       $stdout.puts "ai-flow agent token (/#{word}): read-only, installation-wide (plans#25)"
-      posture = @executor.isolation
-      $stdout.puts "ai-flow agent spawn (/#{word}): " \
-        "#{posture ? "user=#{posture.user} (plans#26)" : "user=(dispatcher)"} transport=acp"
+      $stdout.puts "ai-flow agent spawn (/#{word}): #{spawn_label(@executor.isolation)} transport=acp"
       chunks = T.let([], T::Array[String])
       # Every tool the turn reached for (a tool_call update or a permission
       # request), by title — the evidence a pass did work (see below).
@@ -528,6 +526,22 @@ module AiFlow
       text.length > max ? "#{text[0, max - 1]}…" : text
     end
 
+    # The run log's word for who executed the pass: the strategy's
+    # identity (names, never values — the prefix itself prints as the
+    # spawn runs), or the dispatcher when isolation is off.
+    #
+    # @param posture [AiFlow::AgentIsolation, nil]
+    # @return [String]
+    sig { params(posture: T.nilable(AgentIsolation)).returns(String) }
+    def spawn_label(posture)
+      case posture
+      when nil then "user=(dispatcher)"
+      when AgentIsolation::HostUser then "user=#{posture.user} (plans#26)"
+      when AgentIsolation::Container then "container (plans#61)"
+      else T.absurd(posture)
+      end
+    end
+
     # @param title [String]
     # @param content [String]
     # @return [void]
@@ -542,7 +556,7 @@ module AiFlow
     # cask installs (a fresh runner slot has nothing else on its PATH —
     # #118), unless AI_FLOW_AGENT_BIN names another. A bare name is
     # resolved through the dispatcher's PATH here, because the spawn goes
-    # through sudo (AgentIsolation#spawn_prefix) and sudo looks the
+    # through sudo (AgentIsolation::HostUser#spawn_prefix) and sudo looks the
     # command up through sudoers' secure_path, not the caller's PATH —
     # on a Linux host whose CLI lives under a Linuxbrew prefix that is
     # `sudo: 'cursor-agent': command not found` (#138). A name no

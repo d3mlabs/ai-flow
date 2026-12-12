@@ -6,7 +6,7 @@ require "test_helper"
 transform!(RSpock::AST::Transformation)
 class AiFlow::DenialsTest < Minitest::Test
   def isolation
-    AiFlow::AgentIsolation.new(user: "ai-agent", group: "ai")
+    AiFlow::AgentIsolation::HostUser.new(user: "ai-agent", group: "ai")
   end
 
   # ---- prompt contract ----
@@ -22,6 +22,19 @@ class AiFlow::DenialsTest < Minitest::Test
 
     Expect "the contract carries the user, the form, and the no-workaround rule"
     contract.include?("ai-agent")
+    contract.include?("WANTED: <path or capability> — <why it would have helped>")
+    contract.match?(/never work around/i)
+  end
+
+  # plans#61: the container strategy draws its boundary at the container,
+  # not at a uid; the WANTED channel is the same contract.
+  test "prompt contract under the container strategy names the container and keeps the WANTED line form" do
+    Given "a container posture"
+    contract = AiFlow::Denials.prompt_contract(AiFlow::AgentIsolation::Container.new)
+
+    Expect "the contract names the container, no OS user, and the same channel"
+    contract.include?("inside the project's container")
+    !contract.include?("unprivileged user")
     contract.include?("WANTED: <path or capability> — <why it would have helped>")
     contract.match?(/never work around/i)
   end

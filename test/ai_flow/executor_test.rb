@@ -38,9 +38,9 @@ end unless defined?(ScriptedTokenProvider)
 # only the runner-box smoke test exercises), and a marker key on the
 # overlay proves it was applied — the real overlay's one key may already be
 # in the host env of a test run that itself runs under isolation, so its
-# presence in a child says nothing. Subclasses the real class so
+# presence in a child says nothing. Subclasses the host-user strategy so
 # sorbet-runtime's sig checks accept it at the injection seam.
-class MarkerIsolation < AiFlow::AgentIsolation
+class MarkerIsolation < AiFlow::AgentIsolation::HostUser
   def spawn_prefix
     ["/usr/bin/env", "AI_FLOW_ISOLATION_MARKER=yes"]
   end
@@ -49,6 +49,16 @@ class MarkerIsolation < AiFlow::AgentIsolation
     super.merge("AI_FLOW_OVERLAY_MARKER" => "yes")
   end
 end unless defined?(MarkerIsolation)
+
+# The same stand-in for the container strategy: `dev container exec` needs
+# a containerized checkout and a running engine (the snappy smoke's
+# business), so the prefix is swapped for a marker and everything the
+# Executor composes around it stays real.
+class MarkerContainerIsolation < AiFlow::AgentIsolation::Container
+  def spawn_prefix
+    ["/usr/bin/env", "AI_FLOW_ISOLATION_MARKER=container"]
+  end
+end unless defined?(MarkerContainerIsolation)
 
 transform!(RSpock::AST::Transformation)
 class AiFlow::ExecutorTest < Minitest::Test
@@ -373,6 +383,35 @@ class AiFlow::ExecutorTest < Minitest::Test
     FileUtils.rm_rf(dir)
   end
 
+  # plans#61 D3: under the container strategy the dispatcher on the host
+  # and the agent in the container are one uid over one bind-mounted tree,
+  # so the strategy asks for no safe.directory and the composition adds
+  # none — the auth header stays the only slot.
+  test "a container-strategy stream in a workspace runs behind the prefix with no safe.directory slot" do
+    Given "an executor with the container strategy and a token provider, in a workspace"
+    executor = AiFlow::Executor.new(
+      token_provider: ScriptedTokenProvider.new(["ghs_alpha"]), isolation: MarkerContainerIsolation.new,
+    )
+    dir = Dir.mktmpdir("ai-flow-container-dir-", "/tmp")
+
+    When "streaming isolated in the workspace"
+    lines = []
+    _err, ok = executor.stream(
+      RUBY, "-e", "puts ENV[\"AI_FLOW_ISOLATION_MARKER\"]\n#{GIT_CONFIG_DUMP}",
+      chdir: dir, env: executor.agent_auth_env, isolate: true,
+    ) { |line| lines << line.chomp }
+
+    Then "the prefix ran ahead of the argv; slot 0 is the header and the count stops there"
+    ok
+    lines.fetch(0) == "container"
+    lines.fetch(1) == "1"
+    lines.fetch(2).start_with?("http.https://github.com/.extraheader=AUTHORIZATION: basic ")
+    lines.length == 3
+
+    Cleanup
+    FileUtils.rm_rf(dir)
+  end
+
   test "a non-isolated stream in a workspace gets no safe.directory slot — one uid, the check never fires (#101)" do
     Given "an executor with isolation configured and a token provider"
     isolation = MarkerIsolation.new(user: "ai-agent", group: "ai")
@@ -526,7 +565,7 @@ class AiFlow::ExecutorTest < Minitest::Test
   test "share_workspace applies the isolation's group share to a fresh dir" do
     Given "an executor with a real isolation and a fresh workspace parent"
     group = T.must(Etc.getgrgid(Process.gid)).name
-    isolation = AiFlow::AgentIsolation.new(user: "ai-agent", group: group)
+    isolation = AiFlow::AgentIsolation::HostUser.new(user: "ai-agent", group: group)
     executor = AiFlow::Executor.new(isolation: isolation)
     dir = Dir.mktmpdir("ai-flow-executor-share-")
 
@@ -543,11 +582,28 @@ class AiFlow::ExecutorTest < Minitest::Test
   test "workspace_base delegates to the isolation" do
     Given "an executor with a real isolation"
     group = T.must(Etc.getgrgid(Process.gid)).name
-    isolation = AiFlow::AgentIsolation.new(user: "ai-agent", group: group)
+    isolation = AiFlow::AgentIsolation::HostUser.new(user: "ai-agent", group: group)
     executor = AiFlow::Executor.new(isolation: isolation)
 
     Expect "the isolation's world-traversable base"
     executor.workspace_base == "/tmp"
+  end
+
+  test "under the container strategy the workspace seams are the no-isolation ones — one uid, no share, default base" do
+    Given "an executor with the container strategy and a fresh dir"
+    executor = AiFlow::Executor.new(isolation: AiFlow::AgentIsolation::Container.new)
+    dir = Dir.mktmpdir("ai-flow-executor-container-")
+    mode_before = File.stat(dir).mode
+
+    When "sharing it"
+    executor.share_workspace(dir)
+
+    Then "nothing changed, and mktmpdir's default base stands"
+    File.stat(dir).mode == mode_before
+    executor.workspace_base.nil?
+
+    Cleanup
+    FileUtils.rm_rf(dir)
   end
 
   test "workspace_base is nil without isolation — mktmpdir keeps its default" do

@@ -11,9 +11,16 @@ require "stringio"
 # spawn-user log line and the prompt contract are observable.
 class IsolationReportingAcpExecutor < AcpFakeExecutor
   def isolation
-    AiFlow::AgentIsolation.new(user: "ai-agent", group: "ai")
+    AiFlow::AgentIsolation::HostUser.new(user: "ai-agent", group: "ai")
   end
 end unless defined?(IsolationReportingAcpExecutor)
+
+# Reports the container strategy the same way (plans#61).
+class ContainerReportingAcpExecutor < AcpFakeExecutor
+  def isolation
+    AiFlow::AgentIsolation::Container.new
+  end
+end unless defined?(ContainerReportingAcpExecutor)
 
 # Overrides the agent's auth overlay with a recognizable marker, so the
 # launch's env plumbing is observable without real minting.
@@ -769,6 +776,23 @@ class AiFlow::AgentTest < Minitest::Test
     Then "the run log states who executed the pass"
     isolated_out.include?("ai-flow agent spawn (/ask): user=ai-agent (plans#26) transport=acp")
     bare_out.include?("ai-flow agent spawn (/ask): user=(dispatcher) transport=acp")
+
+    Cleanup
+    FileUtils.rm_rf(dir)
+  end
+
+  test "the spawn posture line names the container under the container strategy (plans#61)" do
+    Given "an executor reporting the container strategy"
+    dir = Dir.mktmpdir("ai-flow-agent-test-")
+    executor = ContainerReportingAcpExecutor.new
+
+    When "launching"
+    out = capture_agent_stdout do
+      AiFlow::Agent.new(executor: executor).launch(prompt: "p", workdir: dir, command: AiFlow::Command::Ask.new)
+    end
+
+    Then "the run log says where the pass ran, with no OS user to name"
+    out.include?("ai-flow agent spawn (/ask): container (plans#61) transport=acp")
 
     Cleanup
     FileUtils.rm_rf(dir)
