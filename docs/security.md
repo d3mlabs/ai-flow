@@ -156,7 +156,19 @@ Controls:
 - **OS-user split** — `AI_FLOW_AGENT_USER` makes the dispatcher re-execute
   the agent as a separate OS user through one non-interactive sudoers
   rule; the agent cannot read the runner user's home or auth state.
-  `dev runner register` converges this on every agent host. *Structural.*
+  `dev runner register` converges this on every Mac agent host and on a
+  Linux agent host for a repo whose commands run on the host.
+  *Structural.*
+- **Container boundary** — `AI_FLOW_AGENT_SPAWN=container` makes the
+  dispatcher spawn the agent inside the project's persistent container,
+  as the runner's own ids; the agent sees the data root, its checkout and
+  the Linuxbrew prefix volume, and no docker socket, sudo or home of the
+  host's. `dev runner register` selects this on a Linux agent host for a
+  repo whose lock pins an `image`, where a second OS user could have no
+  engine of its own. The agent's token and `CURSOR_API_KEY` cross into
+  the container as env and are readable by anything running as its user
+  — the same exposure as the host-side agent, one wall inward.
+  *Structural.*
 - **Read-only agent token** — the agent's GitHub token is minted with
   every permission at read, installation-wide; pushes, PRs and comments
   are the dispatcher's. *Structural.*

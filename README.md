@@ -448,30 +448,45 @@ never overwritten — rotate with `gh secret set`). The by-hand equivalents:
    PATH must go: its `gem` shim shadows the keg's once rbenv is gone.
 5. Recommended on any box that also holds a human's credentials (a
   workstation doubling as a runner, or a dedicated box with the owner's gh
-   login): run the agent as its own OS user. Set `AI_FLOW_AGENT_USER` in the
-   runner service's environment and the dispatcher re-executes the agent CLI
-   via a non-interactive sudo as that user (plans#26) — the agent's `--force`
-   shell then cannot read the runner user's home, gh auth state, or process
-   env. The host needs the agent user, a shared group spanning both users
-   (`AI_FLOW_AGENT_GROUP` — the data root's group, `dev` on every
-   dev-managed host; `ai` is assumed only when the variable is absent, a
-   Mac registered before dev wrote it), and one sudoers rule with the
-   `SETENV` tag from the *runner user* (the operator on a Mac, dev's
-   `runner` on a Linux box) to the agent. An agent host is a Mac or a
-   Linux dev host ([plans#59](https://github.com/d3mlabs/plans/issues/59)):
-   `dev runner register` converges all of it on either and writes the
-   three variables (`AI_FLOW_AGENT_USER`, `AI_FLOW_AGENT_GROUP`,
-   `AI_FLOW_RUNNER_SLOT`) into the service env — a LaunchAgent plist on a
-   Mac, a systemd unit drop-in on Linux. The mechanism here is the same on
-   both (sudo `--preserve-env`, a `/tmp` workspace base, a group-shared
-   leaf; the persistent-workspace root sits under the platform's durable
-   shared root, `/Users/Shared` or `/var/lib/dev`). One asymmetry: a Linux
-   host has no container engine of the agent's own, so an image-built repo
-   (one whose lock pins an `image`) cannot `/build` there as a host-side
-   agent — its agent runs inside the project's container, the subject of
-   [plans#61](https://github.com/d3mlabs/plans/issues/61); the Ruby repos
-   need no engine. Unset means dispatcher and agent share one user —
-   today's behavior, and what local dev and tests use.
+  login): keep the agent away from the runner user's identity. The
+  agent's `--force` shell must not read the runner user's home, gh auth
+  state or process env, and there are two ways a host arranges that —
+  two *spawn strategies*, chosen per slot. `dev runner register` picks
+  one from the checkout it runs in and writes the choice into the slot's
+  runner service env (a LaunchAgent plist on a Mac, a systemd unit
+  drop-in on Linux); nothing is configured in ai-flow.
+   - **On the host, as its own OS user** — every Mac slot, and a Linux
+     slot for a repo whose commands run on the host (dev, plans,
+     knowledge, the gems). The dispatcher re-executes the agent CLI
+     through a non-interactive sudo as `ai-agent`. The host needs that
+     user, a group spanning both users (`AI_FLOW_AGENT_GROUP` — the data
+     root's group, `dev`), and one sudoers rule with the `SETENV` tag from
+     the *runner user* (the operator on a Mac, dev's `runner` on a Linux
+     box) to the agent; register converges all three and writes
+     `AI_FLOW_AGENT_USER`, `AI_FLOW_AGENT_GROUP` and `AI_FLOW_RUNNER_SLOT`.
+     On a Mac, a repo whose lock pins an `image` builds in the agent
+     user's own colima VM, which register also converges.
+   - **Inside the project's container** — a Linux slot for a repo whose
+     lock pins an `image` (snappy). A Linux host has no container engine
+     it can give a second user, so the dispatcher spawns the agent inside
+     the persistent container dev keeps for the agent's checkout, where
+     `dev test` and `dev build` run natively. The agent sees the data
+     root, its checkout and the Linuxbrew prefix volume, and nothing else
+     of the host: no docker socket, no sudo, no runner home. No OS user
+     and no sudoers rule are created for such a slot; register writes
+     `AI_FLOW_AGENT_SPAWN=container`, `AI_FLOW_AGENT_GROUP` and
+     `AI_FLOW_RUNNER_SLOT`. Such a slot is registered from the repo's own
+     checkout (`dev runner register --role agent --slots N`), since the
+     image is the checkout's fact; its workspace is a persistent clone
+     whether or not the repo opted in, a `/build` on it targets that repo
+     alone, and `/learn --promote` is refused there.
+
+   The two are the same for the dispatcher — token minting, git, the PR
+   and the panel stay on the host — and the agent is told which wall it
+   is behind. A service env naming neither runs dispatcher and agent as
+   one user (local dev and tests); naming both fails the run before any
+   spawn. The full account, including the per-host facts, is in
+   [docs/architecture.md](docs/architecture.md#agent-hosts).
 6. Optional: copy `templates/ai-flow.yml` to `.github/ai-flow.yml` (what
    `ai-flow adopt` writes, with `knowledge_repo:` filled from
    `--knowledge-repo`) to set
@@ -574,6 +589,26 @@ for public repos and gives you runner groups and the pin; moving the
 repo there is the recommended path. Running ai-flow on GitHub-hosted
 runners would remove the exposed host entirely and is the subject of
 [ai-flow#142](https://github.com/d3mlabs/ai-flow/issues/142).
+
+**Where the agent runs.** The second axis is the agent host's platform
+and whether the repo's lock pins an `image`; together they decide which
+of the two spawn strategies a slot uses (step 5 above). `dev runner
+register` decides from the checkout it runs in, so the choice is also a
+scope choice.
+
+| | **Repo whose commands run on the host** | **Repo whose lock pins an `image`** |
+|---|---|---|
+| **Mac agent host** | On the host as `ai-agent`. Org- or repo-scoped slots. | On the host as `ai-agent`, building in the agent user's own colima VM. Org- or repo-scoped slots. |
+| **Linux agent host** | On the host as `ai-agent`. Org- or repo-scoped slots. | Inside the project's persistent container, as the runner's own ids. Repo-scoped slots only, registered from the repo's checkout — org-scoped slots registered from an ai-flow checkout spawn on the host, where such a repo's agent has no engine. |
+
+An org whose image-built repo lives on a Linux box therefore registers
+that repo's slots from its checkout (`dev runner register --ai-flow
+--repo-scope`, or `runner_roles: agent: { from: d3mlabs/ai-flow }` in
+its `dev.yml` and `dev runner register --role agent --slots N`), and
+keeps the org-scoped slots for the repos that build on the host. One box
+serves both. A *public* image-built repo on a Linux host has no setup
+today: it needs the pinned runner group, which only org-scoped slots
+carry, and those spawn on the host.
 
 ### Public repos
 

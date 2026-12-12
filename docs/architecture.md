@@ -622,55 +622,118 @@ the tree under test is the dispatcher.
 
 ## Agent hosts
 
-`AgentIsolation` is the agent's spawn strategy, a sealed role with two
-implementations the `Executor` composes against without asking which it
-holds: `HostUser` — the OS-user split (plans#26), one mechanism on two
-platforms, described in this section — and `Container` — the agent
-spawned inside the project's persistent container through `dev container
-exec --preserve-env=<allowlist> --` on a Linux host serving an
-image-built repo (plans#61). The runner service env selects: `AI_FLOW_AGENT_USER`
-names a `HostUser`, `AI_FLOW_AGENT_SPAWN=container` a `Container`, neither
-means no isolation, and both at once or a value ai-flow has no strategy
-for fail closed before any spawn. One `PRESERVED_ENV_KEYS` is the
-allowlist both prefixes render; a test holds the two renderings to the
-same set. dev converges the host facts (`dev runner register`) and hands
-ai-flow what it needs through that env; nothing below is read from the
-host directly.
+The agent runs with `--force` on the runner host, so every agent host
+puts a wall between it and the dispatcher's identity. `AgentIsolation`
+is that wall's spawn strategy: a sealed role with two implementations,
+which the `Executor` composes a spawn against without asking which it
+holds. Every agent process — the ACP session and the MCP policy commands
+— goes through the same prefix.
 
-| | Mac (workstation, cellbound-3d's lane) | Linux dev host (the box, plans#59) |
+- **`HostUser`** — the agent re-executes as a separate, unprivileged OS
+  user, `ai-agent`, through one non-interactive sudo rule. It cannot read
+  the runner user's home, gh login or process environment; the host is
+  otherwise what it sees, and dev's commands run there as they do for
+  the runner user.
+- **`Container`** — the agent is spawned inside the persistent container
+  dev keeps for its checkout, through `dev container exec
+  --preserve-env=<allowlist> --`. The container's user carries the runner
+  user's own ids. What the agent sees is what every build command sees —
+  the data root, its checkout at its own path, the Linuxbrew prefix
+  volume — and nothing else of the host: no docker socket, no sudo, no
+  runner or operator home. dev's commands run natively inside; the agent
+  needs no container engine and is told so.
+
+### Which repos get which
+
+The strategy follows the host's platform and whether the repo's lock pins
+an `image`.
+
+| Agent host | Repo whose commands run on the host (dev, plans, knowledge, the gems) | Repo whose lock pins an `image` (snappy, cellbound-3d) |
 |---|---|---|
-| Runner user (the service's, the sudoers grantor) | the operator | dev's `runner` (machine identity, dev#310) |
-| Agent user | `ai-agent`, hidden, non-admin | `ai-agent`, no sudo, no password |
-| Shared group (`AI_FLOW_AGENT_GROUP`) | `dev` (`ai` on a Mac registered before plans#59, until its next `register`) | `dev` — the data root's group |
+| Mac (workstation) | `HostUser` | `HostUser`; the agent's `dev test` runs in the identity's own colima VM, which dev converges |
+| Linux dev host (the box) | `HostUser` | `Container`; the agent's `dev test` runs natively inside the project's container |
+
+A Linux host has no engine it can give a user of its own: its only engine
+is the runner user's docker, whose socket is root-equivalent and never
+crosses the user line. An image-built repo's agent on Linux is therefore
+not given an engine; it is put where the build already runs. A box
+carries both shapes at once — host-side slots for its Ruby repos,
+in-container slots for the repos that pin an image.
+
+### Selection: a registration-time fact in the service env
+
+`dev runner register` decides per slot, from three facts it already holds
+— the platform, a role with a `job_identity:`, and whether the checkout
+it runs in pins an image — and writes the result into the slot's runner
+service env (a LaunchAgent plist on a Mac, a systemd unit drop-in on
+Linux). ai-flow reads exactly that:
+
+| Service env | Strategy |
+|---|---|
+| `AI_FLOW_AGENT_USER` (with `AI_FLOW_AGENT_GROUP`) | `HostUser` |
+| `AI_FLOW_AGENT_SPAWN=container` (with `AI_FLOW_AGENT_GROUP`, no user) | `Container` |
+| neither | no isolation — dispatcher and agent share one user, as in local development and tests |
+| both, or a spawn value this ai-flow has no strategy for | fails closed before any spawn (`ConflictingStrategiesError`, `UnknownSpawnStrategyError`) |
+
+For an in-container slot register converges no OS user and no sudoers
+edge; the container is the identity. ai-flow reads nothing from the host
+or the lock to decide.
+
+Because the fact is the checkout's, an image-built repo on a Linux host
+is served by repo-scoped slots registered from its own checkout. Slots
+registered from an ai-flow checkout — org-scoped ones — are `HostUser`
+slots, and an image-built repo's agent landing on one has no engine for
+its first `dev` command.
+
+### The host facts
+
+Who the grantor is and where durable paths live are dev's facts, named
+here so a reader can tell which host a log line came from.
+
+| | Mac (workstation, cellbound-3d's lane) | Linux dev host (the box) |
+|---|---|---|
+| Runner user (the service's, the sudoers grantor) | the operator | dev's `runner` |
+| Agent user (`HostUser` slots) | `ai-agent`, hidden, non-admin | `ai-agent`, no sudo, no password; none converged for an in-container slot |
+| Shared group (`AI_FLOW_AGENT_GROUP`) | `dev` (`ai` on a Mac registered before dev wrote the variable, until its next `register`) | `dev` — the data root's group |
 | Service env carrier | LaunchAgent plist | systemd unit drop-in (`UMask=0002` + `Environment=`) |
 | Workspace base (fresh) / persistent root | `/tmp` / `/Users/Shared/ai-flow/workspaces` | `/tmp` / `/var/lib/dev/ai-flow/workspaces` |
 | Shared data root (category-4/5 denials) | `/Users/Shared/dev` | `/var/lib/dev` |
-| Agent CLI | `cursor-cli` cask, the operator's brew prefix | `cursor-cli` cask, the runner user's Linuxbrew prefix |
-| Container engine for the agent | its own colima VM, when the repo pins an `image` | none — the runner user's docker socket is root-equivalent and never crosses the user line; an image-built repo's agent runs *inside* the project's container (plans#61) |
+| Agent CLI | `cursor-cli` cask, the operator's brew prefix | `cursor-cli` cask, the runner user's Linuxbrew prefix (on the host; in the container, the Linuxbrew prefix volume) |
+| Container engine for the agent | its own colima VM, when the repo pins an `image` | none; an image-built repo's agent runs inside the project's container |
 
-The `HostUser` spawn is identical on both: `sudo -n -H -u <agent> --preserve-env=<allowlist> --`
-under a NOPASSWD SETENV rule, the agent CLI's credential store pointed at
-a file, the gem env left as the project's (dev's per-project gem home under
-the data root, group-writable), the fresh workspace leaf `chgrp`'d to the
-shared group and `2770`. What differs is who the grantor is and where durable paths
-live — facts dev owns, named above so a reader can tell which host a log
-line came from. Under `Container` nothing surrounds the prefix: the
-container's user is the runner's own ids over the bind-mounted checkout,
-so there is no `safe.directory` entry, no group share and no overlay —
-the boundary is what the container does not hold (the docker socket,
-sudo, the runner's home). What the strategy does change is the
-workspace's form — the agent's checkout is the slot's persistent clone,
-brought up with `dev up` ([Under the container
-strategy](#under-the-container-strategy-a-clone-implied-shared-with-learn)).
-What the wall itself costs is the strategy's too: `docker exec` is a
-client, so the `Executor`'s reap delivers each escalation step inside as
-well (`dev container exec -- pkill -<signal> -f <argv[0] pattern>`, exact
-because one container holds one slot's one agent), and a bare
-`cursor-agent` stays bare on the spawn — the container's PATH resolves
-it, where the `HostUser` spawn needs a path resolved on the dispatcher's
-PATH because sudo looks commands up through `secure_path`. The prompt
-contract tells the agent dev's commands run natively inside and there is
-no engine to want.
+### What each strategy owns
+
+One allowlist, `PRESERVED_ENV_KEYS`, names the env that crosses the spawn
+boundary (the auth header and `safe.directory` as `GIT_CONFIG_*` slots,
+`GH_TOKEN`, `CURSOR_API_KEY`, the model and binary overrides, `PATH`).
+Both strategies render it into their `--preserve-env=` flag, and a test
+holds the two renderings to the same set. Values travel as env, never
+argv, so tokens stay off process listings.
+
+The `HostUser` spawn is the same on both platforms: `sudo -n -H -u
+<agent> --preserve-env=<allowlist> --` under a NOPASSWD SETENV rule. The
+uid line costs the strategy what surrounds that prefix: the agent CLI's
+credential store pointed at a file, a `safe.directory` entry for the
+workspace carried as git env config, fresh workspaces under `/tmp` with
+the leaf `chgrp`'d to the shared group and `2770`, and the agent binary
+resolved on the dispatcher's PATH, since sudo looks commands up through
+`secure_path`. The gem env is left as the project's: dev's per-project
+gem home under the data root, group-writable.
+
+Under `Container` nothing surrounds the prefix: one uid on both sides of
+the bind-mounted checkout means no `safe.directory` entry, no group
+share, no overlay env, and a bare `cursor-agent` resolves on the
+container's PATH. What the wall itself costs is the strategy's instead.
+The agent's checkout is the slot's persistent clone, brought up with
+`dev up` ([Under the container
+strategy](#under-the-container-strategy-a-clone-implied-shared-with-learn));
+a `/build` there may target only the slot's own repo, and `/learn
+--promote` is refused with the reason. `docker exec` is a client, so the
+`Executor`'s reap delivers each escalation step inside as well — `dev
+container exec -- pkill -<signal> -f <argv[0] pattern>`, exact because
+one container holds one slot's one agent. The prompt contract tells the
+agent it runs inside the project's container, that dev's commands run
+natively there, and that there is no engine to want.
 
 ## MCP policy: per-identity, per-workdir
 
