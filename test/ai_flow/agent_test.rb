@@ -1304,6 +1304,51 @@ class AiFlow::AgentTest < Minitest::Test
     FileUtils.rm_rf(dir)
   end
 
+  test "stdout of a command that exited 0 is never a denial" do
+    Given "a grep that succeeded and printed a source comment mentioning EPERM " \
+          "(snappy's bin/test-integration.sh, caught live on snappy#189's /build)"
+    dir = Dir.mktmpdir("ai-flow-agent-test-")
+    server = FakeAcpServer.new(updates: [
+      { "sessionUpdate" => "tool_call_update", "toolCallId" => "t1", "status" => "completed",
+        "rawOutput" => { "exitCode" => 0, "stderr" => "",
+                         "stdout" => "bin/test-integration.sh:28:# or the next lane's rm -rf /x fails with EPERM.\n" } },
+      { "sessionUpdate" => "agent_message_chunk", "content" => { "type" => "text", "text" => "done" } },
+    ])
+    executor = AcpFakeExecutor.new(server: server)
+    agent = AiFlow::Agent.new(executor: executor)
+
+    When "launching"
+    agent.launch(prompt: "p", workdir: dir, command: AiFlow::Command::Ask.new)
+
+    Then "the command hit no wall, so nothing it printed is a want"
+    agent.wants.empty?
+
+    Cleanup
+    FileUtils.rm_rf(dir)
+  end
+
+  test "stderr of a command that exited 0 still collects — a denial upstream of a pipe" do
+    Given "`cat /denied | head`: the pipeline's exit is head's, the denial is on stderr"
+    dir = Dir.mktmpdir("ai-flow-agent-test-")
+    server = FakeAcpServer.new(updates: [
+      { "sessionUpdate" => "tool_call_update", "toolCallId" => "t1", "status" => "completed",
+        "rawOutput" => { "exitCode" => 0, "stdout" => "",
+                         "stderr" => "cat: /opt/blocked/file.txt: Permission denied\n" } },
+      { "sessionUpdate" => "agent_message_chunk", "content" => { "type" => "text", "text" => "done" } },
+    ])
+    executor = AcpFakeExecutor.new(server: server)
+    agent = AiFlow::Agent.new(executor: executor)
+
+    When "launching"
+    agent.launch(prompt: "p", workdir: dir, command: AiFlow::Command::Ask.new)
+
+    Then
+    agent.wants.map(&:subject) == ["/opt/blocked/file.txt"]
+
+    Cleanup
+    FileUtils.rm_rf(dir)
+  end
+
   test "a rejected permission request records as an observed want with the request's context" do
     Given "a non-force launch that gets asked for a mutating tool"
     dir = Dir.mktmpdir("ai-flow-agent-test-")

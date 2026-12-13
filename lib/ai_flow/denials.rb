@@ -88,8 +88,10 @@ module AiFlow
     # and trail with the denied path, so the first match names the code
     # that tripped over the boundary, not the boundary (caught live at the
     # plans#36 ceremony — the frame path also dodged the category-4/5
-    # classifier). Single-path shell denials are unaffected.
-    TOUCHED_PATH = %r{/[A-Za-z0-9_./@+~-]+}
+    # classifier). Single-path shell denials are unaffected. The leading
+    # slash must not continue a word: `rm -rf/x` holds no path, and a
+    # denial message always sets its path off with a space or a quote.
+    TOUCHED_PATH = %r{(?<![\w.~-])/[A-Za-z0-9_./@+~-]+}
 
     # CLI::UI's frame gutter (`┃`, nested `┃┃`), which dev's commands put
     # in front of every output line. Stripped before matching so a gutter
