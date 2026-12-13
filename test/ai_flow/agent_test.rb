@@ -618,6 +618,9 @@ class AiFlow::AgentTest < Minitest::Test
   # message chunk, and closed the turn normally; tools had been reached
   # for, so the pass went on and /build read the empty diff as nothing to
   # build. A turn the CLI ends on its own error line is a failed launch.
+  # (#219's line was a RetriableError; that name is resumed in-session
+  # now — #225, #227 — so this scripts one the CLI does not call
+  # retriable.)
   test "a turn the agent CLI ends on its error line raises, carrying the error" do
     Given "a server whose every turn reads files, then ends on the CLI's error line"
     dir = Dir.mktmpdir("ai-flow-agent-test-")
@@ -625,7 +628,7 @@ class AiFlow::AgentTest < Minitest::Test
       { "sessionUpdate" => "tool_call", "toolCallId" => "t1", "title" => "Read lib/dev/runner_role.rb", "kind" => "read" },
       { "sessionUpdate" => "agent_message_chunk", "content" => { "type" => "text", "text" => "I'll start by reading the files." } },
       { "sessionUpdate" => "agent_message_chunk",
-        "content" => { "type" => "text", "text" => "\n\nError: RetriableError: [unavailable] PING timed out" } },
+        "content" => { "type" => "text", "text" => "\n\nError: ConnectError: [unavailable] PING timed out" } },
     ])
     executor = AcpFakeExecutor.new(server: server)
 
@@ -640,7 +643,7 @@ class AiFlow::AgentTest < Minitest::Test
 
     Then "the error names the CLI's own failure"
     T.must(error).message.include?("agent CLI reported an error")
-    T.must(error).message.include?("RetriableError: [unavailable] PING timed out")
+    T.must(error).message.include?("ConnectError: [unavailable] PING timed out")
 
     Cleanup
     FileUtils.rm_rf(dir)
@@ -678,36 +681,46 @@ class AiFlow::AgentTest < Minitest::Test
     server.prompt_texts.length == 2
     server.prompt_texts.fetch(1).include?(cancel)
     server.prompt_texts.fetch(1).include?("Continue the task from where you stopped")
-    waits == [AiFlow::Agent::RESUME_BACKOFF_SECONDS.fetch(0)]
+    waits == [AiFlow::Agent::RESUME_BACKOFF_SECONDS]
     answer == "Now the resolver.\n\n#{cancel}\n\nDone: the resolver and its tests."
-    out.include?("[/build] transport error (#{cancel}) — resuming the turn in-session (1 of 2) in #{waits.fetch(0)}s")
+    out.include?("[/build] transport error (#{cancel}) — resuming the turn in-session (resume 1) in #{waits.fetch(0)}s")
     agent.transport_resumes == [cancel]
 
     Cleanup
     FileUtils.rm_rf(dir)
   end
 
-  test "a retriable error past the resume budget fails as the CLI's error, naming the last line" do
-    Given "a server whose every turn ends on a retriable error"
+  # The job's timeout-minutes is the bound on a launch, not a count of
+  # resumes (#227): a host that drops the stream every hour would spend
+  # a two-resume budget inside a long turn and lose the session for it.
+  test "every retriable ending is resumed, however many, until the turn ends some other way" do
+    Given "a server whose first three turns end on retriable errors and whose fourth finishes"
     dir = Dir.mktmpdir("ai-flow-agent-test-")
-    server = FakeAcpServer.new(result_text: "Error: RetriableError: [unavailable] PING timed out")
+    ping = "Error: RetriableError: [unavailable] PING timed out"
+    server = FakeAcpServer.new(turns: [
+      { result_text: ping },
+      { result_text: ping },
+      { result_text: ping },
+      { result_text: "Done." },
+    ])
     executor = AcpFakeExecutor.new(server: server)
     waits = []
     agent = AiFlow::Agent.new(executor: executor, sleeper: ->(seconds) { waits << seconds })
 
-    When "launching and capturing the failure"
-    error = begin
-      agent.launch(prompt: "p", workdir: dir, command: AiFlow::Command::Ask.new)
-      nil
-    rescue AiFlow::Agent::Error => e
-      e
+    When "launching and capturing the log"
+    answer = T.let(nil, T.nilable(String))
+    out = capture_agent_stdout do
+      answer = agent.launch(prompt: "p", workdir: dir, command: AiFlow::Command::Ask.new)
     end
 
-    Then "the first turn and two resumes were prompted, each resume after its backoff, and the failure is the CLI's error"
-    server.prompt_texts.length == 3
-    waits == AiFlow::Agent::RESUME_BACKOFF_SECONDS
-    agent.transport_resumes.length == 2
-    T.must(error).message.include?("agent CLI reported an error — Error: RetriableError: [unavailable] PING timed out")
+    Then "three resumes went into the one session, each after the same wait and each counted in the log; the answer is the fourth turn's"
+    server.requests.count("session/new") == 1
+    server.prompt_texts.length == 4
+    waits == [AiFlow::Agent::RESUME_BACKOFF_SECONDS] * 3
+    agent.transport_resumes == [ping, ping, ping]
+    out.include?("resuming the turn in-session (resume 1) in")
+    out.include?("resuming the turn in-session (resume 3) in")
+    T.must(answer).end_with?("Done.")
 
     Cleanup
     FileUtils.rm_rf(dir)

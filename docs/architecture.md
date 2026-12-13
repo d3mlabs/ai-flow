@@ -360,14 +360,15 @@ tool. Anything else is a failed launch, reported with what the CLI said.
 The CLI reports a failure of its own as one last line of message text,
 `Error: <Name>Error: <message>`, and closes the turn normally. When the
 name is `RetriableError` — the CLI's channel to its backend dropped — the
-launch prompts the same session again after a wait (5 s, then 20 s), at
-most twice: the session still holds the conversation and the checkout the
-edits, so the agent continues where the transport cut it off. Each resume
-prints one run line (`[/build] transport error (…) — resuming the turn
-in-session (1 of 2) in 5s`) and the reply footer counts them (`resumed
-after 1 transport error`). A resumed turn that ends on an error line
-again, or any other error name, fails the launch. A spawn that dies
-before it speaks the protocol is not a turn and is not resumed.
+launch prompts the same session again after a 20 s wait, as many times as
+the turn ends that way: the session still holds the conversation and the
+checkout the edits, so the agent continues where the transport cut it
+off. The workflow job's `timeout-minutes` is the bound on a launch, not a
+count of resumes. Each resume prints one run line (`[/build] transport
+error (…) — resuming the turn in-session (resume 1) in 20s`) and the
+reply footer counts them (`resumed after 1 transport error`). A resumed
+turn that ends on any other error name fails the launch. A spawn that
+dies before it speaks the protocol is not a turn and is not resumed.
 
 ## Extension points
 
