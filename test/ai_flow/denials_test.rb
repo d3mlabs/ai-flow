@@ -124,6 +124,18 @@ class AiFlow::DenialsTest < Minitest::Test
     wants.map(&:subject) == ["/etc/foo", "/tmp/x"]
   end
 
+  test "a slash inside a word is not a path: the subject falls back to the line" do
+    Given "a grep hit on a shell comment that mentions EPERM and writes `rm -rf/redeploy` without a space " \
+          "(snappy's bin/test-integration.sh, caught live on snappy#189's /build: it rendered a `/redeploy` want)"
+    line = "bin/test-integration.sh:28:# group-writable, or the next lane's rm -rf/redeploy fails with EPERM. umask"
+
+    When "scanning"
+    wants = AiFlow::Denials.observed_in("#{line}\n")
+
+    Then "no absolute path parses, so the whole line is the subject — never a word torn off at a slash"
+    wants.map(&:subject) == [line]
+  end
+
   test "a ruby errno crash names the denied path, not the backtrace frame" do
     Given "a ruby EACCES crash line: the source frame leads, the denied path trails after the dash"
     text = "/opt/homebrew/Cellar/dev-core/0.2.82/libexec/dev/lib/dev/deps/gh_integration.rb:44:in " \

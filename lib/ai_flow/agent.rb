@@ -551,10 +551,14 @@ module AiFlow
       $stdout.puts "[/#{word}] wanted (#{want.channel}): #{want.subject}"
     end
 
-    # The text bodies of a tool_call_update: the spec's content-block
-    # wrapper (one level deep) and the live CLI's rawOutput stdout/stderr
-    # (cursor-agent 2026.08.11 sends denials there — probed 2026-09-12,
-    # a manual run the content-block-only reader missed).
+    # The text bodies of a tool_call_update worth scanning for denials: the
+    # spec's content-block wrapper (one level deep) and the live CLI's
+    # rawOutput stdout/stderr (cursor-agent 2026.08.11 sends denials there
+    # — probed 2026-09-12, a manual run the content-block-only reader
+    # missed). The stdout of a command that exited 0 is left out: it hit
+    # no wall, and what it printed is as likely a grep over source that
+    # mentions EPERM as anything else. Its stderr still counts — a denial
+    # upstream of a pipe exits with the pipe's last status.
     #
     # @param update [Hash] a tool_call_update payload
     # @return [Array<String>]
@@ -573,7 +577,8 @@ module AiFlow
       end
       raw = update["rawOutput"]
       if raw.is_a?(Hash)
-        %w[stdout stderr output].each do |key|
+        keys = raw["exitCode"] == 0 ? %w[stderr output] : %w[stdout stderr output]
+        keys.each do |key|
           value = raw[key]
           texts << value if value.is_a?(String) && !value.empty?
         end
