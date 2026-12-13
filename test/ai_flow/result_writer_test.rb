@@ -279,6 +279,43 @@ class AiFlow::ResultWriterTest < Minitest::Test
     nil
   end
 
+  # ai-flow#225: a turn resumed after the CLI's transport error is named
+  # where the human reads the outcome, so a flaky host is seen per run.
+  test "turns resumed after transport errors are counted in the footer" do
+    Given "an agent that resumed twice in one launch"
+    agent = FakeAgent.new([], model: "claude-fable-5-high", transport_resumes: [
+      "Error: RetriableError: [canceled] http/2 stream closed with error code CANCEL (0x8)",
+      "Error: RetriableError: [unavailable] PING timed out",
+    ])
+    agent.models_used[AiFlow::Command::Build.new] = [AiFlow::ModelSelection::Named.new("claude-fable-5-high")]
+    writer = AiFlow::ResultWriter.new(github: FakeGitHub.new, agent: agent)
+
+    When "rendering the footer"
+    footer = writer.footer("https://github.com/d3mlabs/demo/actions/runs/9")
+
+    Then "the count follows the model note"
+    footer == "⚙️ [workflow run](https://github.com/d3mlabs/demo/actions/runs/9) · " \
+              "model: `claude-fable-5-high` · resumed after 2 transport errors"
+
+    Cleanup
+    nil
+  end
+
+  test "one resume reads in the singular" do
+    Given "an agent that resumed once"
+    agent = FakeAgent.new([], model: nil, transport_resumes: ["Error: RetriableError: [unavailable] PING timed out"])
+    writer = AiFlow::ResultWriter.new(github: FakeGitHub.new, agent: agent)
+
+    When "rendering the footer"
+    footer = writer.footer("https://github.com/d3mlabs/demo/actions/runs/9")
+
+    Then
+    footer == "⚙️ [workflow run](https://github.com/d3mlabs/demo/actions/runs/9) · resumed after 1 transport error"
+
+    Cleanup
+    nil
+  end
+
   test "no agent pass leaves the footer run-link-only" do
     Given "an agent that never launched (e.g. /split --apply)"
     agent = FakeAgent.new([])

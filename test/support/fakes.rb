@@ -583,7 +583,7 @@ end unless defined?(FakeGitHub)
 # plan file exactly like the real agent would. Subclasses the real class so
 # sorbet-runtime's sig checks accept it at the injection seams.
 class FakeAgent < AiFlow::Agent
-  attr_reader :prompts, :launches, :models_used, :knowledge_applied, :wants
+  attr_reader :prompts, :launches, :models_used, :knowledge_applied, :wants, :transport_resumes
 
   # @param models_by_command [Hash{AiFlow::Command => String}, nil]
   #   per-command model handles, for tests exercising which policy a pass
@@ -592,7 +592,10 @@ class FakeAgent < AiFlow::Agent
   #   tests exercising the dispatcher's step-summary telemetry
   # @param wants [Array<AiFlow::Denials::Want>] canned boundary wants, for
   #   tests exercising the two denial-surfacing render surfaces (plans#33)
-  def initialize(outputs, model: "fake-model", models_by_command: nil, knowledge_applied: [], wants: [], &on_launch)
+  # @param transport_resumes [Array<String>] canned CLI error lines a
+  #   launch resumed from, for tests exercising the footer's count
+  def initialize(outputs, model: "fake-model", models_by_command: nil, knowledge_applied: [], wants: [],
+                 transport_resumes: [], &on_launch)
     @outputs = outputs
     @model = model
     @models_by_command = models_by_command
@@ -602,6 +605,7 @@ class FakeAgent < AiFlow::Agent
     @models_used = {}
     @knowledge_applied = knowledge_applied
     @wants = wants
+    @transport_resumes = transport_resumes
   end
 
   def launch(prompt:, workdir:, command:, force: false, policy_root: workdir)

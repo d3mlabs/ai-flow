@@ -619,7 +619,7 @@ class AiFlow::AgentTest < Minitest::Test
   # for, so the pass went on and /build read the empty diff as nothing to
   # build. A turn the CLI ends on its own error line is a failed launch.
   test "a turn the agent CLI ends on its error line raises, carrying the error" do
-    Given "a server whose turn reads files, then ends on the CLI's error line"
+    Given "a server whose every turn reads files, then ends on the CLI's error line"
     dir = Dir.mktmpdir("ai-flow-agent-test-")
     server = FakeAcpServer.new(updates: [
       { "sessionUpdate" => "tool_call", "toolCallId" => "t1", "title" => "Read lib/dev/runner_role.rb", "kind" => "read" },
@@ -631,7 +631,8 @@ class AiFlow::AgentTest < Minitest::Test
 
     When "launching with force and capturing the failure"
     error = begin
-      AiFlow::Agent.new(executor: executor).launch(prompt: "p", workdir: dir, command: AiFlow::Command::Build.new, force: true)
+      AiFlow::Agent.new(executor: executor, sleeper: ->(_seconds) { nil })
+        .launch(prompt: "p", workdir: dir, command: AiFlow::Command::Build.new, force: true)
       nil
     rescue AiFlow::Agent::Error => e
       e
@@ -640,6 +641,125 @@ class AiFlow::AgentTest < Minitest::Test
     Then "the error names the CLI's own failure"
     T.must(error).message.include?("agent CLI reported an error")
     T.must(error).message.include?("RetriableError: [unavailable] PING timed out")
+
+    Cleanup
+    FileUtils.rm_rf(dir)
+  end
+
+  # ai-flow#225: the CLI's transport dropped sixteen minutes into a
+  # snappy /build (`http/2 stream closed with error code CANCEL`); the
+  # process and the session were still alive and the edits on disk, and
+  # the failed run threw them away. A turn ended on the CLI's retriable
+  # error is prompted again in the same session.
+  test "a turn the agent CLI ends on a retriable error is resumed in the same session" do
+    Given "a server whose first turn edits, then ends on the CLI's transport error, and whose second turn finishes"
+    dir = Dir.mktmpdir("ai-flow-agent-test-")
+    cancel = "Error: RetriableError: [canceled] http/2 stream closed with error code CANCEL (0x8)"
+    server = FakeAcpServer.new(turns: [
+      { updates: [
+        { "sessionUpdate" => "tool_call", "toolCallId" => "t1", "title" => "Edit `lib/a.rb`", "kind" => "edit" },
+        { "sessionUpdate" => "agent_message_chunk", "content" => { "type" => "text", "text" => "Now the resolver.\n\n#{cancel}" } },
+      ] },
+      { result_text: "Done: the resolver and its tests." },
+    ])
+    executor = AcpFakeExecutor.new(server: server)
+    waits = []
+    agent = AiFlow::Agent.new(executor: executor, sleeper: ->(seconds) { waits << seconds })
+
+    When "launching with force and capturing the log"
+    answer = T.let(nil, T.nilable(String))
+    out = capture_agent_stdout do
+      answer = agent.launch(prompt: "p", workdir: dir, command: AiFlow::Command::Build.new, force: true)
+    end
+
+    Then "the second prompt went into the open session after one wait, quoting the error and asking to continue; " \
+         "the answer carries both turns as paragraphs; the resume is logged and counted"
+    server.requests.count("session/new") == 1
+    server.prompt_texts.length == 2
+    server.prompt_texts.fetch(1).include?(cancel)
+    server.prompt_texts.fetch(1).include?("Continue the task from where you stopped")
+    waits == [AiFlow::Agent::RESUME_BACKOFF_SECONDS.fetch(0)]
+    answer == "Now the resolver.\n\n#{cancel}\n\nDone: the resolver and its tests."
+    out.include?("[/build] transport error (#{cancel}) — resuming the turn in-session (1 of 2) in #{waits.fetch(0)}s")
+    agent.transport_resumes == [cancel]
+
+    Cleanup
+    FileUtils.rm_rf(dir)
+  end
+
+  test "a retriable error past the resume budget fails as the CLI's error, naming the last line" do
+    Given "a server whose every turn ends on a retriable error"
+    dir = Dir.mktmpdir("ai-flow-agent-test-")
+    server = FakeAcpServer.new(result_text: "Error: RetriableError: [unavailable] PING timed out")
+    executor = AcpFakeExecutor.new(server: server)
+    waits = []
+    agent = AiFlow::Agent.new(executor: executor, sleeper: ->(seconds) { waits << seconds })
+
+    When "launching and capturing the failure"
+    error = begin
+      agent.launch(prompt: "p", workdir: dir, command: AiFlow::Command::Ask.new)
+      nil
+    rescue AiFlow::Agent::Error => e
+      e
+    end
+
+    Then "the first turn and two resumes were prompted, each resume after its backoff, and the failure is the CLI's error"
+    server.prompt_texts.length == 3
+    waits == AiFlow::Agent::RESUME_BACKOFF_SECONDS
+    agent.transport_resumes.length == 2
+    T.must(error).message.include?("agent CLI reported an error — Error: RetriableError: [unavailable] PING timed out")
+
+    Cleanup
+    FileUtils.rm_rf(dir)
+  end
+
+  test "a CLI error line the CLI does not call retriable is not resumed" do
+    Given "a server whose turn ends on an authentication error"
+    dir = Dir.mktmpdir("ai-flow-agent-test-")
+    server = FakeAcpServer.new(result_text: "Error: AuthenticationError: [unauthenticated] invalid API key")
+    executor = AcpFakeExecutor.new(server: server)
+    waits = []
+    agent = AiFlow::Agent.new(executor: executor, sleeper: ->(seconds) { waits << seconds })
+
+    When "launching and capturing the failure"
+    error = begin
+      agent.launch(prompt: "p", workdir: dir, command: AiFlow::Command::Ask.new)
+      nil
+    rescue AiFlow::Agent::Error => e
+      e
+    end
+
+    Then "one prompt, no wait, the CLI's error"
+    server.prompt_texts.length == 1
+    waits.empty?
+    agent.transport_resumes.empty?
+    T.must(error).message.include?("AuthenticationError: [unauthenticated] invalid API key")
+
+    Cleanup
+    FileUtils.rm_rf(dir)
+  end
+
+  test "a resumed turn that ends on a stop other than end_turn fails as that stop" do
+    Given "a server whose first turn ends on the transport error and whose second is refused"
+    dir = Dir.mktmpdir("ai-flow-agent-test-")
+    server = FakeAcpServer.new(turns: [
+      { result_text: "Error: RetriableError: [unavailable] PING timed out" },
+      { result_text: "", stop_reason: "refusal" },
+    ])
+    executor = AcpFakeExecutor.new(server: server)
+    agent = AiFlow::Agent.new(executor: executor, sleeper: ->(_seconds) { nil })
+
+    When "launching and capturing the failure"
+    error = begin
+      agent.launch(prompt: "p", workdir: dir, command: AiFlow::Command::Ask.new)
+      nil
+    rescue AiFlow::Agent::Error => e
+      e
+    end
+
+    Then
+    server.prompt_texts.length == 2
+    T.must(error).message.include?("(stop: refusal)")
 
     Cleanup
     FileUtils.rm_rf(dir)
