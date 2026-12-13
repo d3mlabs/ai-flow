@@ -92,7 +92,8 @@ module AiFlow
       return nil unless run_url
 
       note = self.class.models_note(@agent&.models_used || {})
-      "⚙️ #{["[workflow run](#{run_url})", note].compact.join(" · ")}"
+      resumes = self.class.resumes_note(@agent&.transport_resumes || [])
+      "⚙️ #{["[workflow run](#{run_url})", note, resumes].compact.join(" · ")}"
     end
 
     # In practice this renders one name: a job launches under a single
@@ -116,6 +117,20 @@ module AiFlow
         return nil if models.empty?
 
         "model: #{models.values.flatten.uniq.map { |selection| "`#{model_label(selection)}`" }.join(", ")}"
+      end
+
+      # The turns the agent CLI's transport dropped and the launch resumed
+      # in-session (ai-flow#225), as a count: the run log carries each
+      # line; the footer says it happened, so a host that drops often is
+      # seen from the comments alone. nil when nothing was resumed.
+      #
+      # @param resumes [Array<String>] the CLI error lines resumed from
+      # @return [String, nil]
+      sig { params(resumes: T::Array[String]).returns(T.nilable(String)) }
+      def resumes_note(resumes)
+        return nil if resumes.empty?
+
+        "resumed after #{resumes.length} transport error#{resumes.length == 1 ? "" : "s"}"
       end
 
       # The ⏳ status the dispatcher writes on the command comment while

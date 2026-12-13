@@ -317,4 +317,58 @@ class AiFlow::AcpClientTest < Minitest::Test
     Cleanup
     [client_reads, server_reads, client_writes].each { |io| io.close unless io.closed? }
   end
+
+  # ai-flow#225: a turn the CLI ends on its transport error is resumed by
+  # a second prompt into the same session — the conversation stays in the
+  # CLI's memory, so the session is opened once and prompted twice.
+  test "a second turn goes into the open session: one session/new, two prompts" do
+    Given "a server scripted with two turns and a client holding its pipes"
+    server = FakeAcpServer.new(turns: [{ result_text: "first" }, { result_text: "second" }])
+    client_reads, server_writes = IO.pipe
+    server_reads, client_writes = IO.pipe
+    thread = Thread.new { server.serve(server_reads, server_writes) }
+    texts = []
+    client = AiFlow::AcpClient.new(
+      input: client_reads, output: client_writes,
+      on_update: ->(params) { texts << params.dig("update", "content", "text") }, on_permission: ->(_params) { :allow },
+    )
+
+    When "running one turn, then taking another"
+    first_stop = client.run(prompt: "do it", cwd: "/work", model: "gpt-6-nova")
+    second_stop = client.turn(prompt: "go on")
+
+    Then "the session was opened and its model set once; both prompts reached it in order"
+    [first_stop, second_stop] == %w[end_turn end_turn]
+    server.requests == ["initialize", "session/new", "session/set_model", "session/prompt", "session/prompt"]
+    server.prompt_texts == ["do it", "go on"]
+    texts == %w[first second]
+
+    Cleanup
+    [client_writes, client_reads, server_writes, server_reads].each { |io| io.close unless io.closed? }
+    thread.join(5)
+  end
+
+  test "a turn before any session is a protocol error, not a prompt into nothing" do
+    Given "a client whose session was never opened"
+    client_reads, _server_writes = IO.pipe
+    _server_reads, client_writes = IO.pipe
+    client = AiFlow::AcpClient.new(
+      input: client_reads, output: client_writes,
+      on_update: ->(_params) { nil }, on_permission: ->(_params) { :allow },
+    )
+
+    When "taking a turn"
+    error = begin
+      client.turn(prompt: "go on")
+      nil
+    rescue AiFlow::AcpClient::ProtocolError => e
+      e
+    end
+
+    Then
+    T.must(error).message == "session/prompt before session/new: no open session"
+
+    Cleanup
+    [client_reads, client_writes].each { |io| io.close unless io.closed? }
+  end
 end

@@ -44,8 +44,11 @@ class FakeAcpServer
   # @param extra_requests [Array<Hash>] agent→client requests ({"method",
   #   "params"}) sent before the permission requests, each awaiting the
   #   client's answer (recorded in extra_answers)
+  # @param turns [Array<Hash>] per-prompt scripts, consumed in order: each
+  #   may carry :result_text, :updates and :stop_reason as above; a prompt
+  #   past the last script gets the defaults above
   def initialize(result_text: "ok", stop_reason: "end_turn", updates: nil, permission_requests: [],
-                 models: DEFAULT_MODELS, error_on: {}, junk_lines: [], extra_requests: [])
+                 models: DEFAULT_MODELS, error_on: {}, junk_lines: [], extra_requests: [], turns: [])
     @result_text = result_text
     @stop_reason = stop_reason
     @updates = updates
@@ -54,6 +57,7 @@ class FakeAcpServer
     @error_on = error_on
     @junk_lines = junk_lines
     @extra_requests = extra_requests
+    @turns = turns.dup
     @requests = []
     @set_model_ids = []
     @prompt_texts = []
@@ -104,9 +108,12 @@ class FakeAcpServer
   def handle_prompt(input, output, msg)
     @prompt_texts << msg.dig("params", "prompt", 0, "text")
     @junk_lines.each { |line| output.puts(line) }
-    updates = @updates || [{
+    turn = @turns.shift || {}
+    result_text = turn.fetch(:result_text, @result_text)
+    stop_reason = turn.fetch(:stop_reason, @stop_reason)
+    updates = turn.fetch(:updates, @updates) || [{
       "sessionUpdate" => "agent_message_chunk",
-      "content" => { "type" => "text", "text" => @result_text },
+      "content" => { "type" => "text", "text" => result_text },
     }]
     updates.each do |update|
       notify(output, "session/update", { "sessionId" => "sess-1", "update" => update })
@@ -132,7 +139,7 @@ class FakeAcpServer
       answer = JSON.parse(answer_line)
       @permission_answers << answer.dig("result", "outcome", "optionId")
     end
-    respond(output, msg["id"], { "stopReason" => @stop_reason })
+    respond(output, msg["id"], { "stopReason" => stop_reason })
   end
 
   def respond(output, id, result)

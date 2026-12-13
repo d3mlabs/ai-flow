@@ -347,6 +347,28 @@ flowchart TD
     threadReplies --> panel["✅ panel: commit link + summary"]
 ```
 
+## The agent launch: one session, one or more turns
+
+`Agent#launch` runs the agent CLI as an ACP server over its stdio, opens
+one session in the checkout, sets the configured model, and prompts. The
+turn's updates print as progress lines as they arrive; its message text
+is the launch's answer. A launch succeeds when the turn ends with
+`end_turn`, its text does not end on the CLI's own error line, and — on a
+pass meant to change the checkout — the agent reached for at least one
+tool. Anything else is a failed launch, reported with what the CLI said.
+
+The CLI reports a failure of its own as one last line of message text,
+`Error: <Name>Error: <message>`, and closes the turn normally. When the
+name is `RetriableError` — the CLI's channel to its backend dropped — the
+launch prompts the same session again after a wait (5 s, then 20 s), at
+most twice: the session still holds the conversation and the checkout the
+edits, so the agent continues where the transport cut it off. Each resume
+prints one run line (`[/build] transport error (…) — resuming the turn
+in-session (1 of 2) in 5s`) and the reply footer counts them (`resumed
+after 1 transport error`). A resumed turn that ends on an error line
+again, or any other error name, fails the launch. A spawn that dies
+before it speaks the protocol is not a turn and is not resumed.
+
 ## Extension points
 
 - **Agent backend**: `Agent#launch` is the single seam that invokes the

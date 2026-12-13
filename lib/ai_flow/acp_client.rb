@@ -46,12 +46,11 @@ module AiFlow
       @on_permission = on_permission
       @next_id = T.let(0, Integer)
       @noise = T.let([], T::Array[String])
+      @session_id = T.let(nil, T.nilable(String))
     end
 
-    # The whole conversation: initialize, open a session in cwd, select the
-    # model when one is configured (the global --model flag does not apply
-    # to ACP sessions — verified live 2026-09-12), then prompt and stream
-    # until the turn ends.
+    # The first turn of a conversation: open the session, then prompt and
+    # stream until the turn ends. Further turns go through #turn.
     #
     # @param prompt [String]
     # @param cwd [String] the session's working directory
@@ -61,6 +60,21 @@ module AiFlow
     # @raise [ProtocolError]
     sig { params(prompt: String, cwd: String, model: T.nilable(String)).returns(String) }
     def run(prompt:, cwd:, model: nil)
+      open_session(cwd: cwd, model: model)
+      turn(prompt: prompt)
+    end
+
+    # Initialize, open a session in cwd, and select the model when one is
+    # configured (the global --model flag does not apply to ACP sessions —
+    # verified live 2026-09-12).
+    #
+    # @param cwd [String] the session's working directory
+    # @param model [String, nil] a configured handle (resolved against the
+    #   session catalog); nil rides the account default
+    # @return [void]
+    # @raise [ProtocolError]
+    sig { params(cwd: String, model: T.nilable(String)).void }
+    def open_session(cwd:, model: nil)
       request("initialize", {
         "protocolVersion" => PROTOCOL_VERSION,
         "clientCapabilities" => { "fs" => { "readTextFile" => false, "writeTextFile" => false } },
@@ -72,8 +86,21 @@ module AiFlow
         model_id = self.class.resolve_model(catalog.is_a?(Array) ? catalog : [], model)
         request("session/set_model", { "sessionId" => session_id, "modelId" => model_id })
       end
+      @session_id = session_id
+    end
+
+    # One turn in the open session: prompt and stream until the turn ends.
+    # The session keeps the conversation, so a later turn continues it.
+    #
+    # @param prompt [String]
+    # @return [String] the turn's stopReason ("end_turn" on success)
+    # @raise [ProtocolError] no session is open, or the conversation broke
+    sig { params(prompt: String).returns(String) }
+    def turn(prompt:)
+      raise ProtocolError, "session/prompt before session/new: no open session" unless @session_id
+
       response = request("session/prompt", {
-        "sessionId" => session_id,
+        "sessionId" => @session_id,
         "prompt" => [{ "type" => "text", "text" => prompt }],
       })
       response["stopReason"].to_s

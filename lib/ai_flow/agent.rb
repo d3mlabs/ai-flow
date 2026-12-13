@@ -73,21 +73,88 @@ module AiFlow
     # The agent CLI's own failure, as it tells it: one `Error: <Class>:
     # <message>` line on the message channel, then a turn closed as if
     # complete (ai-flow#219: `Error: RetriableError: [unavailable] PING
-    # timed out` after the backend connection dropped). Matched on the
-    # turn's last line only — the failure ends the turn — so an agent
-    # that quotes such a line in the middle of an answer is not misread.
-    CLI_ERROR_LINE = T.let(/\AError: [A-Z]\w*Error: .+\z/, Regexp)
+    # timed out` after the backend connection dropped). Read off a turn's
+    # last line only — the failure ends the turn — so an agent that quotes
+    # such a line in the middle of an answer is not misread.
+    class CliError < T::Struct
+      extend T::Sig
+
+      const :name, String
+      const :message, String
+
+      LINE = T.let(/\AError: (?<name>[A-Z]\w*Error): (?<message>.+)\z/, Regexp)
+
+      # The CLI's word for a failure of its own channel to the backend —
+      # the connection dropped, a ping timed out, a stream was cancelled —
+      # as opposed to one about the request (auth, quota, a bad model).
+      RETRIABLE = "RetriableError"
+
+      class << self
+        extend T::Sig
+
+        # @param text [String] a turn's whole message text
+        # @return [CliError, nil] the failure the turn ended on, if any
+        sig { params(text: String).returns(T.nilable(CliError)) }
+        def ending(text)
+          match = LINE.match(text.strip.lines.last.to_s.strip)
+          return nil unless match
+
+          new(name: T.must(match[:name]), message: T.must(match[:message]))
+        end
+      end
+
+      # @return [Boolean] whether the CLI itself calls this failure retriable
+      sig { returns(T::Boolean) }
+      def retriable?
+        name == RETRIABLE
+      end
+
+      # @return [String] the line as the CLI printed it
+      sig { returns(String) }
+      def to_s
+        "Error: #{name}: #{message}"
+      end
+    end
+
+    # The waits before each resume of a turn the CLI ended on a retriable
+    # error — the CLI's process and session outlive the error, so the turn
+    # is prompted again in-session rather than the launch failed (#225).
+    # One entry per resume a launch may make; the next failure past the
+    # last is the launch's.
+    RESUME_BACKOFF_SECONDS = T.let([5, 20].freeze, T::Array[Integer])
+
+    # What separates one turn's text from the next in a launch's final
+    # text, where a launch took more than one.
+    TURN_SEPARATOR = "\n\n"
+
+    # The CLI error lines this agent's launches resumed from, in order —
+    # one per resume. Feeds the ResultWriter footer's count, so a flaky
+    # host is seen per run.
+    #
+    # @return [Array<String>]
+    sig { returns(T::Array[String]) }
+    attr_reader :transport_resumes
 
     # @param executor [AiFlow::Executor]
     # @param path [String] the PATH a bare agent-CLI name resolves through
     #   (the dispatcher's own, by default) — see #binary
-    sig { params(executor: Executor, path: String).void }
-    def initialize(executor: Executor.new, path: ENV.fetch("PATH", ""))
+    # @param sleeper [#call] what waits `seconds` before a resume —
+    #   Kernel#sleep, injectable for tests
+    sig do
+      params(
+        executor: Executor,
+        path: String,
+        sleeper: T.proc.params(seconds: Integer).void,
+      ).void
+    end
+    def initialize(executor: Executor.new, path: ENV.fetch("PATH", ""), sleeper: ->(seconds) { sleep(seconds) })
       @executor = executor
       @path = path
+      @sleeper = sleeper
       @models_used = T.let({}, T::Hash[Command, T::Array[ModelSelection]])
       @knowledge_applied = T.let([], T::Array[String])
       @wants = T.let([], T::Array[Denials::Want])
+      @transport_resumes = T.let([], T::Array[String])
       @mcp_policy_applied = T.let([], T::Array[String])
       # The log line last printed per toolCallId — the enriched-title and
       # outcome lines key on it (see render_update).
@@ -168,6 +235,7 @@ module AiFlow
         )
         begin
           stop_reason = client.run(prompt: prompt, cwd: workdir, model: handle)
+          stop_reason = resume_transport_errors(word, client, chunks, stop_reason)
         rescue AcpClient::ProtocolError => e
           # Captured, not raised: the transport must still close down and
           # surface its stderr before the failure story is told.
@@ -207,8 +275,8 @@ module AiFlow
       end
       # The CLI reports its own failure as prose and still closes the turn
       # normally, so the stop reason does not see it — the text does.
-      cli_error = final_text.strip.lines.last.to_s.strip
-      raise Error, "agent run failed: the agent CLI reported an error — #{cli_error}" if CLI_ERROR_LINE.match?(cli_error)
+      cli_error = CliError.ending(final_text)
+      raise Error, "agent run failed: the agent CLI reported an error — #{cli_error}" if cli_error
       # A pass permitted to change the checkout that never reached for a
       # tool changed nothing: the turn was an answer where work was asked —
       # a plan or quota refusal, an auth error told as prose, a question
@@ -242,6 +310,64 @@ module AiFlow
     end
 
     private
+
+    # Resume a turn the CLI ended on a retriable error, up to the budget
+    # RESUME_BACKOFF_SECONDS sets: the turn closed normally, so the stop
+    # reason is end_turn and the text ends on the CLI's line; the session
+    # still holds the conversation and the checkout holds the edits, so a
+    # fresh prompt into the same session picks the work up where the
+    # transport dropped it. Any other ending — a completed turn, another
+    # stop reason, a failure the CLI does not call retriable, or the
+    # failure past the last resume — is handed back for #launch to judge.
+    #
+    # @param word [String] the command word, for the log line
+    # @param client [AiFlow::AcpClient] the open session
+    # @param chunks [Array<String>] the launch's message-text accumulator;
+    #   a turn's text is what it appended
+    # @param stop_reason [String] the first turn's stopReason
+    # @return [String] the last turn's stopReason
+    # @raise [AcpClient::ProtocolError] a resumed turn broke the protocol
+    sig do
+      params(
+        word: String,
+        client: AcpClient,
+        chunks: T::Array[String],
+        stop_reason: String,
+      ).returns(String)
+    end
+    def resume_transport_errors(word, client, chunks, stop_reason)
+      turn_start = 0
+      RESUME_BACKOFF_SECONDS.each_with_index do |seconds, index|
+        break unless stop_reason == "end_turn"
+
+        failure = CliError.ending(chunks.drop(turn_start).join)
+        break unless failure&.retriable?
+
+        $stdout.puts "[/#{word}] transport error (#{failure}) — resuming the turn in-session " \
+                     "(#{index + 1} of #{RESUME_BACKOFF_SECONDS.length}) in #{seconds}s"
+        @transport_resumes << failure.to_s
+        @sleeper.call(seconds)
+        # Turns are paragraphs of the final text: the error line stays
+        # where it fell, and the resumed turn's text does not run into it.
+        chunks << TURN_SEPARATOR
+        turn_start = chunks.length
+        stop_reason = client.turn(prompt: resume_prompt(failure))
+      end
+      stop_reason
+    end
+
+    # @param failure [CliError] the line the previous turn ended on
+    # @return [String] the prompt that resumes the work
+    sig { params(failure: CliError).returns(String) }
+    def resume_prompt(failure)
+      <<~PROMPT
+        Your previous turn ended on the agent CLI's own transport error, not on a decision of yours:
+
+        #{failure}
+
+        The workspace is as you left it. Continue the task from where you stopped; do not start over or redo work that is already on disk.
+      PROMPT
+    end
 
     # MCP policy for the pass (issue #11): enumerate the servers the CLI
     # sees from the workdir (the project's .cursor/mcp.json merged with
