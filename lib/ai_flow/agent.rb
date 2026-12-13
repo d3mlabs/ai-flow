@@ -116,12 +116,12 @@ module AiFlow
       end
     end
 
-    # The waits before each resume of a turn the CLI ended on a retriable
+    # The wait before each resume of a turn the CLI ended on a retriable
     # error — the CLI's process and session outlive the error, so the turn
     # is prompted again in-session rather than the launch failed (#225).
-    # One entry per resume a launch may make; the next failure past the
-    # last is the launch's.
-    RESUME_BACKOFF_SECONDS = T.let([5, 20].freeze, T::Array[Integer])
+    # A launch resumes as many times as the turn ends that way; the
+    # workflow job's timeout-minutes is the bound (#227).
+    RESUME_BACKOFF_SECONDS = 20
 
     # What separates one turn's text from the next in a launch's final
     # text, where a launch took more than one.
@@ -311,14 +311,14 @@ module AiFlow
 
     private
 
-    # Resume a turn the CLI ended on a retriable error, up to the budget
-    # RESUME_BACKOFF_SECONDS sets: the turn closed normally, so the stop
-    # reason is end_turn and the text ends on the CLI's line; the session
-    # still holds the conversation and the checkout holds the edits, so a
-    # fresh prompt into the same session picks the work up where the
-    # transport dropped it. Any other ending — a completed turn, another
-    # stop reason, a failure the CLI does not call retriable, or the
-    # failure past the last resume — is handed back for #launch to judge.
+    # Resume a turn the CLI ended on a retriable error, for as long as it
+    # keeps ending that way: the turn closed normally, so the stop reason
+    # is end_turn and the text ends on the CLI's line; the session still
+    # holds the conversation and the checkout holds the edits, so a fresh
+    # prompt into the same session picks the work up where the transport
+    # dropped it. Any other ending — a completed turn, another stop
+    # reason, a failure the CLI does not call retriable — is handed back
+    # for #launch to judge.
     #
     # @param word [String] the command word, for the log line
     # @param client [AiFlow::AcpClient] the open session
@@ -337,16 +337,14 @@ module AiFlow
     end
     def resume_transport_errors(word, client, chunks, stop_reason)
       turn_start = 0
-      RESUME_BACKOFF_SECONDS.each_with_index do |seconds, index|
-        break unless stop_reason == "end_turn"
-
+      while stop_reason == "end_turn"
         failure = CliError.ending(chunks.drop(turn_start).join)
         break unless failure&.retriable?
 
-        $stdout.puts "[/#{word}] transport error (#{failure}) — resuming the turn in-session " \
-                     "(#{index + 1} of #{RESUME_BACKOFF_SECONDS.length}) in #{seconds}s"
         @transport_resumes << failure.to_s
-        @sleeper.call(seconds)
+        $stdout.puts "[/#{word}] transport error (#{failure}) — resuming the turn in-session " \
+                     "(resume #{@transport_resumes.length}) in #{RESUME_BACKOFF_SECONDS}s"
+        @sleeper.call(RESUME_BACKOFF_SECONDS)
         # Turns are paragraphs of the final text: the error line stays
         # where it fell, and the resumed turn's text does not run into it.
         chunks << TURN_SEPARATOR
