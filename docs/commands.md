@@ -120,7 +120,7 @@ artifact.
 | Invocation | What runs |
 |---|---|
 | `/split --dry` | One agent pass proposes the full subtask set from the plan's implementation table and its Rollout section, then a guarded PATCH stages it as a fenced-yaml `## Subtasks` section in the plan body — human-editable escrow. Nothing is created. The panel lists each entry with its 0-based index (the `depends_on` key), its edges (`→ after [0], [2]`), and for an `existing:` ref what `--apply` will do: `will adopt … (parentless)` — a reparent — `will link … (owned by owner/repo#n)`, `kept … (already a sub-issue of this plan)`, or `will adopt? … (parent unreadable)` when the App cannot see the child's repo. An act the Rollout names that the pass did not stage is listed under *Named in Rollout, not staged*. |
-| `/split --apply` | **No agent call.** Parses the `## Subtasks` section as it exists at apply time and reconciles sub-issues against it: creates, adopts, keeps, closes stale; records each `depends_on` as a native *blocked by* edge; assigns each `manual:` entry to the plan's champion; then deletes the section. Human edits between the phases are honored as intent. Re-running is idempotent. |
+| `/split --apply` | **No agent call.** Parses the `## Subtasks` section as it exists at apply time and reconciles sub-issues against it: creates, adopts, keeps, closes stale; records each `depends_on` as a native *blocked by* edge; assigns each `manual:` entry to the plan's champion; then deletes the section. Human edits between the phases are honored as intent. Re-running is idempotent. The panel lists each sub-issue by disposition and ends with `edges: N recorded, M already present, K refused` — a warning when the spec declares dependencies and none landed. |
 | `/split` (bare) | Both phases in one run. |
 | `/split <instruction>` | The instruction feeds the propose phase (with `--dry` or bare). |
 
@@ -144,7 +144,11 @@ Dependencies are GitHub's native issue dependencies: at apply, each
 (rendered on the issue, searchable with `is:blocked`). An edge GitHub
 refuses — the blocking issue is not readable by the App, or lives under
 another owner — is a panel warning: the dependent exists, `/build --split`
-just will not wait on that blocker.
+just will not wait on that blocker. The panel ends with the tally,
+`edges: N recorded, M already present, K refused`. When the spec declares
+at least one `depends_on` and nothing was recorded or already present, that
+last line is a warning instead: `/build --split` orders waves from these
+edges, so a plan without them would dispatch every sub-issue in one wave.
 
 ### Acts the Rollout names
 
