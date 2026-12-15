@@ -119,7 +119,7 @@ artifact.
 
 | Invocation | What runs |
 |---|---|
-| `/split --dry` | One agent pass proposes the full subtask set, then a guarded PATCH stages it as a fenced-yaml `## Subtasks` section in the plan body — human-editable escrow. Nothing is created. The panel lists each entry with its 0-based index (the `depends_on` key), its edges (`→ after [0], [2]`), and for an `existing:` ref what `--apply` will do: `will adopt … (parentless)` — a reparent — `will link … (owned by owner/repo#n)`, `kept … (already a sub-issue of this plan)`, or `will adopt? … (parent unreadable)` when the App cannot see the child's repo. |
+| `/split --dry` | One agent pass proposes the full subtask set from the plan's implementation table and its Rollout section, then a guarded PATCH stages it as a fenced-yaml `## Subtasks` section in the plan body — human-editable escrow. Nothing is created. The panel lists each entry with its 0-based index (the `depends_on` key), its edges (`→ after [0], [2]`), and for an `existing:` ref what `--apply` will do: `will adopt … (parentless)` — a reparent — `will link … (owned by owner/repo#n)`, `kept … (already a sub-issue of this plan)`, or `will adopt? … (parent unreadable)` when the App cannot see the child's repo. An act the Rollout names that the pass did not stage is listed under *Named in Rollout, not staged*. |
 | `/split --apply` | **No agent call.** Parses the `## Subtasks` section as it exists at apply time and reconciles sub-issues against it: creates, adopts, keeps, closes stale; records each `depends_on` as a native *blocked by* edge; assigns each `manual:` entry to the plan's champion; then deletes the section. Human edits between the phases are honored as intent. Re-running is idempotent. |
 | `/split` (bare) | Both phases in one run. |
 | `/split <instruction>` | The instruction feeds the propose phase (with `--dry` or bare). |
@@ -145,6 +145,26 @@ Dependencies are GitHub's native issue dependencies: at apply, each
 refuses — the blocking issue is not readable by the App, or lives under
 another owner — is a panel warning: the dependent exists, `/build --split`
 just will not wait on that blocker.
+
+### Acts the Rollout names
+
+The propose pass reads the Tech design's Rollout section as well as the
+implementation table. An act the Rollout names that no table row covers —
+a release gate, an "every host upgraded" check, a repository setting, an
+adopter's switch that ships as a release — is staged like any other
+subtask: `manual: true` when a human does it, its `depends_on` inferred
+from the Rollout's Order paragraph.
+
+An act the pass cannot stage — another plan's step, one too vague to title
+— is listed on the panel with the agent's one-line reason, so the gap is
+visible before `--apply`:
+
+> ⚠️ Named in Rollout, not staged — add each to the `## Subtasks` section before `/split --apply`, or leave it out knowingly:
+> - plans#67's grants — another plan's step; the cleanup's wait on it is not recorded
+
+Bare `/split` carries the same list on its apply panel; the section is
+gone by then, so the remedy reads *file each by hand as a sub-issue of
+this plan*. `--apply` alone has no proposal and lists nothing.
 
 ### The `## Subtasks` section (v1)
 
@@ -194,8 +214,8 @@ just will not wait on that blocker.
   row, and `/build --split` holds any sub-issue a human holds until they
   close it. Agent steps stay unassigned. An entry whose issue already has
   an assignee is left to them. The agent sets `manual:` when the plan
-  describes the step as a human action; the human can add or drop it in
-  the staged yaml. `--dry` labels such entries
+  describes the step as a human action, in the implementation table or in
+  the Rollout; the human can add or drop it in the staged yaml. `--dry` labels such entries
   `— manual (a human step; /build --split will not dispatch it)`; the
   apply panel says `— manual, assigned to @champion`.
 - The HTML comment carries the format version.
