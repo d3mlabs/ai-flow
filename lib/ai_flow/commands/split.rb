@@ -10,7 +10,11 @@ module AiFlow
     # deterministic parse of the frozen artifact.
     #
     # `--dry` runs the agent once and stages the proposal as a fenced-yaml
-    # `## Subtasks` section in the plan body (human-editable escrow).
+    # `## Subtasks` section in the plan body (human-editable escrow). The
+    # pass reads the plan's Rollout section as well as its implementation
+    # table: an act the Rollout names that no row carries is staged too
+    # (`manual: true` for a human's), or named on the panel as left out
+    # (ai-flow#233).
     # `--apply` never calls the agent: it parses the section as it exists at
     # apply time and reconciles sub-issues against it — create missing
     # (routed per subtask to its repo), adopt or reference `existing:`
@@ -131,8 +135,19 @@ module AiFlow
         end
       end
 
+      # What the propose pass yields: the entries to stage, plus the acts
+      # the agent found in the plan's Rollout and did not stage — another
+      # plan's step, one too vague to title. Those are panel lines, never
+      # spec: the author sees the gap before --apply (ai-flow#233).
+      class Proposal < T::Struct
+        const :entries, T::Array[SubtasksSection::Entry]
+        const :unstaged, T::Array[String]
+      end
+
       # Per-entry-index possible-match suggestion lines.
       Matches = T.type_alias { T::Hash[Integer, T::Array[String]] }
+
+      UNSTAGED_HEADER = "⚠️ Named in Rollout, not staged"
 
       REPOSITORY_ID_QUERY = <<~GRAPHQL
         query($owner: String!, $name: String!) {
@@ -199,14 +214,14 @@ module AiFlow
           if apply_flag
             apply_summary(apply(parent, SubtasksSection.parse_spec(parent.body), existing))
           elsif dry
-            entries, matches = propose(parent, existing, segment)
-            stage_spec(parent, entries, matches)
-            dry_summary(entries, matches, existing)
+            proposal, matches = propose(parent, existing, segment)
+            stage_spec(parent, proposal.entries, matches)
+            dry_summary(proposal, matches, existing)
           else
-            entries, matches = propose(parent, existing, segment)
-            stage_spec(parent, entries, matches)
+            proposal, matches = propose(parent, existing, segment)
+            stage_spec(parent, proposal.entries, matches)
             staged = @github.issue(@context.owner_repo, @context.number)
-            apply_summary(apply(staged, entries, existing))
+            apply_summary(apply(staged, proposal.entries, existing), unstaged: proposal.unstaged)
           end
 
         @result_writer.write(@context, [[segment, result]])
@@ -216,17 +231,17 @@ module AiFlow
 
       # ---- Propose phase (the only agent call) ----
 
-      # @return [Array(Array<SubtasksSection::Entry>, Hash)] normalized
-      #   entries and per-index possible-match suggestion lines
+      # @return [Array(Proposal, Hash)] the proposal (entries normalized)
+      #   and per-index possible-match suggestion lines
       sig do
         params(parent: GitHub::Issue, existing: T::Array[GitHub::Issue], segment: CommentParser::Segment)
-          .returns([T::Array[SubtasksSection::Entry], Matches])
+          .returns([Proposal, Matches])
       end
       def propose(parent, existing, segment)
         menu = repo_menu(parent)
         pool = discovery_pool(menu, parent, existing)
         prompt = propose_prompt(parent, existing, segment, menu, pool)
-        entries = begin
+        proposal = begin
           parse_proposal(launch_proposal(prompt))
         rescue SubtasksSection::Error => refusal
           # The schema's refusals (a title past the PR cap, a malformed
@@ -236,7 +251,7 @@ module AiFlow
           # bounded, not a loop.
           parse_proposal(launch_proposal(repair_prompt(prompt, refusal)))
         end
-        [entries, possible_matches(entries, pool)]
+        [proposal, possible_matches(proposal.entries, pool)]
       end
 
       # @return [String] the agent's raw output for a propose prompt
@@ -290,8 +305,10 @@ module AiFlow
 
           Propose the FULL desired set of subtasks (not a delta): well-isolated, independently buildable where possible. Do NOT write subtask bodies — the parent plan is the spec, and sub-issues are thin tracking shards of it, so each title must be self-explanatory about its scope and at most #{GitHub::Title::LIMIT} characters (it becomes the PR title). Route each subtask to the repository its work lands in ("repo"). When a subtask depends on another, reference it by its 0-based index in your list. Reuse the exact title of any existing sub-issue that should stay — titles are the reconciliation key. If integration work across subtasks is needed, include a final integration subtask depending on the others. A step the plan describes as a human action rather than code — a repository ruleset or setting, a permission grant, an App installation, a secret — is still a subtask (dependents wait on it) but carries "manual": true: it is assigned to the plan's champion, no agent is dispatched at it; the human does it and closes the issue.
 
-          OUTPUT FORMAT — exactly one JSON array, no other text ("depends_on", "existing" and "manual" are optional):
-          [{"title": "…", "repo": "owner/repo", "depends_on": [0, 2], "existing": "owner/repo#12", "manual": false}, …]
+          The plan's Rollout section (under Tech design) names acts its implementation table may not carry as rows — a release gate, an "every host upgraded" or "every adopter done" check, a repository setting, an adopter's switch that ships as a release. Read it after the table, its Order paragraph in particular. Every act it names that no table row covers is a subtask too: stage it, "manual": true when a human does it, with "depends_on" inferred from the Order paragraph — what the Order says comes before it — and the entries the Order says wait on it depending on it. An act you cannot stage — another plan's step, one too vague to title — goes in "unstaged" as one line naming it and why, so the author sees the gap before --apply. "unstaged" is [] when the Rollout names nothing the table lacks.
+
+          OUTPUT FORMAT — exactly one JSON object, no other text ("depends_on", "existing" and "manual" are optional):
+          {"subtasks": [{"title": "…", "repo": "owner/repo", "depends_on": [0, 2], "existing": "owner/repo#12", "manual": false}, …], "unstaged": ["…"]}
         PROMPT
       end
 
@@ -389,19 +406,31 @@ module AiFlow
         ).uniq
       end
 
-      # @return [Array<SubtasksSection::Entry>] entries normalized through
-      #   the section schema (same shape a hand-edited spec parses to), repo
-      #   defaulted to the parent's
-      sig { params(output: String).returns(T::Array[SubtasksSection::Entry]) }
+      # The output is the `{"subtasks": […], "unstaged": […]}` object; a
+      # bare array is read as a proposal that left nothing out, since the
+      # entries are the one part the spec is made of.
+      #
+      # @return [Proposal] entries normalized through the section schema
+      #   (same shape a hand-edited spec parses to), repo defaulted to the
+      #   parent's, plus the Rollout acts the agent named and did not stage
+      sig { params(output: String).returns(Proposal) }
       def parse_proposal(output)
-        json = output[/\[.*\]/m]
+        json = output[/[\[{].*[\]}]/m]
         raise Agent::Error, "the agent returned no subtask JSON:\n#{output}" unless json
 
-        JSON.parse(json).map do |raw|
+        parsed = JSON.parse(json)
+        raw_entries, unstaged = parsed.is_a?(Hash) ? [parsed["subtasks"], parsed.fetch("unstaged", [])] : [parsed, []]
+        unless raw_entries.is_a?(Array) && unstaged.is_a?(Array) && unstaged.all?(String)
+          raise Agent::Error,
+            "the agent's proposal is not {\"subtasks\": [...], \"unstaged\": [...]}:\n#{output}"
+        end
+
+        entries = raw_entries.map do |raw|
           entry = SubtasksSection.validate_entry(raw)
           entry.repo = @context.owner_repo if entry.repo.empty?
           entry
         end
+        Proposal.new(entries: entries, unstaged: unstaged)
       end
 
       # Deterministic second discovery pass: title-similarity suggestions the
@@ -694,9 +723,12 @@ module AiFlow
 
       # ---- Result panels ----
 
+      # @param unstaged [Array<String>] the Rollout acts the propose pass
+      #   left out — bare /split's, since --apply alone has no proposal;
+      #   the section is gone by now, so the remedy is by hand
       # @return [String]
-      sig { params(report: Report).returns(String) }
-      def apply_summary(report)
+      sig { params(report: Report, unstaged: T::Array[String]).returns(String) }
+      def apply_summary(report, unstaged: [])
         sections = [
           ["created", report.created], ["adopted", report.adopted],
           ["referenced", report.referenced], ["kept", report.kept]
@@ -711,7 +743,22 @@ module AiFlow
         end
         report.closed.each { |issue| lines << "- closed #{issue.repo}##{issue.number} #{issue.title} (stale)" }
         report.warnings.each { |warning| lines << "\n⚠️ #{warning}" }
+        lines.concat(unstaged_lines(unstaged, "file each by hand as a sub-issue of this plan"))
         lines.join("\n")
+      end
+
+      # The acts the agent found in the Rollout and did not stage, with the
+      # phase's remedy (ai-flow#233). Leaving one out stays the author's
+      # call — the panel only makes it a call made knowingly.
+      #
+      # @param unstaged [Array<String>] one line per act, the agent's words
+      # @param remedy [String] how this phase's author closes the gap
+      # @return [Array<String>] panel lines; none when nothing was left out
+      sig { params(unstaged: T::Array[String], remedy: String).returns(T::Array[String]) }
+      def unstaged_lines(unstaged, remedy)
+        return [] if unstaged.empty?
+
+        ["\n#{UNSTAGED_HEADER} — #{remedy}, or leave it out knowingly:"] + unstaged.map { |act| "- #{act}" }
       end
 
       # What the panel says about a manual entry: who holds it now. The
@@ -733,13 +780,15 @@ module AiFlow
       # 0-based index (the `depends_on` key in the spec), its dependency
       # edges, and for an `existing:` ref the disposition apply will reach
       # — adopt (a reparent), link, or keep — in apply_summary's own words.
+      # The Rollout acts left out close the panel: they are the one thing
+      # --apply will not do that the author may have expected.
       #
       # @return [String]
       sig do
-        params(entries: T::Array[SubtasksSection::Entry], matches: Matches, existing: T::Array[GitHub::Issue])
-          .returns(String)
+        params(proposal: Proposal, matches: Matches, existing: T::Array[GitHub::Issue]).returns(String)
       end
-      def dry_summary(entries, matches, existing)
+      def dry_summary(proposal, matches, existing)
+        entries = proposal.entries
         lines = ["📋 **/split --dry** — staged #{entries.size} subtasks in the `#{SubtasksSection::HEADER}` section"]
         entries.each_with_index do |entry, index|
           line = "- [#{index}] #{entry.repo} — #{entry.title}"
@@ -751,6 +800,7 @@ module AiFlow
         unless matches.empty?
           lines << "\n#{matches.values.sum(&:size)} possible existing match(es) annotated in the section — promote them into `existing:` or delete the comments."
         end
+        lines.concat(unstaged_lines(proposal.unstaged, "add each to the `#{SubtasksSection::HEADER}` section before `/split --apply`"))
         lines << "\nReview and edit the section, then comment `/split --apply`."
         lines.join("\n")
       end

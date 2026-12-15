@@ -54,7 +54,11 @@ stateDiagram-v2
    editable `## Subtasks` yaml section in the plan body — title-only
    entries (the plan is the spec; sub-issues are thin tracking shards of
    it) with routing per-subtask (`repo:`), dependency indices, `existing:`
-   adoptions, and Ruby-suggested `# possible match:` comments. The human
+   adoptions, and Ruby-suggested `# possible match:` comments. The
+   proposal is read from the implementation table and the Tech design's
+   Rollout section: an act the Rollout names that no row carries is staged
+   too (`manual: true` for a human's), or listed on the panel as *named in
+   Rollout, not staged*. The human
    reviews and edits the section like any other body content (it
    round-trips through `dev plan pull/push`). `/split --apply` executes
    exactly what the section says — no agent, no drift between what was

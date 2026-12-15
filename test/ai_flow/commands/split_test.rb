@@ -303,6 +303,131 @@ class AiFlow::Commands::SplitTest < Minitest::Test
     nil
   end
 
+  # ai-flow#233: a human act the Rollout wrote as prose — a release gate,
+  # an "every host upgraded" check — was staged only when the table also
+  # carried it as a row; plans#95's cleanup depended on four such acts and
+  # had edges to none. The Rollout-only gate is the fixture.
+  def rollout_plan_body
+    <<~BODY
+      # Parent plan
+
+      Target repos: #{REPO}
+
+      ## Team
+
+      Champion: jpduchesne
+
+      ## Implementation plan
+
+      | # | Step | Repo | Depends on |
+      |---|---|---|---|
+      | 1 | The feature | #{REPO} | — |
+      | 2 | The cleanup: drop the old-shape reader | #{REPO} | 1 |
+
+      ## Tech design
+
+      ### Rollout
+
+      **Order.** The feature ships, then a release moves `v1`. The cleanup lands only once every host runs that release, and after plans#67's grants are done.
+    BODY
+  end
+
+  ROLLOUT_PROPOSAL = <<~JSON
+    {"subtasks": [
+      {"title": "The feature"},
+      {"title": "Release, moving v1", "manual": true, "depends_on": [0]},
+      {"title": "Gate: every host runs the release", "manual": true, "depends_on": [1]},
+      {"title": "The cleanup: drop the old-shape reader", "depends_on": [2]}
+    ], "unstaged": ["plans#67's grants — another plan's step; the cleanup's wait on it is not recorded"]}
+  JSON
+
+  test "/split --dry reads the Rollout: a gate no table row carries is staged manual: true with its Order edge, and an act left out is named in the panel (ai-flow#233)" do
+    Given "a plan whose Rollout names a release and a host gate the table lacks, and an agent that stages both and leaves another plan's step out"
+    github = FakeGitHub.new
+    github.seed_issue(REPO, 7, title: "Parent", body: rollout_plan_body)
+    agent = FakeAgent.new([ROLLOUT_PROPOSAL])
+
+    When "staging"
+    run_split(github: github, agent: agent, comment: "/split --dry")
+
+    Then "the prompt carries the Rollout instruction and the object output shape; the gate is staged manual with its edge; the panel names the act left out and the remedy; nothing was created"
+    prompt = agent.prompts.fetch(0)
+    prompt.include?("Rollout section")
+    prompt.include?("\"unstaged\"")
+    body = github.issue(REPO, 7).body
+    body.include?("- title: \"Release, moving v1\"\n  repo: #{REPO}\n  manual: true\n  depends_on: [0]\n")
+    body.include?("- title: \"Gate: every host runs the release\"\n  repo: #{REPO}\n  manual: true\n  depends_on: [1]\n")
+    !T.must(AiFlow::SubtasksSection.section_text(body)).include?("plans#67")
+    panel = github.comment_edits.fetch(55)
+    panel.include?("staged 4 subtasks")
+    panel.include?("- [2] #{REPO} — Gate: every host runs the release — manual (a human step; /build --split will not dispatch it) → after [1]")
+    panel.include?("⚠️ Named in Rollout, not staged — add each to the `## Subtasks` section before `/split --apply`, or leave it out knowingly:\n" \
+                   "> - plans#67's grants — another plan's step; the cleanup's wait on it is not recorded")
+    panel.end_with?("Review and edit the section, then comment `/split --apply`.")
+    github.calls.none? { |kind, arg| kind == :graphql && arg.is_a?(Hash) && arg.key?(:title) }
+
+    Cleanup
+    nil
+  end
+
+  test "bare /split carries the acts named in Rollout, not staged, on the apply panel — the gap is not lost with the section (ai-flow#233)" do
+    Given "the same plan and proposal, applied in one run"
+    github = FakeGitHub.new
+    github.seed_issue(REPO, 7, title: "Parent", body: rollout_plan_body)
+    agent = FakeAgent.new([ROLLOUT_PROPOSAL])
+
+    When "splitting"
+    run_split(github: github, agent: agent)
+
+    Then "the gate is the champion's, the cleanup waits on it, and the apply panel names the act left out with a by-hand remedy"
+    github.issue(REPO, 103).title == "Gate: every host runs the release"
+    github.issue(REPO, 103).assignees == ["jpduchesne"]
+    github.blocked_by(REPO, 104).map(&:ref) == ["#{REPO}#103"]
+    panel = github.comment_edits.fetch(55)
+    panel.include?("created 4, adopted 0, referenced 0, kept 0, closed 0")
+    panel.include?("⚠️ Named in Rollout, not staged — file each by hand as a sub-issue of this plan, or leave it out knowingly:\n" \
+                   "> - plans#67's grants — another plan's step; the cleanup's wait on it is not recorded")
+
+    Cleanup
+    nil
+  end
+
+  test "a proposal whose Rollout leaves nothing out adds no Rollout block to the panel" do
+    Given "an object proposal with an empty unstaged list"
+    github = FakeGitHub.new
+    github.seed_issue(REPO, 7, title: "Parent", body: "# Parent plan\n\nTarget repos: #{REPO}\n")
+    agent = FakeAgent.new(['{"subtasks": [{"title": "Server API"}], "unstaged": []}'])
+
+    When "staging"
+    run_split(github: github, agent: agent, comment: "/split --dry")
+
+    Then "the entry is staged and the panel says nothing about the Rollout"
+    github.issue(REPO, 7).body.include?("- title: \"Server API\"\n")
+    !github.comment_edits.fetch(55).include?("Named in Rollout")
+
+    Cleanup
+    nil
+  end
+
+  test "a proposal object whose unstaged acts are not lines is the agent's error, named by the shape" do
+    Given "a plan and an agent answering an object with a number where an act's line goes"
+    github = FakeGitHub.new
+    github.seed_issue(REPO, 7, title: "Parent", body: "# Parent plan\n\nTarget repos: #{REPO}\n")
+    agent = FakeAgent.new(['{"subtasks": [{"title": "Server API"}], "unstaged": [1]}'])
+
+    When "staging"
+    error = assert_raises(AiFlow::Agent::Error) do
+      run_split(github: github, agent: agent, comment: "/split --dry")
+    end
+
+    Then "the error names the shape and nothing was staged"
+    error.message.include?("{\"subtasks\": [...], \"unstaged\": [...]}")
+    !github.issue(REPO, 7).body.include?(AiFlow::SubtasksSection::SPEC_MARKER)
+
+    Cleanup
+    nil
+  end
+
   test "/split --apply consumes a hand-edited spec without calling the agent" do
     Given "a staged spec whose repo line was hand-edited, with a stray key outside the interface"
     github = FakeGitHub.new
