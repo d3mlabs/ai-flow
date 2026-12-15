@@ -36,9 +36,13 @@ propose a retirement, a consolidation, or a glob-scoped sub-index split.
   the one subprocess boundary (auth injected per spawn).
   → .cursor/skills/architecture/dispatch-seams/
 - [architecture/workflows-wall] The App deliberately lacks the `workflows`
-  permission: agent-proposed workflow diffs never commit — they surface as
-  suggested patches, and workflow/caller changes are human-pushed.
-  → .cursor/skills/architecture/workflows-wall/
+ permission: agent-proposed workflow diffs never commit — they surface as
+ suggested patches, and workflow/caller changes are human-pushed.
+ → .cursor/skills/architecture/workflows-wall/
+- [architecture/panel-tallies-every-write] The result panel is a run's
+ only observability: every class of write a command owns is tallied there,
+ zero included, so "never attempted" cannot render as success.
+ → .cursor/skills/learnings/panel-tallies-every-write/
 
 ## org tier
 
