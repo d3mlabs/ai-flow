@@ -7,8 +7,8 @@ module AiFlow
     # `blocked_by` edges, topologically sort into waves, fan each wave out
     # as one /build per sub-issue, and ensure a final integration sub-issue
     # exists (created if the split didn't) built last. Progress is a live
-    # per-wave checklist edited in place in the command comment — one
-    # comment for the whole orchestration, one writer.
+    # checklist edited in place in the command comment — one comment for
+    # the whole orchestration, one writer.
     #
     # Three GitHub facts are the decomposition (ai-flow#200): the sub-issue
     # relationship, the `blocked_by` edge, and the assignee — a sub-issue a
@@ -52,38 +52,107 @@ module AiFlow
       # github-actions[bot], whose comments the workflow never dispatches.
       class NoAppError < Error; end
 
+      # The child /build posted on a sub-issue: the command comment the
+      # orchestrator reads the outcome off, and the child's Actions run
+      # once its dispatcher's panel has named it. Every node a child was
+      # posted for keeps its child, so the panel links both for the row's
+      # whole life.
+      class Child
+        extend T::Sig
+
+        sig { returns(String) }
+        attr_reader :repo
+
+        sig { returns(Integer) }
+        attr_reader :comment_id
+
+        sig { returns(String) }
+        attr_reader :comment_url
+
+        sig { returns(T.nilable(String)) }
+        attr_reader :run_url
+
+        # @param repo [String] the sub-issue's repo (the comment's)
+        # @param comment_id [Integer] the posted /build comment
+        # @param comment_url [String]
+        # @param run_url [String, nil] the child's Actions run, once known
+        sig { params(repo: String, comment_id: Integer, comment_url: String, run_url: T.nilable(String)).void }
+        def initialize(repo:, comment_id:, comment_url:, run_url: nil)
+          @repo = repo
+          @comment_id = comment_id
+          @comment_url = comment_url
+          @run_url = run_url
+        end
+
+        # @param run_url [String]
+        # @return [Child] the same child, with its run known
+        sig { params(run_url: String).returns(Child) }
+        def with_run(run_url)
+          Child.new(repo: @repo, comment_id: @comment_id, comment_url: @comment_url, run_url: run_url)
+        end
+      end
+
       # One sub-issue's orchestration state, rendered exhaustively by
-      # checklist_line. Absence from the progress map means "not built yet".
+      # checklist_lines. Absence from the progress map means "queued": the
+      # run will post it once its dependencies have built.
       module Progress
         extend T::Helpers
         include Kernel # is_a? for srb without the experimental requires_ancestor
         sealed!
 
+        # A node whose child was posted: the child is kept for the panel's
+        # links whatever the outcome.
+        module Dispatched
+          extend T::Sig
+          extend T::Helpers
+          include Progress
+          abstract!
+          sealed!
+
+          sig { abstract.returns(Child) }
+          def child; end
+        end
+
         # /build opened PRs for the sub-issue (one per changed target;
-        # multi-target sub-issues open several, plans#30). The PR objects
-        # (not just urls) are kept: dependents stack on their repo/head
-        # pairs.
+        # multi-target sub-issues open several). The PR objects (not just
+        # urls) are kept: dependents stack on their repo/head pairs.
         class Built
           extend T::Sig
-          include Progress
+          include Dispatched
 
           sig { returns(T::Array[GitHub::PullRequest]) }
           attr_reader :prs
 
+          sig { override.returns(Child) }
+          attr_reader :child
+
           # @param prs [Array<GitHub::PullRequest>] non-empty, primary first
-          sig { params(prs: T::Array[GitHub::PullRequest]).void }
-          def initialize(prs:)
+          # @param child [Child]
+          sig { params(prs: T::Array[GitHub::PullRequest], child: Child).void }
+          def initialize(prs:, child:)
             @prs = prs
+            @child = child
           end
         end
 
         # /build ran but the pass produced no code changes.
         class NoChanges
-          include Progress
+          extend T::Sig
+          include Dispatched
+
+          sig { override.returns(Child) }
+          attr_reader :child
+
+          # @param child [Child]
+          sig { params(child: Child).void }
+          def initialize(child:)
+            @child = child
+          end
         end
 
-        # The orchestrator cannot drive this node (external issue or
-        # intended-repo fallback) — never enters a wave.
+        # The orchestrator cannot drive this node (intended-repo fallback:
+        # the App is not installed where the work lands) — never enters a
+        # wave.
         class Skipped
           extend T::Sig
           include Progress
@@ -108,58 +177,36 @@ module AiFlow
           include Progress
         end
 
-        # /build found the repo's persistent workspace held by another run
-        # and did not start (Build::Outcome::Busy — ai-flow#116). Not done,
-        # not failed: a later `/build --split` drives it; dependents wait.
+        # /build found the repo's persistent workspace held by another
+        # process and did not start (Build::Outcome::Busy). The lock dies
+        # with its holder, so a held tree means a process is alive there
+        # unobserved: a human finds it, then re-runs. Dependents wait.
         class Deferred
           extend T::Sig
-          include Progress
+          include Dispatched
 
-          sig { returns(String) }
-          attr_reader :reason
+          sig { override.returns(Child) }
+          attr_reader :child
 
-          # @param reason [String] the hold, in the workspace's words
-          sig { params(reason: String).void }
-          def initialize(reason:)
-            @reason = reason
+          # @param child [Child]
+          sig { params(child: Child).void }
+          def initialize(child:)
+            @child = child
           end
         end
 
         # The child /build is posted and has not reported yet.
         class Running
           extend T::Sig
-          include Progress
+          include Dispatched
 
-          sig { returns(String) }
-          attr_reader :repo
+          sig { override.returns(Child) }
+          attr_reader :child
 
-          sig { returns(Integer) }
-          attr_reader :comment_id
-
-          sig { returns(String) }
-          attr_reader :comment_url
-
-          sig { returns(T.nilable(String)) }
-          attr_reader :run_url
-
-          # @param repo [String] the sub-issue's repo (the comment's)
-          # @param comment_id [Integer] the posted /build comment
-          # @param comment_url [String]
-          # @param run_url [String, nil] the child's Actions run, once its
-          #   dispatcher's panel named it (ai-flow#128)
-          sig { params(repo: String, comment_id: Integer, comment_url: String, run_url: T.nilable(String)).void }
-          def initialize(repo:, comment_id:, comment_url:, run_url: nil)
-            @repo = repo
-            @comment_id = comment_id
-            @comment_url = comment_url
-            @run_url = run_url
-          end
-
-          # @param run_url [String]
-          # @return [Running] the same child, with its run known
-          sig { params(run_url: String).returns(Running) }
-          def with_run(run_url)
-            Running.new(repo: @repo, comment_id: @comment_id, comment_url: @comment_url, run_url: run_url)
+          # @param child [Child]
+          sig { params(child: Child).void }
+          def initialize(child:)
+            @child = child
           end
         end
 
@@ -167,32 +214,32 @@ module AiFlow
         # dependents like any undrivable node; the rest of the plan goes on.
         class Failed
           extend T::Sig
-          include Progress
+          include Dispatched
 
-          sig { returns(String) }
-          attr_reader :comment_url
+          sig { override.returns(Child) }
+          attr_reader :child
 
-          # @param comment_url [String] the child's command comment, where
-          #   the failure reads
-          sig { params(comment_url: String).void }
-          def initialize(comment_url:)
-            @comment_url = comment_url
+          # @param child [Child]
+          sig { params(child: Child).void }
+          def initialize(child:)
+            @child = child
           end
         end
 
         # A dependency is skipped, manual, blocked, deferred, failed, or an
-        # open external issue.
+        # open external issue. Every such dependency is kept: the row
+        # points the reader at each one.
         class Blocked
           extend T::Sig
           include Progress
 
-          sig { returns(String) }
-          attr_reader :reason
+          sig { returns(T::Array[String]) }
+          attr_reader :blockers
 
-          # @param reason [String]
-          sig { params(reason: String).void }
-          def initialize(reason:)
-            @reason = reason
+          # @param blockers [Array<String>] "owner/repo#n" refs, dependency order
+          sig { params(blockers: T::Array[String]).void }
+          def initialize(blockers:)
+            @blockers = blockers
           end
         end
       end
@@ -259,18 +306,21 @@ module AiFlow
         raise GitHub::Error, "no open sub-issues — run /split first" if sub_issues.empty?
 
         sub_issues = ensure_integration_sub_issue(parent, sub_issues)
+        # The panel lists every node in dependency order, driven or not;
+        # the waves schedule the driven ones.
+        ordered = topological_waves(sub_issues, {}).flatten
         progress = undrivable_progress(sub_issues)
         waves = topological_waves(sub_issues, progress)
         @log.call("/build --split: #{waves.flatten.size} sub-issues in #{waves.size} waves")
-        publish_checklist(segment, waves, sub_issues, progress)
+        publish_checklist(segment, ordered, progress)
 
         waves.each_with_index do |wave, index|
           @log.call("::group::wave #{index + 1}/#{waves.size} — #{wave.size} children")
           wave.each do |issue|
             progress[ref_of(issue)] = blocked_by_run(issue, progress) || post_child(issue, progress)
           end
-          publish_checklist(segment, waves, sub_issues, progress)
-          await_wave(segment, wave, waves, sub_issues, progress)
+          publish_checklist(segment, ordered, progress)
+          await_wave(segment, wave, ordered, progress)
           @log.call("::endgroup::")
         end
       end
@@ -287,7 +337,7 @@ module AiFlow
       def post_child(issue, progress)
         comment = @github.post_issue_comment(issue.repo, issue.number, child_command(issue, progress))
         @log.call("#{ref_of(issue)} posted → #{comment.html_url}")
-        Progress::Running.new(repo: issue.repo, comment_id: comment.id, comment_url: comment.html_url)
+        Progress::Running.new(child: Child.new(repo: issue.repo, comment_id: comment.id, comment_url: comment.html_url))
       end
 
       # @param issue [GitHub::Issue]
@@ -311,12 +361,11 @@ module AiFlow
         params(
           segment: CommentParser::Segment,
           wave: T::Array[GitHub::Issue],
-          waves: T::Array[T::Array[GitHub::Issue]],
-          sub_issues: T::Array[GitHub::Issue],
+          ordered: T::Array[GitHub::Issue],
           progress: T::Hash[String, Progress],
         ).void
       end
-      def await_wave(segment, wave, waves, sub_issues, progress)
+      def await_wave(segment, wave, ordered, progress)
         loop do
           running = wave.select { |issue| progress[ref_of(issue)].is_a?(Progress::Running) }
           break if running.empty?
@@ -326,7 +375,11 @@ module AiFlow
             entry = T.cast(progress.fetch(ref_of(issue)), Progress::Running)
             progress[ref_of(issue)] = read_child(ref_of(issue), entry)
           end
-          publish_checklist(segment, waves, sub_issues, progress)
+          # A child that failed or found its tree held blocks downstream
+          # now, not when its dependents' wave comes up — and a node
+          # already blocked gains it as a second pointer.
+          propagate_blocked(ordered, ordered.map { |issue| ref_of(issue) }, progress)
+          publish_checklist(segment, ordered, progress)
         end
       end
 
@@ -340,43 +393,43 @@ module AiFlow
       # @return [Progress]
       sig { params(ref: String, entry: Progress::Running).returns(Progress) }
       def read_child(ref, entry)
-        body = @github.issue_comment(entry.repo, entry.comment_id).body
-        entry = note_run(ref, entry, ResultWriter.run_url_of(body))
+        body = @github.issue_comment(entry.child.repo, entry.child.comment_id).body
+        child = note_run(ref, entry.child, ResultWriter.run_url_of(body))
         trailer = Build::Outcome::Trailer.parse(body)
-        return entry unless trailer
+        return Progress::Running.new(child: child) unless trailer
 
-        outcome = outcome_of(trailer, entry)
+        outcome = outcome_of(trailer, child)
         @log.call("#{ref} #{describe(outcome)}")
         outcome
       end
 
       # @param ref [String]
-      # @param entry [Progress::Running]
+      # @param child [Child]
       # @param run_url [String, nil] what the child's panel names now
-      # @return [Progress::Running] the entry, with the run once known
-      sig { params(ref: String, entry: Progress::Running, run_url: T.nilable(String)).returns(Progress::Running) }
-      def note_run(ref, entry, run_url)
-        return entry if run_url.nil? || entry.run_url
+      # @return [Child] the child, with the run once known
+      sig { params(ref: String, child: Child, run_url: T.nilable(String)).returns(Child) }
+      def note_run(ref, child, run_url)
+        return child if run_url.nil? || child.run_url
 
         @log.call("#{ref} run: #{run_url}")
-        entry.with_run(run_url)
+        child.with_run(run_url)
       end
 
       # What a child's trailer resolves to — a reported node, never Running.
       Reported = T.type_alias { T.any(Progress::Built, Progress::NoChanges, Progress::Deferred, Progress::Failed) }
 
       # @param trailer [Build::Outcome::Trailer]
-      # @param entry [Progress::Running]
+      # @param child [Child]
       # @return [Reported] the node's progress, read off the trailer's kind
-      sig { params(trailer: Build::Outcome::Trailer, entry: Progress::Running).returns(Reported) }
-      def outcome_of(trailer, entry)
+      sig { params(trailer: Build::Outcome::Trailer, child: Child).returns(Reported) }
+      def outcome_of(trailer, child)
         case (kind = trailer.kind)
         when Build::Outcome::Trailer::Kind::PrOpened, Build::Outcome::Trailer::Kind::AlreadyOpen
-          Progress::Built.new(prs: trailer.pr_urls.map { |url| @github.pull_request(*GitHub.parse_pull_request_url(url)) })
-        when Build::Outcome::Trailer::Kind::NothingToBuild then Progress::NoChanges.new
-        when Build::Outcome::Trailer::Kind::Busy
-          Progress::Deferred.new(reason: "its persistent workspace was held by another run (#{entry.comment_url})")
-        when Build::Outcome::Trailer::Kind::Failed then Progress::Failed.new(comment_url: entry.comment_url)
+          prs = trailer.pr_urls.map { |url| @github.pull_request(*GitHub.parse_pull_request_url(url)) }
+          Progress::Built.new(prs: prs, child: child)
+        when Build::Outcome::Trailer::Kind::NothingToBuild then Progress::NoChanges.new(child: child)
+        when Build::Outcome::Trailer::Kind::Busy then Progress::Deferred.new(child: child)
+        when Build::Outcome::Trailer::Kind::Failed then Progress::Failed.new(child: child)
         else T.absurd(kind)
         end
       end
@@ -388,28 +441,26 @@ module AiFlow
         case outcome
         when Progress::Built then "built: #{outcome.prs.map(&:html_url).join(", ")}"
         when Progress::NoChanges then "no changes"
-        when Progress::Deferred then "deferred: #{outcome.reason}"
-        when Progress::Failed then "failed: #{outcome.comment_url}"
+        when Progress::Deferred then "deferred: its persistent workspace is held (#{outcome.child.comment_url})"
+        when Progress::Failed then "failed: #{outcome.child.comment_url}"
         else T.absurd(outcome)
         end
       end
 
       # Blockage that arose during this run — a dependency deferred by a
       # held workspace, or failed — which the pre-run pass
-      # (undrivable_progress) could not know. Same reason text as the
-      # pre-run blocking, so a reader sees one notion.
+      # (undrivable_progress) could not know.
       #
       # @param issue [GitHub::Issue]
       # @param progress [Hash{String => Progress}] ref => progress so far
       # @return [Progress::Blocked, nil]
       sig { params(issue: GitHub::Issue, progress: T::Hash[String, Progress]).returns(T.nilable(Progress::Blocked)) }
       def blocked_by_run(issue, progress)
-        blocker = dependencies_of(issue).find { |dep| undrivable?(progress[dep]) }
-        return nil unless blocker
+        blockers = dependencies_of(issue).select { |dep| undrivable?(progress[dep]) }
+        return nil if blockers.empty?
 
-        blocked = Progress::Blocked.new(reason: "blocked until #{blocker} is resolved")
-        @log.call("#{ref_of(issue)} #{blocked.reason}")
-        blocked
+        @log.call("#{ref_of(issue)} blocked by #{blockers.join(", ")}")
+        Progress::Blocked.new(blockers: blockers)
       end
 
       # The dependency PRs a stacked build cuts its branches from: every
@@ -463,7 +514,7 @@ module AiFlow
             progress[ref] = Progress::Manual.new
           elsif (intended = issue.body[/^Intended repo:\s*(.+)$/, 1])
             progress[ref] = Progress::Skipped.new(
-              reason: "fallback placeholder — the work lands in #{intended.strip}, " \
+              reason: "Fallback placeholder: the work lands in #{intended.strip}, " \
                       "where the ai-flow App is not installed",
             )
           end
@@ -473,11 +524,12 @@ module AiFlow
         progress
       end
 
-      # A dependent is blocked when any dependency is not driven (skipped,
-      # manual, blocked), or is an external issue (outside the sub-issue
-      # set) still open. A closed manual step is not in the open sub-issue
-      # set at all, so its dependents are free on the next run. Fixpoint
-      # loop, since blockage travels along dependency chains.
+      # A dependent is blocked by every dependency that is not driven
+      # (skipped, manual, blocked) and every external issue (outside the
+      # sub-issue set) still open. A closed manual step is not in the open
+      # sub-issue set at all, so its dependents are free on the next run.
+      # Fixpoint loop, since blockage travels along dependency chains and a
+      # node's blocker list grows as its dependencies get blocked.
       #
       # @return [void] mutates `progress` in place
       sig do
@@ -492,12 +544,13 @@ module AiFlow
           changed = T.let(false, T::Boolean)
           sub_issues.each do |issue|
             ref = ref_of(issue)
-            next if progress.key?(ref)
+            current = progress[ref]
+            next if current && !current.is_a?(Progress::Blocked)
 
-            blocker = dependencies_of(issue).find { |dep| blocking?(dep, refs, progress) }
-            next unless blocker
+            blockers = dependencies_of(issue).select { |dep| blocking?(dep, refs, progress) }
+            next if blockers.empty? || (current.is_a?(Progress::Blocked) && current.blockers == blockers)
 
-            progress[ref] = Progress::Blocked.new(reason: "blocked until #{blocker} is resolved")
+            progress[ref] = Progress::Blocked.new(blockers: blockers)
             changed = true
           end
           break unless changed
@@ -626,75 +679,130 @@ module AiFlow
       end
 
       # The live checklist: one in-place edit per wave posted and per poll.
-      # Nodes the run does not drive (skipped, manual, blocked) are listed
-      # under the waves with their reasons — visible, never silent.
+      # One flat list in dependency order, every node with its glyph —
+      # nodes the run does not drive included, with what they wait on.
       #
+      # @param ordered [Array<GitHub::Issue>] every open sub-issue, in
+      #   dependency order
       # @return [void]
       sig do
         params(
           segment: CommentParser::Segment,
-          waves: T::Array[T::Array[GitHub::Issue]],
-          sub_issues: T::Array[GitHub::Issue],
+          ordered: T::Array[GitHub::Issue],
           progress: T::Hash[String, Progress],
         ).void
       end
-      def publish_checklist(segment, waves, sub_issues, progress)
-        # Nodes the run marked mid-way (deferred, blocked on a deferral)
-        # stay on their wave line; this section is for the pre-run set.
-        scheduled = waves.flatten
-        undrivable = sub_issues.select { |issue| undrivable?(progress[ref_of(issue)]) && !scheduled.include?(issue) }
-        lines = [checklist_headline(waves, undrivable, progress)]
-        waves.each_with_index do |wave, index|
-          lines << "\nWave #{index + 1}:"
-          wave.each { |issue| lines << checklist_line(issue, progress[ref_of(issue)]) }
-        end
-        unless undrivable.empty?
-          lines << "\n⚠️ Not driven by this orchestration:"
-          undrivable.each { |issue| lines << checklist_line(issue, progress[ref_of(issue)]) }
-        end
+      def publish_checklist(segment, ordered, progress)
+        lines = [checklist_headline(ordered, progress), ""]
+        ordered.each { |issue| lines.concat(checklist_lines(issue, progress[ref_of(issue)])) }
         @result_writer.write(@context, [[segment, lines.join("\n")]])
         # The run page too — overwritten, so it shows the latest checklist
         # (the dispatcher's own summaries append; this one is a status).
         File.write(@summary_path, "#{lines.join("\n")}\n") if @summary_path
       end
 
+      # The glyph that opens a row: what this run did with the node.
+      GLYPHS = T.let(
+        {
+          Progress::Built => "🛠️",
+          Progress::NoChanges => "➖",
+          Progress::Running => "⏳",
+          Progress::Manual => "✋",
+          Progress::Skipped => "⚠️",
+          Progress::Deferred => "🔒",
+          Progress::Failed => "❌",
+          Progress::Blocked => "⛔",
+        }.freeze,
+        T::Hash[T::Class[Progress], String],
+      )
+      QUEUED_GLYPH = "🕒"
+
+      # The headline counts the nodes by what they ask of the reader:
+      # built (a PR to review, or nothing to do), processing (the run's),
+      # needs you (a human's: their step, a config gap, a held tree, a
+      # failure — named, since each is an action), blocked (downstream of
+      # one of those, or of an open external issue — follow the pointer).
+      #
       # @return [String]
-      sig do
-        params(
-          waves: T::Array[T::Array[GitHub::Issue]],
-          undrivable: T::Array[GitHub::Issue],
-          progress: T::Hash[String, Progress],
-        ).returns(String)
-      end
-      def checklist_headline(waves, undrivable, progress)
-        buildable = waves.flatten
-        done = buildable.all? { |issue| progress.key?(ref_of(issue)) && !progress[ref_of(issue)].is_a?(Progress::Running) }
-        suffix = undrivable.empty? ? "" : " (#{undrivable.size} not driven by this run)"
-        if done
-          "#{undrivable.empty? ? "✅" : "⚠️"} **/build --split** — built #{buildable.size} sub-issues " \
-            "in #{waves.size} waves#{suffix}"
-        else
-          "🔄 **/build --split** — building #{buildable.size} sub-issues in #{waves.size} waves#{suffix}"
-        end
+      sig { params(ordered: T::Array[GitHub::Issue], progress: T::Hash[String, Progress]).returns(String) }
+      def checklist_headline(ordered, progress)
+        entries = ordered.map { |issue| progress[ref_of(issue)] }
+        built = entries.count { |entry| entry.is_a?(Progress::Built) || entry.is_a?(Progress::NoChanges) }
+        processing = entries.count { |entry| entry.nil? || entry.is_a?(Progress::Running) }
+        needs_you = ordered.select { |issue| needs_human?(progress[ref_of(issue)]) }
+        blocked = entries.count { |entry| entry.is_a?(Progress::Blocked) }
+
+        counts = []
+        counts << "built #{built}" if built.positive?
+        counts << "processing #{processing}" if processing.positive?
+        counts << "needs you #{needs_you.size} (#{needs_you.map { |issue| "[#{ref_of(issue)}](#{issue.html_url})" }.join(", ")})" unless needs_you.empty?
+        counts << "blocked #{blocked}" if blocked.positive?
+
+        icon =
+          if processing.positive? then "🔄"
+          elsif needs_you.any? || blocked.positive? then "⚠️"
+          else "✅"
+          end
+        "#{icon} **/build --split** — #{ordered.size} sub-issues · #{counts.join(" · ")}"
       end
 
-      # @return [String]
-      sig { params(issue: GitHub::Issue, entry: T.nilable(Progress)).returns(String) }
-      def checklist_line(issue, entry)
-        status, suffix =
+      # @return [Boolean] whether the node is a human's to move: their own
+      #   step, a placeholder for an uninstalled App, a held workspace, a
+      #   failed child
+      sig { params(entry: T.nilable(Progress)).returns(T::Boolean) }
+      def needs_human?(entry)
+        entry.is_a?(Progress::Manual) || entry.is_a?(Progress::Skipped) ||
+          entry.is_a?(Progress::Deferred) || entry.is_a?(Progress::Failed)
+      end
+
+      # A node's row: `glyph – owner/repo#n`, then the child's links when
+      # one was posted; under it, one nested line per PR or blocker and a
+      # sentence where the state needs one. A bare `owner/repo#n` is
+      # written only where its GitHub unfurl (icon, title, state) is wanted
+      # — the issue, each PR, each blocker — and never two to a line;
+      # every other link is explicit, so no title repeats.
+      #
+      # @return [Array<String>] the row and its nested lines
+      sig { params(issue: GitHub::Issue, entry: T.nilable(Progress)).returns(T::Array[String]) }
+      def checklist_lines(issue, entry)
+        head = "- #{entry ? GLYPHS.fetch(entry.class) : QUEUED_GLYPH} – #{ref_of(issue)}"
+        head += " – #{child_links(entry.child)}" if entry.is_a?(Progress::Dispatched)
+        nested =
           case entry
-          when nil then ["[ ]", ""]
-          when Progress::NoChanges then ["[-]", " — no changes needed"]
-          when Progress::Built then ["[x]", " — #{entry.prs.map(&:html_url).join(", ")}"]
-          when Progress::Skipped then ["[!]", " — #{entry.reason}"]
-          when Progress::Manual then ["[ ]", " — manual: #{issue.assignees.map { |login| "@#{login}" }.join(", ")}'s step; close it when done"]
-          when Progress::Deferred then ["[ ]", " — deferred: #{entry.reason}; re-run `/build --split` when it is free"]
-          when Progress::Running then ["[ ]", " — running: #{entry.comment_url}#{entry.run_url && " (run: #{entry.run_url})"}"]
-          when Progress::Failed then ["[!]", " — failed: #{entry.comment_url}"]
-          when Progress::Blocked then ["[!]", " — #{entry.reason}"]
+          when nil, Progress::Running, Progress::Failed then []
+          when Progress::Built then entry.prs.map { |pr| "- #{pr.repo}##{pr.number}" }
+          when Progress::NoChanges then ["- No changes needed"]
+          when Progress::Skipped then ["- #{entry.reason}"]
+          when Progress::Deferred
+            ["- Workspace for #{issue.repo} is held by another process — find the holder on the runner box " \
+             "(see comment), then re-run `/build --split`"]
+          when Progress::Manual
+            ["- #{issue.assignees.map { |login| "@#{login}" }.join(", ")}'s step; close it when done",
+             *blocked_by_lines(blockers_of(issue).select(&:open?).map { |blocker| ref_of(blocker) })]
+          when Progress::Blocked then blocked_by_lines(entry.blockers)
           else T.absurd(entry)
           end
-        "- #{status} #{ref_of(issue)} #{issue.title}#{suffix}"
+        [head, *nested.map { |line| "  #{line}" }]
+      end
+
+      # @param child [Child]
+      # @return [String] the child's command comment and, once its
+      #   dispatcher named it, its Actions run
+      sig { params(child: Child).returns(String) }
+      def child_links(child)
+        links = ["[comment](#{child.comment_url})"]
+        links << "[workflow run](#{child.run_url})" if child.run_url
+        "⚙️ #{links.join(", ")}"
+      end
+
+      # @param refs [Array<String>] "owner/repo#n" refs
+      # @return [Array<String>] a `Blocked by:` line and one nested line per
+      #   ref; nothing when there are none
+      sig { params(refs: T::Array[String]).returns(T::Array[String]) }
+      def blocked_by_lines(refs)
+        return [] if refs.empty?
+
+        ["- Blocked by:", *refs.map { |ref| "  - #{ref}" }]
       end
     end
   end
