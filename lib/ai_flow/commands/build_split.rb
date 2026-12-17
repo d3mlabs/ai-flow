@@ -171,10 +171,23 @@ module AiFlow
         # the spec puts the champion there at apply; a human who assigns
         # themself an agent shard makes it theirs the same way): a ruleset,
         # a grant, an App install. Not failure, not an external owner — just
-        # not /build's to do. Never enters a wave; dependents wait until the
-        # human closes it.
+        # not /build's to do. Dependents wait until the human closes it.
+        # Known before the run (never enters a wave), or reported by a
+        # child whose issue a human took after the run read it — then the
+        # child is kept for the row's links.
         class Manual
+          extend T::Sig
           include Progress
+
+          sig { returns(T.nilable(Child)) }
+          attr_reader :child
+
+          # @param child [Child, nil] the child that found the hold, when
+          #   one was posted
+          sig { params(child: T.nilable(Child)).void }
+          def initialize(child: nil)
+            @child = child
+          end
         end
 
         # /build found the repo's persistent workspace held by another
@@ -416,7 +429,9 @@ module AiFlow
       end
 
       # What a child's trailer resolves to — a reported node, never Running.
-      Reported = T.type_alias { T.any(Progress::Built, Progress::NoChanges, Progress::Deferred, Progress::Failed) }
+      Reported = T.type_alias do
+        T.any(Progress::Built, Progress::NoChanges, Progress::Deferred, Progress::Failed, Progress::Manual)
+      end
 
       # @param trailer [Build::Outcome::Trailer]
       # @param child [Child]
@@ -430,6 +445,7 @@ module AiFlow
         when Build::Outcome::Trailer::Kind::NothingToBuild then Progress::NoChanges.new(child: child)
         when Build::Outcome::Trailer::Kind::Busy then Progress::Deferred.new(child: child)
         when Build::Outcome::Trailer::Kind::Failed then Progress::Failed.new(child: child)
+        when Build::Outcome::Trailer::Kind::Held then Progress::Manual.new(child: child)
         else T.absurd(kind)
         end
       end
@@ -443,6 +459,7 @@ module AiFlow
         when Progress::NoChanges then "no changes"
         when Progress::Deferred then "deferred: its persistent workspace is held (#{outcome.child.comment_url})"
         when Progress::Failed then "failed: #{outcome.child.comment_url}"
+        when Progress::Manual then "held by a human: #{T.must(outcome.child).comment_url}"
         else T.absurd(outcome)
         end
       end
@@ -765,8 +782,9 @@ module AiFlow
       # @return [Array<String>] the row and its nested lines
       sig { params(issue: GitHub::Issue, entry: T.nilable(Progress)).returns(T::Array[String]) }
       def checklist_lines(issue, entry)
+        child = child_of(entry)
         head = "- #{entry ? GLYPHS.fetch(entry.class) : QUEUED_GLYPH} – #{ref_of(issue)}"
-        head += " – #{child_links(entry.child)}" if entry.is_a?(Progress::Dispatched)
+        head += " – #{child_links(child)}" if child
         nested =
           case entry
           when nil, Progress::Running, Progress::Failed then []
@@ -777,12 +795,30 @@ module AiFlow
             ["- Workspace for #{issue.repo} is held by another process — find the holder on the runner box " \
              "(see comment), then re-run `/build --split`"]
           when Progress::Manual
-            ["- #{issue.assignees.map { |login| "@#{login}" }.join(", ")}'s step; close it when done",
+            ["- #{holders_of(issue)} step; close it when done",
              *blocked_by_lines(blockers_of(issue).select(&:open?).map { |blocker| ref_of(blocker) })]
           when Progress::Blocked then blocked_by_lines(entry.blockers)
           else T.absurd(entry)
           end
         [head, *nested.map { |line| "  #{line}" }]
+      end
+
+      # @return [Child, nil] the child posted for the node, when one was
+      sig { params(entry: T.nilable(Progress)).returns(T.nilable(Child)) }
+      def child_of(entry)
+        case entry
+        when Progress::Dispatched, Progress::Manual then entry.child
+        else nil
+        end
+      end
+
+      # @return [String] "@a, @b's" — or "A human's" when the issue was
+      #   unassigned as the run read it and a child found it held since
+      sig { params(issue: GitHub::Issue).returns(String) }
+      def holders_of(issue)
+        return "A human's" unless issue.assigned?
+
+        "#{issue.assignees.map { |login| "@#{login}" }.join(", ")}'s"
       end
 
       # @param child [Child]

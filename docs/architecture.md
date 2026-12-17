@@ -303,7 +303,9 @@ concurrently on the slots their repos see while the orchestrator polls
 their comments: every issue-mode `/build` panel ends in
 `Build::Outcome::Trailer`, the outcome's wire form (`pr_opened` + PR urls,
 `nothing_to_build`, `busy`, `failed` — the dispatcher stamps the last on
-its ⚠️ panel), and no trailer means still running. `Progress::Running` and
+its ⚠️ panel — and `held`, an issue with a human assignee, which the
+orchestrator treats as that human's step), and no trailer means still
+running. `Progress::Running` and
 `Progress::Failed` join the orchestration states; the next wave's `--base`
 comes from the children's actual PRs, fetched by url. One writer edits the
 checklist, re-reading the children on each poll rather than trusting

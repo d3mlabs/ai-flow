@@ -193,6 +193,7 @@ module AiFlow
               Busy = new("busy")
               Failed = new("failed")
               AlreadyOpen = new("already_open")
+              Held = new("held")
             end
           end
 
@@ -351,6 +352,31 @@ module AiFlow
             Trailer.new(kind: Trailer::Kind::AlreadyOpen, pr_urls: [pull_request.html_url])
           end
         end
+
+        # A human holds the issue (it has an assignee): the step is theirs,
+        # not the agent's — what /split --apply records for a `manual:`
+        # entry and what a human who takes a shard means by it. Nothing
+        # ran. The --split orchestrator reads this as a human's step, so
+        # dependents stay blocked rather than passing as "no changes".
+        class Held < Outcome
+          extend T::Sig
+
+          # @return [Array<String>] the holders' logins
+          sig { returns(T::Array[String]) }
+          attr_reader :assignees
+
+          # @param assignees [Array<String>] non-empty
+          sig { params(assignees: T::Array[String]).void }
+          def initialize(assignees:)
+            super(capture_notes: [], workflows_patch: nil)
+            @assignees = assignees
+          end
+
+          sig { override.returns(Trailer) }
+          def trailer
+            Trailer.new(kind: Trailer::Kind::Held)
+          end
+        end
       end
 
       # @param context [AiFlow::Context]
@@ -420,6 +446,7 @@ module AiFlow
           when Outcome::NothingToBuild then "⚠️ **/build** — the agent made no changes, so no PR was opened."
           when Outcome::Busy then busy_headline(outcome)
           when Outcome::AlreadyOpen then already_open_headline(outcome)
+          when Outcome::Held then held_headline(outcome)
           else T.absurd(outcome)
           end
         blocks = [headline] + outcome.capture_notes + workflows_notes(outcome) + sub_issues_notes
@@ -427,10 +454,10 @@ module AiFlow
         @result_writer.write(@context, [[segment, blocks.join("\n\n")]])
       end
 
-      # Build one issue end to end. Shared with the --split orchestrator,
-      # which stacks dependent sub-issues by passing their dependencies'
-      # PRs: each target checkout starts from the matching base heads (and
-      # the PR opens against the last one) instead of the default branch.
+      # Build one issue end to end. A --split child stacks on its
+      # dependencies' PRs (`--base=`): each target checkout starts from the
+      # matching base heads (and the PR opens against the last one) instead
+      # of the default branch. An issue a human holds is not built at all.
       #
       # @param issue [GitHub::Issue]
       # @param extra_instruction [String]
@@ -443,6 +470,8 @@ module AiFlow
           .returns(Outcome)
       end
       def build_issue(issue, extra_instruction: "", base_prs: [])
+        return Outcome::Held.new(assignees: issue.assignees) if issue.assigned?
+
         issue_repo = issue.repo
         code_repos = target_repos_for(issue, issue_repo)
         branch = branch_name(issue)
@@ -1138,11 +1167,20 @@ module AiFlow
 
         case outcome
         when Outcome::PrOpened then [workflows_apply_note(outcome.urls.fetch(0), patch)]
-        # Busy and AlreadyOpen carry no patch (nothing ran), so they never
-        # reach here; listed for exhaustiveness, not behavior.
-        when Outcome::NothingToBuild, Outcome::Busy, Outcome::AlreadyOpen then [workflows_diff_note(patch)]
+        # Busy, AlreadyOpen and Held carry no patch (nothing ran), so they
+        # never reach here; listed for exhaustiveness, not behavior.
+        when Outcome::NothingToBuild, Outcome::Busy, Outcome::AlreadyOpen, Outcome::Held then [workflows_diff_note(patch)]
         else T.absurd(outcome)
         end
+      end
+
+      # @param outcome [Outcome::Held]
+      # @return [String] the result headline for an issue a human holds
+      sig { params(outcome: Outcome::Held).returns(String) }
+      def held_headline(outcome)
+        holders = outcome.assignees.map { |login| "@#{login}" }.join(", ")
+        "✋ **/build** — #{holders} holds this issue: a human's step, not the agent's. Nothing ran — " \
+          "close it when done, or unassign it to let the agent build it."
       end
 
       # @param outcome [Outcome::Busy]
