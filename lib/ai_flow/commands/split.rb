@@ -82,7 +82,8 @@ module AiFlow
       end
 
       # The reconciliation report /split renders as its panel: rows grouped
-      # by disposition, plus the stale closures and routing warnings.
+      # by disposition, the stale closures, routing warnings, and the tally
+      # of `blocked_by` edges.
       class Report
         extend T::Sig
 
@@ -91,6 +92,33 @@ module AiFlow
           const :entry, SubtasksSection::Entry
           const :ref, IssueRef
         end
+
+        # Every `depends_on` the apply walked, by outcome. The panel ends
+        # with this line so an apply that put no edge on any sub-issue —
+        # the shape of a dispatcher pinned before edge recording existed
+        # (ai-flow#234) — reads differently from one that recorded them all.
+        class EdgeTally < T::Struct
+          extend T::Sig
+
+          prop :recorded, Integer, default: 0
+          prop :present, Integer, default: 0
+          prop :refused, Integer, default: 0
+
+          # @return [Boolean] whether no edge ended up on a sub-issue this run
+          sig { returns(T::Boolean) }
+          def none_held?
+            recorded.zero? && present.zero?
+          end
+
+          # @return [String] the panel's counts line
+          sig { returns(String) }
+          def to_s
+            "edges: #{recorded} recorded, #{present} already present, #{refused} refused"
+          end
+        end
+
+        sig { returns(EdgeTally) }
+        attr_reader :edges
 
         sig { returns(T::Array[Row]) }
         attr_reader :created
@@ -118,6 +146,7 @@ module AiFlow
           @kept = T.let([], T::Array[Row])
           @closed = T.let([], T::Array[GitHub::Issue])
           @warnings = T.let([], T::Array[String])
+          @edges = T.let(EdgeTally.new, EdgeTally)
         end
 
         # @param row [Row]
@@ -132,6 +161,12 @@ module AiFlow
           when Disposition::Kept then @kept << row
           else T.absurd(disposition)
           end
+        end
+
+        # @return [Boolean] whether any reconciled entry carries a `depends_on`
+        sig { returns(T::Boolean) }
+        def dependencies_declared?
+          [@created, @adopted, @referenced, @kept].flatten.any? { |row| !row.entry.depends_on.empty? }
         end
       end
 
@@ -675,9 +710,13 @@ module AiFlow
           next if dependencies.empty?
 
           present = ref.disposition.is_a?(Disposition::Created) ? [] : @github.blocked_by(ref.repo, ref.number).map(&:ref)
-          dependencies.reject { |dep| present.include?(dep.ref) }.each do |dep|
+          missing, held = dependencies.partition { |dep| !present.include?(dep.ref) }
+          report.edges.present += held.size
+          missing.each do |dep|
             @github.add_blocked_by(ref.repo, ref.number, blocking_repo: dep.repo, blocking_number: dep.number)
+            report.edges.recorded += 1
           rescue GitHub::Error => e
+            report.edges.refused += 1
             report.warnings << "could not record #{ref.ref} as blocked by #{dep.ref} (#{e.message}) — " \
                                "/build --split will not wait on it; add the dependency by hand once the App can read it."
           end
@@ -744,6 +783,7 @@ module AiFlow
         report.closed.each { |issue| lines << "- closed #{issue.repo}##{issue.number} #{issue.title} (stale)" }
         report.warnings.each { |warning| lines << "\n⚠️ #{warning}" }
         lines.concat(unstaged_lines(unstaged, "file each by hand as a sub-issue of this plan"))
+        lines << "\n#{edges_line(report)}"
         lines.join("\n")
       end
 
@@ -759,6 +799,21 @@ module AiFlow
         return [] if unstaged.empty?
 
         ["\n#{UNSTAGED_HEADER} — #{remedy}, or leave it out knowingly:"] + unstaged.map { |act| "- #{act}" }
+      end
+
+      # The panel's last line. A spec that declares dependencies and an
+      # apply that left none on the sub-issues is not a count of zero but
+      # a warning: /build --split orders waves from these edges, so a
+      # plan without them dispatches as one wave.
+      #
+      # @return [String]
+      sig { params(report: Report).returns(String) }
+      def edges_line(report)
+        return report.edges.to_s unless report.dependencies_declared? && report.edges.none_held?
+
+        "⚠️ #{report.edges} — the spec declares dependencies, yet no sub-issue is blocked by another, " \
+          "so /build --split would dispatch them all in one wave; add the *blocked by* edges on the sub-issues " \
+          "by hand before `/build --split`."
       end
 
       # What the panel says about a manual entry: who holds it now. The

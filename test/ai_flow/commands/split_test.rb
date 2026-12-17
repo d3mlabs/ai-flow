@@ -73,12 +73,13 @@ class AiFlow::Commands::SplitTest < Minitest::Test
     When "splitting"
     run_split(github: github, agent: agent)
 
-    Then "the created issue is blocked by the existing one, and its body carries no Depends on line"
+    Then "the created issue is blocked by the existing one, its body carries no Depends on line, and the panel counts the edge"
     created = github.issue(REPO, 101)
     created.title == "Client UI"
     created.body == "Part of #{REPO}#7.\n"
     github.blocked_by(REPO, 101).map(&:ref) == ["#{REPO}#1"]
     github.blocked_by(REPO, 1).empty?
+    github.comment_edits.fetch(55).end_with?("\n> edges: 1 recorded, 0 already present, 0 refused")
 
     Cleanup
     nil
@@ -113,9 +114,10 @@ class AiFlow::Commands::SplitTest < Minitest::Test
     When "applying"
     run_split(github: github, agent: FakeAgent.new([]), comment: "/split --apply")
 
-    Then "only the missing edge was added; the kept issue's body was never rewritten"
+    Then "only the missing edge was added, the panel tallies both, and the kept issue's body was never rewritten"
     github.calls.select { |kind, *| kind == :add_blocked_by } == [[:add_blocked_by, REPO, 3, "#{REPO}#101"]]
     github.blocked_by(REPO, 3).map(&:ref) == ["#{REPO}#1", "#{REPO}#101"]
+    github.comment_edits.fetch(55).end_with?("\n> edges: 1 recorded, 1 already present, 0 refused")
     github.calls.none? { |kind, _repo, number| kind == :update_issue_body && number == 3 }
 
     Cleanup
@@ -151,6 +153,46 @@ class AiFlow::Commands::SplitTest < Minitest::Test
     panel = github.comment_edits.fetch(55)
     panel.include?("⚠️ could not record #{REPO}#101 as blocked by d3mlabs/private#9")
     panel.include?("/build --split will not wait on it")
+    panel.include?("⚠️ edges: 0 recorded, 0 already present, 1 refused")
+
+    Cleanup
+    nil
+  end
+
+  # ai-flow#234: a spec with dependencies and an apply that put none on the
+  # sub-issues used to render the same panel as one that recorded them all
+  # — the shape of a dispatcher whose release predates edge recording.
+  test "a spec with dependencies and no edge recorded or present ends the panel with a warning, not a count" do
+    Given "a staged spec whose only dependent is a referenced issue (another plan's — it gets no edge)"
+    github = FakeGitHub.new
+    github.seed_issue(REPO, 7, title: "Parent", body: <<~BODY)
+      # Parent plan
+
+      ## Subtasks
+      #{AiFlow::SubtasksSection::SPEC_MARKER}
+
+      ```yaml
+      - title: "Groundwork"
+        repo: d3mlabs/demo
+
+      - title: "Owned elsewhere"
+        repo: d3mlabs/demo
+        existing: d3mlabs/other#43
+        depends_on: [0]
+      ```
+    BODY
+    github.seed_issue("d3mlabs/other", 43, title: "Owned elsewhere", body: "")
+    github.fail_add_sub_issue_for(400_043)
+
+    When "applying"
+    run_split(github: github, agent: FakeAgent.new([]), comment: "/split --apply")
+
+    Then "no edge was attempted, and the panel's last line names the consequence instead of a zero count"
+    github.calls.none? { |kind, *| kind == :add_blocked_by }
+    panel = github.comment_edits.fetch(55)
+    panel.include?("\n> ⚠️ edges: 0 recorded, 0 already present, 0 refused — the spec declares dependencies")
+    panel.end_with?("one wave; add the *blocked by* edges on the sub-issues by hand before `/build --split`.")
+    !panel.include?("> edges:")
 
     Cleanup
     nil
@@ -810,10 +852,12 @@ class AiFlow::Commands::SplitTest < Minitest::Test
     When "applying"
     run_split(github: github, agent: FakeAgent.new([]), comment: "/split --apply")
 
-    Then "no adoption call was made and the entry is reported kept"
+    Then "no adoption call was made, the entry is reported kept, and a spec without dependencies gets a plain zero edges count"
     github.calls.none? { |kind, *| kind == :add_sub_issue }
     github.issue(REPO, 7).body == "# Parent plan\n"
     github.comment_edits.fetch(55).include?("created 0, adopted 0, referenced 0, kept 1, closed 0")
+    github.comment_edits.fetch(55).end_with?("\n> edges: 0 recorded, 0 already present, 0 refused")
+    !github.comment_edits.fetch(55).include?("⚠️")
 
     Cleanup
     nil
