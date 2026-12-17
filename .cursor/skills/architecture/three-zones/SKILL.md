@@ -22,6 +22,15 @@ it is uniquely cheap or authoritative at:
    `workflow_call`-only) is called by a thin caller in each adopting repo
    at the series tag `@v1`; ai-flow's own caller is the one exception that
    cannot pin itself (there, the checkout's `exe/ai-flow` runs).
+   GitHub is also the only memory between runs: a run keeps nothing, so
+   what a later run must know and cannot re-derive from GitHub's current
+   state rides as an HTML-comment marker in a body ai-flow already writes
+   — a child `/build`'s outcome in its panel (`ai-flow:outcome`), the
+   commit a stacked branch was cut from in its PR body (`ai-flow:build
+   … base:<sha>`). Record such a fact when it happens: a fork point
+   re-derived later as a merge-base, or read off the dependency's current
+   head, is wrong once the dependency rewrote itself (ai-flow#242). Never
+   a file on the runner, never an env var.
 3. **Self-hosted runners — execution.** `exe/ai-flow dispatch` plus
    `lib/ai_flow` drive the headless Cursor agent CLI. ai-flow reaches a
    job as the released tree the adopter's lock pins (`gh
@@ -45,5 +54,7 @@ Depth: docs/architecture.md (system overview and sequence diagrams),
 docs/attribution.md (identity and token minting).
 
 origin: seeded by ai-flow#13; the runner zone's install path revised by
-ai-flow#186 (the adopter's lock, not a per-job head install)
-date: 2026-11-25
+ai-flow#186 (the adopter's lock, not a per-job head install); body markers
+as the only run-to-run memory added after ai-flow#242 (a stacked branch's
+fork point re-derived as a merge-base replayed its rewritten dependency)
+date: 2026-12-17

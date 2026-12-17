@@ -28,9 +28,10 @@ propose a retirement, a consolidation, or a glob-scoped sub-index split.
 ## architecture
 
 - [architecture/three-zones] GitHub is canonical state plus event plumbing
-  (Actions is the dispatcher infrastructure), self-hosted runners are the
-  execution layer, the App is identity only — no hosted service anywhere.
-  → .cursor/skills/architecture/three-zones/
+ (Actions is the dispatcher infrastructure) and the only memory between
+ runs (body markers), self-hosted runners are the execution layer, the App
+ is identity only — no hosted service anywhere.
+ → .cursor/skills/architecture/three-zones/
 - [architecture/dispatch-seams] Dispatcher routes parsed segments to
   command objects; Agent is the one seam to the headless CLI; Executor is
   the one subprocess boundary (auth injected per spawn).
