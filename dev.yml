@@ -55,17 +55,20 @@ commands:
   release:
     desc: Cut a release (tag, push, ai-flow-<version>.zip on the GitHub release)
     targets: [ai-flow]
-# The runner shape of an ai-flow host, declared where the shape is known
-# (`dev runner register --org --role <name>` from this checkout). Both
-# roles join a group pinned to this repo's two reusable workflows at the
-# series tag of VERSION. A host records no version of ai-flow: the
+# The runner shape of an ai-flow host, declared where the shape is known.
+# Each role is addressed as `d3mlabs/ai-flow:<name>` and read at the
+# series tag of VERSION from any directory: `dev runner register --role
+# d3mlabs/ai-flow:agent --slots N` enrolls a host's slots, `dev runner
+# grant <owner/repo> --role d3mlabs/ai-flow:agent` admits a repo to the
+# group. Both roles join a group pinned to this repo's two reusable
+# workflows at that tag. A host records no version of ai-flow: the
 # dispatcher a job runs is the one the adopter declared, installed by the
 # job's own `dev up`.
 runner_roles:
   # The agent slots: one label per command route, jobs as the ai-agent
   # identity (user, data-root group, the one-way sudoers edge from the
   # runner user), in a group whose selected repos are each adopter's
-  # admission.
+  # grant.
   agent:
     labels: [ai-ask, ai-edit, ai-split, ai-build, ai-learn]
     group: ai-flow

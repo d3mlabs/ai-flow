@@ -23,7 +23,7 @@ module AiFlow
   # endpoints (shared DDC, container engines) get the category-4/5 note:
   # they are covered by design and never become widening proposals. Two
   # more rungs name non-grants (ai-flow#99): the runner host's sudo edge
-  # (converged with `dev runner register`, not declared anywhere) and
+  # (converged with `dev runner up`, not declared anywhere) and
   # temporary paths (a sandbox rule or the pass's own tmpdir — nothing to
   # grant).
   class Denials
@@ -309,7 +309,7 @@ module AiFlow
         if CATEGORY_NOTE_PATTERNS.any? { |pattern| pattern.match?(want.subject) }
           "covered by design (plans#26 categories 4–5: cooperative shared DDC, per-user container engine) — not a widening"
         elsif HOST_CONVERGE_PATTERN.match?(want.subject) || HOST_CONVERGE_PATTERN.match?(want.reason)
-          "a runner-host edge: converge this runner with `dev runner register` (dev#361) — not a declarative-layer change"
+          "a runner-host edge: converge this host with `dev runner up` — not a declarative-layer change"
         elsif TEMPORARY_PATH_PATTERNS.any? { |pattern| pattern.match?(want.subject) }
           "a temporary path — nothing to grant: a sandbox filename rule or the pass's own tmpdir; if the work needed it, the fix is in the code or test that wrote there"
         else

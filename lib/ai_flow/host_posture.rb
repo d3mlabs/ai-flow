@@ -4,9 +4,9 @@
 module AiFlow
   # The host's posture as the job found it: whether today's host still
   # satisfies the running dev's contract — users, sudoers edge, tooling
-  # (`dev runner status --check`, dev#571). Posture is `dev runner
-  # register`'s to converge (root); a job only inspects it, and refuses to
-  # be quiet about drift: the workflow runs the check after installing the
+  # (`dev runner status --check`, dev#571). Posture is `dev runner up`'s
+  # to converge (root); a job only inspects it, and refuses to be quiet
+  # about drift: the workflow runs the check after installing the
   # dispatcher's dependencies and hands the verdict in as
   # AI_FLOW_HOST_POSTURE, and the command's reply carries one line naming
   # the runner, so a human sees it where they read results (ai-flow#140).

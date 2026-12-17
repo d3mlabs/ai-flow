@@ -451,8 +451,9 @@ queues what no visible slot can take; every build slot goes to children.
 The orchestrator is the one command that is not agent work — API calls and
 sleep for the plan's critical path — so the authorize scan routes it to
 **`ai-orchestrator`** instead of `ai-build`: a label for an always-on thin
-host with many cheap slots (dev's `dev runner register --org --labels
-ai-orchestrator --slots N`; nothing of the agent host bootstrap), never an
+host with many cheap slots (`dev runner register --role
+d3mlabs/ai-flow:orchestrator --slots N` from any directory; nothing of
+the agent identity), never an
 agent slot (one child of parallelism lost, dies with the laptop) nor the
 hosted lane (bills build-shaped time). Its job timeout is six hours where
 an agent run's is two; a plan that cannot finish inside it leaves the
@@ -730,7 +731,7 @@ second opinion. Rationale and the follow-up statistical form:
   single agent pass (run under the /edit policy when any edit is present).
   When the workflow's `dev runner status --check` found the host drifted,
   one 🩺 line above the footer names the runner and the remedy (`dev runner
-  register` there); the ledger itself is in the job log. When a `/build` or
+  up` there); the ledger itself is in the job log. When a `/build` or
   `/learn` pass ran without its org invariants — `dev learnings invariants`
   failed on the runner — one ⚠️ line above the footer says so, naming the
   runner and the command's error; the pass itself still runs, under the
