@@ -280,7 +280,7 @@ listed as explicitly out of scope.
 `/build --split` wraps this: it reads the parent's native sub-issues,
 topologically sorts them by their native *blocked by* edges into waves,
 fans each wave out, ensures a final integration sub-issue exists, and
-reports a live per-wave checklist edited in place. It reads no prose for
+reports a live checklist edited in place. It reads no prose for
 the decomposition: the sub-issue relationship, the edge and the assignee
 are the record (ai-flow#200). Nodes it does not drive — intended-repo
 fallbacks and human-held steps (a sub-issue with an assignee) — are listed
@@ -523,8 +523,9 @@ the lock is what actually prevents interleaving (including a manual
 on-box reset mid-run). A build that finds the lock held does not fail:
 `Build::Outcome::Busy` reports the hold (the lockfile and how to find the
 holder, `lsof`) and exits clean, to be re-run when the workspace is free;
-`/build --split` marks such a sub-issue deferred and blocks its dependents
-for that run. Children never inherit the lock (FD_CLOEXEC), so its
+`/build --split` marks such a sub-issue 🔒 — a human finds the holder,
+then re-runs — and blocks its dependents for that run. Children never
+inherit the lock (FD_CLOEXEC), so its
 lifetime is exactly the dispatcher process's.
 
 One checkout per host slot: a host that offers the repo N runners

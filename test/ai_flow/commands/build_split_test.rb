@@ -87,6 +87,22 @@ class AiFlow::Commands::BuildSplitTest < Minitest::Test
     end
   end
 
+  # The panel's row for a sub-issue of REPO whose child was posted as
+  # comment `comment_id` and whose dispatcher has named its run. The fake
+  # numbers posted comments from 1001 in post order and runs 9000 + the
+  # sub-issue number.
+  def child_row(glyph, number, comment_id, run: true)
+    links = ["[comment](https://github.com/#{REPO}/issues/#{number}#issuecomment-#{comment_id})"]
+    links << "[workflow run](https://github.com/#{REPO}/actions/runs/#{9000 + number})" if run
+    "- #{glyph} – #{REPO}##{number} – ⚙️ #{links.join(", ")}"
+  end
+
+  # A row's sub-bullet as the blockquoted panel carries it, for asserting
+  # that it follows its row.
+  def nested(text, depth: 1)
+    ">#{"  " * depth} - #{text}"
+  end
+
   test "builds waves in dependency order and finishes with the integration sub-issue" do
     Given "sub-issues where 3 is blocked by 1 and 2, plus an existing integration issue blocked by all"
     github = FakeGitHub.new
@@ -103,8 +119,10 @@ class AiFlow::Commands::BuildSplitTest < Minitest::Test
 
     Then "waves respect blocked_by, integration is last, and each child command stacks on its dependencies' PRs"
     order == [1, 2, 3, 4]
-    github.comment_edits.fetch(55).include?("✅ **/build --split**")
-    github.comment_edits.fetch(55).include?("[x] #{REPO}#4 Integration: Parent")
+    github.comment_edits.fetch(55).include?("✅ **/build --split** — 4 sub-issues · built 4")
+    github.comment_edits.fetch(55).include?("#{child_row("🛠️", 4, 1004)}\n#{nested("#{REPO}#4")}")
+    !github.comment_edits.fetch(55).include?("Integration: Parent")
+    !github.comment_edits.fetch(55).include?("Wave")
     commands.fetch(1) == "/build --for=jpduchesne"
     commands.fetch(2) == "/build --for=jpduchesne"
     commands.fetch(3) == "/build --base=https://github.com/#{REPO}/pull/1,https://github.com/#{REPO}/pull/2 --for=jpduchesne"
@@ -127,9 +145,10 @@ class AiFlow::Commands::BuildSplitTest < Minitest::Test
     When "orchestrating"
     _order, commands = orchestrate(github, children: Children.new(no_changes_on: [1]))
 
-    Then "the checklist marks the no-changes build distinctly from a built one"
-    github.comment_edits.fetch(55).include?("[-] #{REPO}#1 Server API — no changes needed")
-    github.comment_edits.fetch(55).include?("[x] #{REPO}#4 Integration: Parent")
+    Then "the checklist marks the no-changes build distinctly from a built one, and counts it as built"
+    github.comment_edits.fetch(55).include?("#{child_row("➖", 1, 1001)}\n#{nested("No changes needed")}")
+    github.comment_edits.fetch(55).include?(child_row("🛠️", 4, 1002))
+    github.comment_edits.fetch(55).include?("✅ **/build --split** — 2 sub-issues · built 2")
     # A no-changes dependency has no PR to stack on — the dependent forks
     # from the default branch.
     commands.fetch(4) == "/build --for=jpduchesne"
@@ -157,14 +176,20 @@ class AiFlow::Commands::BuildSplitTest < Minitest::Test
     order, _commands = orchestrate(github, children: Children.new(busy_on: [1]))
     checklist = github.comment_edits.fetch(55)
 
-    Then "the busy node is deferred with the re-run hint, its dependents are blocked on it, the independent one built"
+    Then "the held node needs a human (find the holder, then re-run), its dependents are blocked on it, the independent one built"
     checklist.include?(
-      "[ ] #{REPO}#1 Server API — deferred: its persistent workspace was held by another run " \
-      "(https://github.com/#{REPO}/issues/1#issuecomment-1001); re-run `/build --split` when it is free",
+      "#{child_row("🔒", 1, 1001)}\n" \
+      "#{nested("Workspace for #{REPO} is held by another process — find the holder on the runner box (see comment), " \
+                "then re-run `/build --split`")}",
     )
-    checklist.include?("[x] #{REPO}#2 Client")
-    checklist.include?("[!] #{REPO}#3 Wiring — blocked until #{REPO}#1 is resolved")
-    checklist.include?("[!] #{REPO}#4 Integration: Parent — blocked until #{REPO}#1 is resolved")
+    checklist.include?(child_row("🛠️", 2, 1002))
+    checklist.include?("- ⛔ – #{REPO}#3\n#{nested("Blocked by:")}\n#{nested("#{REPO}#1", depth: 2)}")
+    checklist.include?(
+      "- ⛔ – #{REPO}#4\n#{nested("Blocked by:")}\n#{nested("#{REPO}#1", depth: 2)}\n#{nested("#{REPO}#3", depth: 2)}",
+    )
+    checklist.include?(
+      "⚠️ **/build --split** — 4 sub-issues · built 1 · needs you 1 ([#{REPO}#1](https://github.com/#{REPO}/issues/1)) · blocked 2",
+    )
     order == [1, 2]
 
     Cleanup
@@ -186,7 +211,7 @@ class AiFlow::Commands::BuildSplitTest < Minitest::Test
     checklist = github.comment_edits.fetch(55)
 
     Then "the open PR is the node's PR; the dependent's /build stacks on it"
-    checklist.include?("[x] #{REPO}#1 Server API — https://github.com/d3mlabs/demo/pull/1")
+    checklist.include?("#{child_row("🛠️", 1, 1001)}\n#{nested("d3mlabs/demo#1")}")
     commands.fetch(3).include?("--base=https://github.com/d3mlabs/demo/pull/1")
     order == [1, 3, 4]
 
@@ -206,10 +231,9 @@ class AiFlow::Commands::BuildSplitTest < Minitest::Test
     When "orchestrating"
     _order, commands = orchestrate(github, children: Children.new(multi_on: [1]))
 
-    Then "the checklist line carries both PR urls, and the dependent stacks on both"
+    Then "the row lists one PR per nested line, and the dependent stacks on both"
     github.comment_edits.fetch(55).include?(
-      "[x] #{REPO}#1 Cross-repo work — " \
-        "https://github.com/d3mlabs/demo/pull/1, https://github.com/d3mlabs/other/pull/1",
+      "#{child_row("🛠️", 1, 1001)}\n#{nested("d3mlabs/demo#1")}\n#{nested("d3mlabs/other#1")}",
     )
     commands.fetch(4).include?("--base=https://github.com/d3mlabs/demo/pull/1,https://github.com/d3mlabs/other/pull/1")
 
@@ -295,13 +319,21 @@ class AiFlow::Commands::BuildSplitTest < Minitest::Test
     When "orchestrating"
     order, _commands = orchestrate(github)
 
-    Then "nothing undrivable was built and the checklist names every skip and block"
+    Then "nothing undrivable was built and the checklist names the placeholder and every blocker, the external one included"
     order == []
     checklist = github.comment_edits.fetch(55)
-    checklist.include?("⚠️ **/build --split**")
-    checklist.include?("[!] #{REPO}#1 Fallback work — fallback placeholder — the work lands in d3mlabs/private")
-    checklist.include?("[!] #{REPO}#3 Dependent wiring — blocked until #{REPO}#1 is resolved")
-    checklist.include?("[!] #{REPO}#4 Integration: Parent — blocked until")
+    checklist.include?(
+      "⚠️ **/build --split** — 3 sub-issues · needs you 1 ([#{REPO}#1](https://github.com/#{REPO}/issues/1)) · blocked 2",
+    )
+    checklist.include?(
+      "- ⚠️ – #{REPO}#1\n" \
+      "#{nested("Fallback placeholder: the work lands in d3mlabs/private, where the ai-flow App is not installed")}",
+    )
+    checklist.include?("- ⛔ – #{REPO}#3\n#{nested("Blocked by:")}\n#{nested("#{REPO}#1", depth: 2)}")
+    checklist.include?(
+      "- ⛔ – #{REPO}#4\n#{nested("Blocked by:")}\n#{nested("#{REPO}#1", depth: 2)}\n" \
+      "#{nested("d3mlabs/other#42", depth: 2)}\n#{nested("#{REPO}#3", depth: 2)}",
+    )
 
     Cleanup
     nil
@@ -329,7 +361,7 @@ class AiFlow::Commands::BuildSplitTest < Minitest::Test
     Then "the adopted node is built first, its dependents after, and nothing is reported undriven"
     order == [1, 3, 4]
     checklist = github.comment_edits.fetch(55)
-    !checklist.include?("Not driven by this orchestration")
+    checklist.include?("✅ **/build --split** — 3 sub-issues · built 3")
 
     Cleanup
     nil
@@ -338,25 +370,33 @@ class AiFlow::Commands::BuildSplitTest < Minitest::Test
   # ai-flow#200: a human assignee is what makes a sub-issue a manual step
   # — the one fact the sub-issues panel renders per row.
   test "a sub-issue with a human assignee is never dispatched, is listed as that human's step, and blocks its dependents while open" do
-    Given "a manual node (assigned to the champion), a code node, and an integration depending on both"
+    Given "a code node, a manual node (assigned to the champion) waiting on it, and an integration depending on both"
     github = FakeGitHub.new
     github.seed_issue(REPO, 7, title: "Parent", body: "# Parent\n")
     seed_split(github, [
       sub_issue(1, "Code work", "Part of #{REPO}#7.\n"),
       sub_issue(2, "Ruleset: require codecov/patch", "Part of #{REPO}#7.\n", assignees: ["jpduchesne"]),
       sub_issue(4, "Integration: Parent", "Integrate.\n"),
-    ], { 4 => [1, 2] })
+    ], { 2 => [1], 4 => [1, 2] })
 
     When "orchestrating"
     order, _commands = orchestrate(github)
 
-    Then "only the code node was built; the manual one is a human step, not a skip; the integration waits on it"
+    Then "only the code node was built; the manual one is a human step listing what it waits on; the integration is blocked on it"
     order == [1]
     checklist = github.comment_edits.fetch(55)
-    checklist.include?("(2 not driven by this run)")
-    checklist.include?("[ ] #{REPO}#2 Ruleset: require codecov/patch — manual: @jpduchesne's step; close it when done")
-    !checklist.include?("no changes needed")
-    checklist.include?("[!] #{REPO}#4 Integration: Parent — blocked until #{REPO}#2 is resolved")
+    checklist.include?(
+      "⚠️ **/build --split** — 3 sub-issues · built 1 · needs you 1 ([#{REPO}#2](https://github.com/#{REPO}/issues/2)) · blocked 1",
+    )
+    checklist.include?(
+      "- ✋ – #{REPO}#2\n#{nested("@jpduchesne's step; close it when done")}\n" \
+      "#{nested("Blocked by:")}\n#{nested("#{REPO}#1", depth: 2)}",
+    )
+    !checklist.include?("No changes needed")
+    checklist.include?("- ⛔ – #{REPO}#4\n#{nested("Blocked by:")}\n#{nested("#{REPO}#2", depth: 2)}")
+    # One flat list in dependency order, the undriven nodes in their place.
+    T.must(checklist.index("- 🛠️ – #{REPO}#1")) < T.must(checklist.index("- ✋ – #{REPO}#2"))
+    T.must(checklist.index("- ✋ – #{REPO}#2")) < T.must(checklist.index("- ⛔ – #{REPO}#4"))
 
     Cleanup
     nil
@@ -382,8 +422,8 @@ class AiFlow::Commands::BuildSplitTest < Minitest::Test
     Then "the integration built after the code work; the closed manual step is satisfied and no longer listed"
     order == [1, 4]
     checklist = github.comment_edits.fetch(55)
-    checklist.include?("✅ **/build --split** — built 2 sub-issues in 2 waves")
-    !checklist.include?("Ruleset")
+    checklist.include?("✅ **/build --split** — 2 sub-issues · built 2")
+    !checklist.include?("#{REPO}#2")
 
     Cleanup
     nil
@@ -416,9 +456,12 @@ class AiFlow::Commands::BuildSplitTest < Minitest::Test
     # stack on.
     commands.fetch(2) == "/build --for=jpduchesne"
     checklist = github.comment_edits.fetch(55)
-    checklist.include?("[!] #{REPO}#1 Gated — blocked until d3mlabs/other#42 is resolved")
-    checklist.include?("[x] #{REPO}#2 Cleared")
-    checklist.include?("[!] #{REPO}#3 Integration: Parent — blocked until")
+    checklist.include?("- ⛔ – #{REPO}#1\n#{nested("Blocked by:")}\n#{nested("d3mlabs/other#42", depth: 2)}")
+    checklist.include?(child_row("🛠️", 2, 1001))
+    checklist.include?("- ⛔ – #{REPO}#3\n#{nested("Blocked by:")}\n#{nested("#{REPO}#1", depth: 2)}")
+    # An external blocker has no root in the set to name: the headline
+    # still warns, since the run ended with work undone.
+    checklist.include?("⚠️ **/build --split** — 3 sub-issues · built 1 · blocked 2")
     github.calls.none? { |kind, _path, method| kind == :api && method.nil? }
 
     Cleanup
@@ -513,11 +556,12 @@ class AiFlow::Commands::BuildSplitTest < Minitest::Test
 
     When "orchestrating"
     orchestrate(github, children: Children.new(slow: [1]))
-    mid_run = github.comment_edit_history.find { |body| body.include?("— running:") }
+    mid_run = github.comment_edit_history.find { |body| body.include?("- ⏳ –") }
 
-    Then "an intermediate checklist showed the child as running, linked"
-    T.must(mid_run).include?("🔄 **/build --split**")
-    T.must(mid_run).include?("[ ] #{REPO}#1 Server API — running: https://github.com/#{REPO}/issues/1#issuecomment-1001")
+    Then "an intermediate checklist showed the child as running with its comment linked, and the integration queued behind it"
+    T.must(mid_run).include?("🔄 **/build --split** — 2 sub-issues · processing 2")
+    T.must(mid_run).include?(child_row("⏳", 1, 1001, run: false))
+    T.must(mid_run).include?("- 🕒 – #{REPO}#4")
 
     Cleanup
     nil
@@ -534,12 +578,11 @@ class AiFlow::Commands::BuildSplitTest < Minitest::Test
 
     When "orchestrating"
     orchestrate(github, children: Children.new(slow: [1]))
-    with_run = github.comment_edit_history.find { |body| body.include?("(run: ") }
+    running_rows = github.comment_edit_history.select { |body| body.include?("- ⏳ – #{REPO}#1") }
 
-    Then "the running line carries the comment and the run"
-    T.must(with_run).include?(
-      "[ ] #{REPO}#1 Server API — running: https://github.com/#{REPO}/issues/1#issuecomment-1001 (run: https://github.com/#{REPO}/actions/runs/9001)",
-    )
+    Then "the running line carries the comment alone at first, then the comment and the run"
+    running_rows.first.to_s.include?(child_row("⏳", 1, 1001, run: false))
+    running_rows.last.to_s.include?(child_row("⏳", 1, 1001))
 
     Cleanup
     nil
@@ -569,7 +612,7 @@ class AiFlow::Commands::BuildSplitTest < Minitest::Test
     log.include?("#{REPO}#1 built: https://github.com/#{REPO}/pull/1")
     log.include?("#{REPO}#2 failed: https://github.com/#{REPO}/issues/2#issuecomment-1002")
     log.include?("::endgroup::")
-    log.include?("#{REPO}#4 blocked until #{REPO}#2 is resolved")
+    log.include?("#{REPO}#4 blocked by #{REPO}#2")
     T.must(log.index("::group::wave 1/2 — 2 children")) < T.must(log.index("::endgroup::"))
 
     Cleanup
@@ -605,7 +648,7 @@ class AiFlow::Commands::BuildSplitTest < Minitest::Test
     Then "the summary is the final checklist, once — not every intermediate one appended"
     summary.include?("✅ **/build --split**")
     summary.scan("**/build --split**").length == 1
-    summary.include?("[x] #{REPO}#1 Server API — https://github.com/#{REPO}/pull/1")
+    summary.include?("#{child_row("🛠️", 1, 1001)}\n  - #{REPO}#1")
 
     Cleanup
     FileUtils.rm_rf(dir)
@@ -626,12 +669,40 @@ class AiFlow::Commands::BuildSplitTest < Minitest::Test
     order, _commands = orchestrate(github, children: Children.new(failed_on: [1]))
     checklist = github.comment_edits.fetch(55)
 
-    Then "the failure is named with its comment, dependents are blocked on it, the sibling built"
+    Then "the failure links its comment and run, dependents are blocked on it, the sibling built"
     order == [1, 2]
-    checklist.include?("[!] #{REPO}#1 Server API — failed: https://github.com/#{REPO}/issues/1#issuecomment-1001")
-    checklist.include?("[x] #{REPO}#2 Client")
-    checklist.include?("[!] #{REPO}#3 Wiring — blocked until #{REPO}#1 is resolved")
-    checklist.include?("[!] #{REPO}#4 Integration: Parent — blocked until #{REPO}#1 is resolved")
+    checklist.include?(child_row("❌", 1, 1001))
+    checklist.include?(child_row("🛠️", 2, 1002))
+    checklist.include?("- ⛔ – #{REPO}#3\n#{nested("Blocked by:")}\n#{nested("#{REPO}#1", depth: 2)}")
+    checklist.include?(
+      "- ⛔ – #{REPO}#4\n#{nested("Blocked by:")}\n#{nested("#{REPO}#1", depth: 2)}\n#{nested("#{REPO}#3", depth: 2)}",
+    )
+    checklist.include?(
+      "⚠️ **/build --split** — 4 sub-issues · built 1 · needs you 1 ([#{REPO}#1](https://github.com/#{REPO}/issues/1)) · blocked 2",
+    )
+
+    Cleanup
+    nil
+  end
+
+  test "a node blocked before the run gains the blockers the run adds, so its row points at every one" do
+    Given "an integration behind a manual step and a child that will fail"
+    github = FakeGitHub.new
+    github.seed_issue(REPO, 7, title: "Parent", body: "# Parent\n")
+    seed_split(github, [
+      sub_issue(1, "Server API", "Build the API.\n"),
+      sub_issue(2, "Ruleset", "A human's.\n", assignees: ["jpduchesne"]),
+      sub_issue(4, "Integration: Parent", "Integrate.\n"),
+    ], { 4 => [1, 2] })
+
+    When "orchestrating"
+    orchestrate(github, children: Children.new(failed_on: [1]))
+    checklist = github.comment_edits.fetch(55)
+
+    Then "the integration lists the failed child beside the manual step"
+    checklist.include?(
+      "- ⛔ – #{REPO}#4\n#{nested("Blocked by:")}\n#{nested("#{REPO}#1", depth: 2)}\n#{nested("#{REPO}#2", depth: 2)}",
+    )
 
     Cleanup
     nil

@@ -392,10 +392,71 @@ human replying after the bot reopens it, like any unresolved thread.
 
 Orchestrates `/build` across the plan's open sub-issues: topological waves
 over their native *blocked by* edges, a final integration sub-issue ensured
-(created if the split didn't, blocked by every other), and a live per-wave
+(created if the split didn't, blocked by every other), and a live
 checklist edited in place — one comment for the whole orchestration. It
 reads three GitHub facts and no prose: the sub-issue relationship, the
 *blocked by* edge, and the assignee.
+
+### The checklist
+
+One flat list, every open sub-issue in dependency order, one row each:
+
+```markdown
+> ⚠️ **/build --split** — 6 sub-issues · built 2 · needs you 2 ([d3mlabs/dev#1037](…), [d3mlabs/dev#1041](…)) · blocked 2
+>
+> - 🛠️ – d3mlabs/dev#1034 – ⚙️ [comment](…), [workflow run](…)
+>   - d3mlabs/dev#1046
+> - ➖ – d3mlabs/dev#1035 – ⚙️ [comment](…), [workflow run](…)
+>   - No changes needed
+> - ❌ – d3mlabs/dev#1037 – ⚙️ [comment](…), [workflow run](…)
+> - ✋ – d3mlabs/dev#1041
+>   - @jane's step; close it when done
+>   - Blocked by:
+>     - d3mlabs/dev#1034
+> - ⛔ – d3mlabs/dev#1043
+>   - Blocked by:
+>     - d3mlabs/dev#1041
+> - ⛔ – d3mlabs/plans#101
+>   - Blocked by:
+>     - d3mlabs/dev#1037
+>     - d3mlabs/dev#1041
+```
+
+A row opens with a glyph for what this run did with the node, then the
+sub-issue as a bare reference. GitHub renders a bare `owner/repo#n` as the
+issue's title with its open/closed icon, so the row carries the issue's
+live state without repeating its title. The same goes for each PR and
+each blocker nested under the row: one per line, each with its own icon.
+Everything else is an explicit link or a sentence.
+
+| Glyph | State | Who moves it |
+|---|---|---|
+| 🛠️ | the child opened a PR (one nested line per PR) | its reviewer |
+| ➖ | the child ran and changed nothing | you: verify, then close or re-scope the sub-issue |
+| ⏳ | the child is running | the run |
+| 🕒 | queued; posted once the siblings it waits on have built | the run |
+| ✋ | a human's step (the sub-issue has an assignee); its open blockers listed | the assignee: close it when done |
+| ⚠️ | a fallback placeholder: the App is not installed where the work lands | install the App there and re-run `/split` |
+| 🔒 | the child found the repo's workspace held by another process | find the holder on the runner box (the comment names the lockfile), then re-run |
+| ❌ | the child failed | read the comment |
+| ⛔ | downstream of one of the four above, or of an open issue outside the plan | follow `Blocked by:`, then re-run |
+
+Rows a child was posted for (🛠️ ➖ ⏳ 🔒 ❌) carry `⚙️ [comment]` to the
+child's command comment and, once the child's dispatcher has posted its
+⏳ panel, `[workflow run]` to its Actions run.
+
+The headline counts the rows by bucket and names every node that needs a
+human: *built* is 🛠️ and ➖; *processing* is ⏳ and 🕒; *needs you* is
+✋ ⚠️ 🔒 ❌; *blocked* is ⛔. Zero counts are omitted. The headline is 🔄
+while anything is processing, ⚠️ when the run ended with a *needs you* or
+*blocked* count, and ✅ when everything built.
+
+A ⛔ row lists every blocker at once — a dependency blocked before the
+run and a sibling that failed during it both appear — and `Blocked by:`
+points at the nearest blocker, not the root: follow the chain. A closed
+sub-issue is not in the open set and has no row; the parent's sub-issues
+block and `dev plan pull` show the whole plan. The run page's step summary
+carries the same text, without GitHub's reference rendering.
 
 ### Fan-out: one `/build` run per sub-issue
 
@@ -418,17 +479,14 @@ group, whose selection is each repo's build concurrency. The orchestrator job ru
 kind=… -->`: `pr_opened` with the PR urls, `already_open` with the PR
 already on the branch (counted as built, so dependents stack on it),
 `nothing_to_build`, `busy`, `failed`), and a comment without one is a run
-still going. When every
-member has reported, the next wave is posted with its `--base` computed
-from the children's actual PRs. The checklist has one writer — this job —
-and shows a running child as `[ ] … — running: <comment link> (run: <its
-Actions run>)` — the run link appears once the child's dispatcher has
-posted its ⏳ panel, read off the same comment as the trailer — and a failed
-one as `[!] … — failed: <comment link>` (its dependents block like any
-undrivable node; the rest of the plan proceeds). The orchestrator's own run
-page mirrors this: its job log narrates the run (one group per wave; each
-child posted, its run found, its outcome) and its step summary is the
-latest checklist.
+still going. When every member has reported, the next wave is posted with
+its `--base` computed from the children's actual PRs. The checklist has
+one writer — this job — and is re-rendered after every wave posted and
+every poll: a running child is ⏳, a failed one ❌ (its dependents turn ⛔
+at once; the rest of the plan proceeds). The orchestrator's own run page
+mirrors this: its job log narrates the run (one group per wave; each child
+posted, its run found, its outcome) and its step summary is the latest
+checklist.
 
 Two valued flags exist for this, on `/build` itself:
 
@@ -469,21 +527,21 @@ checks out the code the siblings actually landed in (a plans-repo
 integration issue gets a real code-repo workspace, not a code-less
 planning checkout), stacked on every sibling head.
 
-Nodes the orchestrator does not drive are listed under the waves with the
-reason, and their dependents are reported blocked until those issues
-close. No silent skips. Two kinds:
+Nodes the orchestrator does not drive keep their row, with the reason,
+and their dependents are ⛔ until those issues close. No silent skips. Two
+kinds:
 
-- **Intended-repo fallbacks**: sub-issues whose body carries
+- **Intended-repo fallbacks** (⚠️): sub-issues whose body carries
   `Intended repo:` (created on the parent's repo because the App wasn't
-  installed where the work must land). `[!]`.
-- **Human-held steps**: a sub-issue with an assignee — the champion `/split`
-  put there for a `manual:` entry, or a human who assigned themself a
-  shard (which makes it theirs; the orchestrator never dispatches an agent
-  onto a shard someone is working). A human's by design, not a failure —
-  shown as an open checkbox, `[ ] … — manual: @login's step; close it when
-  done`. The run leaves the sub-issue open; once the human closes it, it
-  drops out of the open set and the next `/build --split` builds its
-  dependents.
+  installed where the work must land).
+- **Human-held steps** (✋): a sub-issue with an assignee — the champion
+  `/split` put there for a `manual:` entry, or a human who assigned
+  themself a shard (which makes it theirs; the orchestrator never
+  dispatches an agent onto a shard someone is working). A human's by
+  design, not a failure. The row lists the step's own open blockers, so
+  the human sees when it is ready. The run leaves the sub-issue open; once
+  the human closes it, it drops out of the open set and the next
+  `/build --split` builds its dependents.
 
 An adopted issue is this plan's — reparented at apply — and is built like
 a created sub-issue. An issue another plan owns is never a sub-issue here;

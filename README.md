@@ -398,7 +398,8 @@ never overwritten — rotate with `gh secret set`). The by-hand equivalents:
    which the agent user writes through the shared group, and the spawn
    exports no gem or bundler key of its own. A `/build` that finds its persistent workspace held
    anyway reports busy and exits clean (re-run when free); under
-   `/build --split` such a sub-issue is deferred and its dependents wait.
+   `/build --split` such a sub-issue is marked 🔒 for a human to look at
+   and its dependents wait.
    `/build --split` fans each wave out as one `/build` run per sub-issue
    (comments the App posts, dispatched like a human's, routed to
    `ai-build` in the sub-issue's own repo — so every build slot a host
