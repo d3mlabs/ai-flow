@@ -40,14 +40,19 @@ class AiFlow::Commands::BuildTest < Minitest::Test
     # `conflicts` are the unmerged paths a stopped rebase leaves: reported
     # by the first `--diff-filter=U` listing (before the agent), resolved
     # (empty) by every later one.
+    # `branch_commits` are the messages of the PR branch's commits since its
+    # merge-base with the base, oldest first — one by default, so no rebase
+    # squashes unless a test says the branch holds several.
     # `isolation` is the spawn strategy the workspace shape is read from
     # (nil: disposable worktrees, as the host-user strategy also gets).
     def initialize(dirty: true, workflows_patch: "", capture_patch: "", capture_staged: [], fail_on: [],
-      clean_dirs: [], dev_project: false, conflicts: [], hook_stderr: "simulated hook failure", isolation: nil)
+      clean_dirs: [], dev_project: false, conflicts: [], branch_commits: ["ai-flow /build: the feature"],
+      hook_stderr: "simulated hook failure", isolation: nil)
       @isolation = isolation
       @dirty = dirty
       @hook_stderr = hook_stderr
       @conflicts = conflicts
+      @branch_commits = branch_commits
       @conflicts_listed = false
       @workflows_patch = workflows_patch
       @capture_patch = capture_patch
@@ -127,6 +132,10 @@ class AiFlow::Commands::BuildTest < Minitest::Test
           end
         elsif argv.take(2) == %w[git rev-parse]
           argv.last == "origin/main" ? "#{BASE_SHA}\n" : "abc1234def5678\n"
+        elsif argv.take(2) == %w[git merge-base]
+          "#{BASE_SHA}\n"
+        elsif argv.take(3) == %w[git log -z]
+          @branch_commits.map { |message| "#{message}\n" }.join("\0")
         elsif argv.include?("--diff-filter=U")
           listed = @conflicts_listed
           @conflicts_listed = true
@@ -1348,8 +1357,44 @@ class AiFlow::Commands::BuildTest < Minitest::Test
     nil
   end
 
-  test "a rebase that stops again on a later commit is aborted and the run says to squash or resolve by hand" do
-    Given "a CONFLICTING PR whose rebase stops twice"
+  # ai-flow#240: each /build iteration lands a commit re-editing the regions
+  # the first introduced, so once the base moves under them every commit
+  # conflicts in turn and a rebase replaying them stops once per commit —
+  # the agent only ever saw the first stop. Squashed to one, the branch
+  # stops at most once.
+  test "a CONFLICTING PR whose branch holds several iteration commits is squashed to one before the rebase; the panel says so" do
+    Given "a PR of three iteration commits whose rebase stops on one file"
+    github = FakeGitHub.new
+    github.seed_permission("jpduchesne", "write")
+    github.seed_pull_request_state(REPO, 7, mergeable: false, base_ref: "main")
+    context = ContextBuilder.issue_comment(number: 7, body: "/build", pull_request: true)
+    executor = RecordingExecutor.new(
+      fail_on: ["rebase origin/main"], conflicts: ["docs/DECISIONS.md"],
+      branch_commits: ["ai-flow /build: the feature", "ai-flow /build: rename per review", "ai-flow /build: tighten"],
+    )
+    agent = FakeAgent.new(["<<<AI-FLOW:SEGMENT 1>>>\nResolved."])
+
+    When "iterating"
+    run_build(github: github, executor: executor, body: "/build", context: context, agent: agent)
+
+    Then "the branch is reset softly to the merge-base and committed with the first message before the rebase; one stop, continued and pushed"
+    lines = executor.command_lines
+    reset_at = T.must(lines.index("git reset --soft #{BASE_SHA}"))
+    commit_at = T.must(lines.index { |line| line.include?(" commit -m ai-flow /build: the feature") })
+    rebase_at = T.must(lines.index { |line| line.include?(" rebase origin/main") })
+    reset_at < commit_at
+    commit_at < rebase_at
+    lines.any? { |line| line.include?(" rebase --continue") }
+    lines.none? { |line| line.include?("rebase --abort") }
+    lines.include?("git push --force-with-lease")
+    github.comment_edits.fetch(55).include?("squashed 3 iteration commits, rebased onto `main` — 1 conflict resolved (docs/DECISIONS.md)")
+
+    Cleanup
+    nil
+  end
+
+  test "a rebase git cannot continue on the resolved tree is aborted, the branch untouched, and the run fails with git's words" do
+    Given "a CONFLICTING PR whose rebase --continue fails"
     github = FakeGitHub.new
     github.seed_permission("jpduchesne", "write")
     github.seed_pull_request_state(REPO, 7, mergeable: false, base_ref: "main")
@@ -1358,14 +1403,14 @@ class AiFlow::Commands::BuildTest < Minitest::Test
     agent = FakeAgent.new(["<<<AI-FLOW:SEGMENT 1>>>\nResolved."])
 
     When "iterating"
-    error = assert_raises(AiFlow::Rebase::StoppedAgainError) do
+    error = assert_raises(AiFlow::Rebase::ContinueFailedError) do
       run_build(github: github, executor: executor, body: "/build", context: context, agent: agent)
     end
 
-    Then "aborted, not pushed, and the message names the way out"
+    Then "aborted, not pushed, and the message carries git's words"
     executor.command_lines.any? { |line| line.include?(" rebase --abort") }
     executor.command_lines.none? { |line| line.start_with?("git push") }
-    error.message.include?("stopped again")
+    error.message.include?("rebase --continue onto main failed")
 
     Cleanup
     nil

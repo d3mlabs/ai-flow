@@ -323,20 +323,32 @@ With nothing outstanding and no instruction:
 A PR GitHub reports as not mergeable is rebased onto its base,
 dispatcher-side, as the App (ai-flow#148), after the checkout is
 provisioned (`dev deps install` reads the branch as pushed, never a tree
-with conflict markers in it — in dev's own repo that tree *is* dev): a
-rebase that applies cleanly
-runs straight through; one that stops leaves its conflict markers in the
-working tree, the agent is told which files carry them and that the
-tooling owns the rebase (resolve in place, never merge the base in, no
-`--continue`), and the tooling continues the rebase after the pass. The
-push is then `--force-with-lease` — the head moved — against the
-`origin/<branch>` the run fetched, so a push that landed on the PR
-meanwhile is refused rather than overwritten. Markers the agent left, or
-a stop on a later commit of the branch, abort the rebase and fail the run
-naming the files (squash or resolve by hand, then `/build` again); the
-branch is as it was. The panel's headline carries the rebase:
+with conflict markers in it — in dev's own repo that tree *is* dev). A
+rebase that applies cleanly runs straight through; one that stops leaves
+its conflict markers in the working tree, the agent is told which files
+carry them and that the tooling owns the rebase (resolve in place, never
+merge the base in, no `--continue`), and the tooling continues the rebase
+after the pass. The push is then `--force-with-lease` — the head moved —
+against the `origin/<branch>` the run fetched, so a push that landed on
+the PR meanwhile is refused rather than overwritten.
+
+A branch holding several commits since its merge-base with the base is
+squashed to one before the rebase starts. The squashed commit keeps the
+first commit's message and the co-author trailer of every requester the
+folded commits credited. One commit stops at most once, so the agent sees
+every conflict the branch has with the base in its one pass; a branch's
+iteration commits re-edit the same regions, and a rebase replaying them
+would stop on each in turn. The PR thread and its result panels remain
+the record of the iterations.
+
+Markers the agent left, or a `--continue` git refuses on the resolved
+tree, abort the rebase, undo the squash, and fail the run naming the files
+or quoting git; the branch is as it was. The panel's headline carries the
+rebase, and the squash when there was one:
 
 > ✅ **/build** — rebased onto `main` — 1 conflict resolved (docs/DECISIONS.md); head is abc1234.
+
+> ✅ **/build** — squashed 3 iteration commits, rebased onto `main` — 1 conflict resolved (docs/DECISIONS.md); head is abc1234.
 
 A bare `/build` on a conflicting PR with nothing else outstanding pushes a
 clean rebase without launching an agent.
