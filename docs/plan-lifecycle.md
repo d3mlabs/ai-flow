@@ -100,7 +100,7 @@ Everything ai-flow reads from or writes into issue bodies, in one place:
 | `manual: true` | spec entry | agent or human | `/split --apply` (assigns the champion) |
 | `Part of owner/repo#n.` | sub-issue body | `/split` at apply (thin templated body) | humans — decoration only; `/build` locates the parent via the native sub-issue relationship, not prose |
 | `Intended repo: owner/repo` | sub-issue body | `/split` fallback (App not installed on the target) | `/build --split` (skips the node), humans (install the App there, re-run `/split`) |
-| `<!-- ai-flow:build #n -->` | PR body | `/build` | Projects automation, humans |
+| `<!-- ai-flow:build #n base:<sha> -->` | PR body | `/build` (the sha on a stacked build: the dependency head the branch was cut from; rewritten with the base head after each `/build` rebase) | Projects automation, humans; `/build` on the PR (the sha is its rebases' fork point) |
 
 After apply, the decomposition is not in any body. It is three GitHub
 facts, read at run time and rendered where needed:

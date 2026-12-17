@@ -8,11 +8,14 @@ class AiFlow::RebaseTest < Minitest::Test
   IDENTITY = ["-c", "user.name=ai-flow[bot]", "-c", "user.email=bot@example"].freeze
   MERGE_BASE = "0bade000"
   HEAD = "4ead0000"
+  BASE_HEAD = "ba5e4ead"
+  UPSTREAM = "ab5700ea"
+  REBASE = "git #{IDENTITY.join(" ")} rebase --onto origin/main".freeze
 
   # Records git invocations. `fail_on` substrings make matching command
   # lines fail; `unmerged` is what each successive `--diff-filter=U`
   # listing answers (the last value repeats); `commits` are the messages
-  # of the branch's commits since the merge-base, oldest first, as the
+  # of the branch's commits above its fork point, oldest first, as the
   # `log -z` listing answers them.
   class RecordingExecutor < AiFlow::Executor
     attr_reader :command_lines, :envs
@@ -36,9 +39,9 @@ class AiFlow::RebaseTest < Minitest::Test
           listing = @unmerged.size > 1 ? @unmerged.shift : @unmerged.first
           listing.map { |path| "#{path}\n" }.join
         elsif argv.take(2) == %w[git merge-base]
-          "#{MERGE_BASE}\n"
+          argv.include?("--is-ancestor") ? "" : "#{MERGE_BASE}\n"
         elsif argv.take(2) == %w[git rev-parse]
-          "#{HEAD}\n"
+          argv.last == "origin/main" ? "#{BASE_HEAD}\n" : "#{HEAD}\n"
         elsif argv.take(3) == %w[git log -z]
           @commits.map { |message| "#{message}\n" }.join("\0")
         else
@@ -48,8 +51,8 @@ class AiFlow::RebaseTest < Minitest::Test
     end
   end
 
-  def onto(executor)
-    AiFlow::Rebase.onto("main", executor: executor, workdir: "/work", identity: IDENTITY)
+  def onto(executor, upstream: nil)
+    AiFlow::Rebase.onto("main", executor: executor, workdir: "/work", identity: IDENTITY, upstream: upstream)
   end
 
   test "onto fetches the base and rebases as the identity with no editor; a clean rebase has no conflicts and is not in progress" do
@@ -59,15 +62,67 @@ class AiFlow::RebaseTest < Minitest::Test
     When "starting the rebase"
     rebase = onto(executor)
 
-    Then "fetch, the branch's commits read, then rebase with the identity flags and GIT_EDITOR=true; the value reads clean"
+    Then "fetch, the base head read, the branch's commits read, then rebase with the identity flags and GIT_EDITOR=true; the value reads clean"
     executor.command_lines.fetch(0) == "git fetch origin main"
-    executor.command_lines.fetch(1) == "git merge-base origin/main HEAD"
-    executor.command_lines.fetch(2) == "git log -z --reverse --format=%B #{MERGE_BASE}..HEAD"
-    executor.command_lines.fetch(3) == "git #{IDENTITY.join(" ")} rebase origin/main"
-    executor.envs.fetch(3) == { "GIT_EDITOR" => "true" }
+    executor.command_lines.fetch(1) == "git rev-parse origin/main"
+    executor.command_lines.fetch(2) == "git merge-base origin/main HEAD"
+    executor.command_lines.fetch(3) == "git log -z --reverse --format=%B #{MERGE_BASE}..HEAD"
+    executor.command_lines.fetch(4) == "#{REBASE} #{MERGE_BASE}"
+    executor.envs.fetch(4) == { "GIT_EDITOR" => "true" }
     rebase.base == "main"
+    rebase.base_head == BASE_HEAD
     rebase.conflicts.empty?
     !rebase.in_progress?
+  end
+
+  # ai-flow#242: a stacked branch holds its dependency's commits by sha; once
+  # the dependency rewrote itself the merge-base falls below them, and a
+  # squash and rebase from there fold and replay the dependency. The
+  # recorded upstream is the fork point instead.
+  test "with an upstream the branch still holds, it is the fork point: the squash resets to it and the rebase replays what is above it" do
+    Given "a branch of two commits above a recorded upstream"
+    executor = RecordingExecutor.new(commits: ["ai-flow /build: the feature", "ai-flow /build: rename per review"])
+
+    When "starting the rebase from the upstream"
+    rebase = onto(executor, upstream: UPSTREAM)
+
+    Then "the upstream is checked as an ancestor, the log, the reset and the rebase all take it, and no merge-base is computed"
+    lines = executor.command_lines
+    lines.include?("git merge-base --is-ancestor #{UPSTREAM} HEAD")
+    lines.none? { |line| line == "git merge-base origin/main HEAD" }
+    lines.include?("git log -z --reverse --format=%B #{UPSTREAM}..HEAD")
+    lines.include?("git reset --soft #{UPSTREAM}")
+    lines.include?("#{REBASE} #{UPSTREAM}")
+    rebase.squashed == 2
+    rebase.unreachable_upstream.nil?
+  end
+
+  test "an upstream the branch no longer holds falls back to the merge-base and is reported, never fails the rebase" do
+    Given "a recorded upstream that is not an ancestor of the head — the branch was rewritten outside /build"
+    executor = RecordingExecutor.new(fail_on: ["--is-ancestor"])
+
+    When "starting the rebase from it"
+    rebase = onto(executor, upstream: UPSTREAM)
+
+    Then "the merge-base is the fork point, the rebase ran from it, and the value names the upstream it could not use"
+    lines = executor.command_lines
+    lines.include?("git merge-base origin/main HEAD")
+    lines.include?("git log -z --reverse --format=%B #{MERGE_BASE}..HEAD")
+    lines.include?("#{REBASE} #{MERGE_BASE}")
+    lines.none? { |line| line.include?(UPSTREAM) && !line.include?("--is-ancestor") }
+    rebase.unreachable_upstream == UPSTREAM
+    !rebase.in_progress?
+  end
+
+  test "with no upstream no ancestry is checked: the merge-base is the fork point" do
+    Given "a branch with nothing recorded"
+    executor = RecordingExecutor.new
+
+    When "starting the rebase"
+    onto(executor)
+
+    Then "no --is-ancestor call"
+    executor.command_lines.none? { |line| line.include?("--is-ancestor") }
   end
 
   test "a branch of one commit since the merge-base is rebased as it is: nothing squashed" do
@@ -99,7 +154,7 @@ class AiFlow::RebaseTest < Minitest::Test
     lines = executor.command_lines
     reset_at = T.must(lines.index("git reset --soft #{MERGE_BASE}"))
     commit_at = T.must(lines.index { |line| line.start_with?("git #{IDENTITY.join(" ")} commit -m ") })
-    rebase_at = T.must(lines.index("git #{IDENTITY.join(" ")} rebase origin/main"))
+    rebase_at = T.must(lines.index("#{REBASE} #{MERGE_BASE}"))
     T.must(lines.index("git rev-parse HEAD")) < reset_at
     reset_at < commit_at
     commit_at < rebase_at
@@ -120,12 +175,12 @@ class AiFlow::RebaseTest < Minitest::Test
     error.message.include?("squashed branch")
     error.message.include?("simulated failure")
     executor.command_lines.last == "git reset --soft #{HEAD}"
-    executor.command_lines.none? { |line| line.include?("rebase origin/main") }
+    executor.command_lines.none? { |line| line.include?("rebase --onto origin/main") }
   end
 
   test "an aborted rebase of a squashed branch moves the head back to the branch's commits" do
     Given "a squashed branch whose rebase stops, then is aborted"
-    executor = RecordingExecutor.new(fail_on: ["rebase origin/main"], unmerged: [["lib/x.rb"]], commits: ["first", "second"])
+    executor = RecordingExecutor.new(fail_on: ["rebase --onto origin/main"], unmerged: [["lib/x.rb"]], commits: ["first", "second"])
     rebase = onto(executor)
 
     When "aborting"
@@ -139,7 +194,7 @@ class AiFlow::RebaseTest < Minitest::Test
 
   test "an aborted rebase of a one-commit branch has no squash to undo" do
     Given "a one-commit branch whose rebase stops, then is aborted"
-    executor = RecordingExecutor.new(fail_on: ["rebase origin/main"], unmerged: [["lib/x.rb"]])
+    executor = RecordingExecutor.new(fail_on: ["rebase --onto origin/main"], unmerged: [["lib/x.rb"]])
     rebase = onto(executor)
 
     When "aborting"
@@ -151,7 +206,7 @@ class AiFlow::RebaseTest < Minitest::Test
 
   test "a rebase that stops on conflicts carries the unmerged paths and is in progress" do
     Given "a rebase that stops on two files"
-    executor = RecordingExecutor.new(fail_on: ["rebase origin/main"], unmerged: [["docs/DECISIONS.md", "lib/x.rb"]])
+    executor = RecordingExecutor.new(fail_on: ["rebase --onto origin/main"], unmerged: [["docs/DECISIONS.md", "lib/x.rb"]])
 
     When "starting the rebase"
     rebase = onto(executor)
@@ -164,20 +219,20 @@ class AiFlow::RebaseTest < Minitest::Test
 
   test "a rebase that fails for any reason but conflicts is aborted and raises FailedError with git's words" do
     Given "the rebase fails and nothing is unmerged — a dirty tree, an unknown ref"
-    executor = RecordingExecutor.new(fail_on: ["rebase origin/main"], unmerged: [[]])
+    executor = RecordingExecutor.new(fail_on: ["rebase --onto origin/main"], unmerged: [[]])
 
     When "starting the rebase"
     error = assert_raises(AiFlow::Rebase::FailedError) { onto(executor) }
 
     Then "it was aborted and the error carries git's words"
-    error.message.include?("git rebase origin/main failed")
+    error.message.include?("git rebase --onto origin/main failed")
     error.message.include?("simulated failure")
     executor.command_lines.last == "git #{IDENTITY.join(" ")} rebase --abort"
   end
 
   test "continue! runs rebase --continue with no editor once every path is merged" do
     Given "a stopped rebase whose markers the agent cleared"
-    executor = RecordingExecutor.new(fail_on: ["rebase origin/main"], unmerged: [["docs/DECISIONS.md"], []])
+    executor = RecordingExecutor.new(fail_on: ["rebase --onto origin/main"], unmerged: [["docs/DECISIONS.md"], []])
     rebase = onto(executor)
 
     When "continuing"
@@ -192,7 +247,7 @@ class AiFlow::RebaseTest < Minitest::Test
 
   test "continue! with markers still in the tree aborts and raises UnresolvedError naming the paths" do
     Given "a stopped rebase the agent did not resolve"
-    executor = RecordingExecutor.new(fail_on: ["rebase origin/main"], unmerged: [["docs/DECISIONS.md"]])
+    executor = RecordingExecutor.new(fail_on: ["rebase --onto origin/main"], unmerged: [["docs/DECISIONS.md"]])
     rebase = onto(executor)
 
     When "continuing"
@@ -208,7 +263,7 @@ class AiFlow::RebaseTest < Minitest::Test
 
   test "continue! that git refuses on the resolved tree aborts and raises ContinueFailedError with git's words" do
     Given "a stopped rebase whose --continue fails"
-    executor = RecordingExecutor.new(fail_on: ["rebase origin/main", "rebase --continue"], unmerged: [["docs/DECISIONS.md"], []])
+    executor = RecordingExecutor.new(fail_on: ["rebase --onto origin/main", "rebase --continue"], unmerged: [["docs/DECISIONS.md"], []])
     rebase = onto(executor)
 
     When "continuing"

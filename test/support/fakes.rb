@@ -275,12 +275,13 @@ class FakeGitHub < AiFlow::GitHub
     @review_threads[[owner_repo, number]] = threads
   end
 
-  # What `repos/<repo>/pulls/<n>` answers about the PR's mergeability and
-  # base — the iterate path reads both before touching the head branch.
-  def seed_pull_request_state(owner_repo, number, mergeable: nil, base_ref: "main", head_ref: "feature-branch")
+  # What `repos/<repo>/pulls/<n>` answers about the PR's mergeability,
+  # base and body — the iterate path reads them before touching the head
+  # branch (the body for the /build marker's recorded fork point).
+  def seed_pull_request_state(owner_repo, number, mergeable: nil, base_ref: "main", head_ref: "feature-branch", body: "")
     @pull_states ||= {}
     @pull_states[[owner_repo, number]] = {
-      "mergeable" => mergeable, "base" => { "ref" => base_ref }, "head" => { "ref" => head_ref },
+      "mergeable" => mergeable, "base" => { "ref" => base_ref }, "head" => { "ref" => head_ref }, "body" => body,
     }
   end
 

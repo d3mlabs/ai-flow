@@ -172,7 +172,7 @@ class AiFlow::Commands::BuildTest < Minitest::Test
   # nothing.
   class UnresolvedRebaseExecutor < RecordingExecutor
     def initialize(conflicts:)
-      super(fail_on: ["rebase origin/main"], conflicts: conflicts)
+      super(fail_on: ["rebase --onto origin/main"], conflicts: conflicts)
       @unresolved = conflicts
     end
 
@@ -377,6 +377,68 @@ class AiFlow::Commands::BuildTest < Minitest::Test
     T.must(merge_line).include?("-c user.name=ai-flow[bot]")
     T.must(merge_line).include?("merge --no-edit origin/ai/2-client-ui")
     github.calls.include?([:create_pull_request, REPO, "ai/7-carve-system", "ai/2-client-ui"])
+
+    Cleanup
+    nil
+  end
+
+  # ai-flow#242: a stacked branch holds its dependency's commits by sha, and
+  # the dependency rewrites itself on its own /build rebase. The PR
+  # remembers the commit it was cut from, so its rebases fork from there.
+  test "a stacked build records the dependency head it was cut from in its marker" do
+    Given "an issue and an open dependency PR"
+    github = FakeGitHub.new
+    github.seed_issue(REPO, 7, title: "Carve system", body: "# Carve system\n")
+    executor = RecordingExecutor.new
+
+    When "building on the dependency's head"
+    build_command(github: github, executor: executor)
+      .build_issue(github.issue(REPO, 7), base_prs: [stack_base_pr(1, REPO, "ai/1-server-api", github: github)])
+    lines = executor.command_lines
+
+    Then "the start commit is read between the detach and the branch, and the marker carries it"
+    read_at = T.must(lines.index("git rev-parse HEAD"))
+    T.must(lines.index("git checkout --detach origin/ai/1-server-api")) < read_at
+    read_at < T.must(lines.index("git checkout -B ai/7-carve-system"))
+    github.pull_request_bodies.fetch(0).include?("<!-- ai-flow:build #7 base:abc1234def5678 -->")
+
+    Cleanup
+    nil
+  end
+
+  test "a fan-in build records the merge it started from" do
+    Given "two open dependency PRs"
+    github = FakeGitHub.new
+    github.seed_issue(REPO, 7, title: "Carve system", body: "# Carve system\n")
+    executor = RecordingExecutor.new
+    bases = [stack_base_pr(1, REPO, "ai/1-server-api", github: github), stack_base_pr(2, REPO, "ai/2-client-ui", github: github)]
+
+    When "building on both"
+    build_command(github: github, executor: executor).build_issue(github.issue(REPO, 7), base_prs: bases)
+    lines = executor.command_lines
+
+    Then "the start commit is read after the merge, and the marker carries it"
+    T.must(lines.index { |line| line.include?(" merge --no-edit ") }) < T.must(lines.index("git rev-parse HEAD"))
+    github.pull_request_bodies.fetch(0).include?("<!-- ai-flow:build #7 base:abc1234def5678 -->")
+
+    Cleanup
+    nil
+  end
+
+  test "a build cut from a branch of the repo — the default branch, a merged dependency's base — records no fork point: nothing below its commits changes" do
+    Given "an issue with no dependency, and one whose dependency merged before dispatch"
+    github = FakeGitHub.new
+    github.seed_issue(REPO, 7, title: "Carve system", body: "# Carve system\n")
+    github.seed_pull_request(REPO, 1, head_ref: "ai/1-server-api", base_ref: "main", merged_at: "2026-11-18T18:35:55Z")
+
+    When "building both ways"
+    build_command(github: github, executor: RecordingExecutor.new).build_issue(github.issue(REPO, 7))
+    build_command(github: github, executor: RecordingExecutor.new)
+      .build_issue(github.issue(REPO, 7), base_prs: [github.pull_request(REPO, 1)])
+
+    Then "both markers name the issue alone"
+    github.pull_request_bodies.fetch(0).include?("<!-- ai-flow:build #7 -->")
+    github.pull_request_bodies.fetch(1).include?("<!-- ai-flow:build #7 -->")
 
     Cleanup
     nil
@@ -1188,7 +1250,7 @@ class AiFlow::Commands::BuildTest < Minitest::Test
     Then "the base was fetched and the head rebased as the bot, before the agent; the push is force-with-lease; the panel says so"
     lines = executor.command_lines
     lines.include?("git fetch origin main")
-    rebase = lines.index { |line| line.include?(" rebase origin/main") }
+    rebase = lines.index { |line| line.include?(" rebase --onto origin/main") }
     !rebase.nil?
     lines.fetch(rebase).start_with?("git -c user.name=ai-flow[bot]")
     rebase < lines.index { |line| line.include?("git add -A") }
@@ -1208,7 +1270,7 @@ class AiFlow::Commands::BuildTest < Minitest::Test
     github.seed_permission("jpduchesne", "write")
     github.seed_pull_request_state(REPO, 7, mergeable: false, base_ref: "main")
     context = ContextBuilder.issue_comment(number: 7, body: "/build fix merge conflicts", pull_request: true)
-    executor = RecordingExecutor.new(fail_on: ["rebase origin/main"], conflicts: ["docs/DECISIONS.md"])
+    executor = RecordingExecutor.new(fail_on: ["rebase --onto origin/main"], conflicts: ["docs/DECISIONS.md"])
     agent = FakeAgent.new(["<<<AI-FLOW:SEGMENT 1>>>\nKept both amendments in landing order."])
 
     When "iterating"
@@ -1238,7 +1300,7 @@ class AiFlow::Commands::BuildTest < Minitest::Test
     github.seed_permission("jpduchesne", "write")
     github.seed_pull_request_state(REPO, 7, mergeable: false, base_ref: "main")
     context = ContextBuilder.issue_comment(number: 7, body: "/build fix CI", pull_request: true)
-    executor = RecordingExecutor.new(fail_on: ["rebase origin/main"], conflicts: ["lib/dev/deps/pip_repository.rb"])
+    executor = RecordingExecutor.new(fail_on: ["rebase --onto origin/main"], conflicts: ["lib/dev/deps/pip_repository.rb"])
     agent = FakeAgent.new(["<<<AI-FLOW:SEGMENT 1>>>\nResolved."])
     dir = Dir.mktmpdir("ai-flow-build-test-")
     File.write(File.join(dir, "dev.yml"), "name: dev\n")
@@ -1250,7 +1312,7 @@ class AiFlow::Commands::BuildTest < Minitest::Test
     Then "dev deps install ran after the checkout and before git rebase, so it read a tree with no conflict markers"
     provision_at = T.must(lines.index("dev deps install"))
     T.must(lines.index { |line| line.include?("git checkout ") }) < provision_at
-    provision_at < T.must(lines.index { |line| line.include?(" rebase origin/main") })
+    provision_at < T.must(lines.index { |line| line.include?(" rebase --onto origin/main") })
 
     Cleanup
     FileUtils.rm_rf(dir)
@@ -1270,7 +1332,7 @@ class AiFlow::Commands::BuildTest < Minitest::Test
 
     Then "no agent ran; the rebased head is force-pushed and the panel says nothing else was outstanding"
     agent.prompts.empty?
-    executor.command_lines.any? { |line| line.include?(" rebase origin/main") }
+    executor.command_lines.any? { |line| line.include?(" rebase --onto origin/main") }
     executor.command_lines.include?("git push --force-with-lease")
     github.comment_edits.fetch(55).include?("rebased onto `main`")
     github.comment_edits.fetch(55).include?("Nothing else to address.")
@@ -1312,7 +1374,7 @@ class AiFlow::Commands::BuildTest < Minitest::Test
     github.seed_permission("jpduchesne", "write")
     github.seed_pull_request_state(REPO, 7, mergeable: false, base_ref: "main")
     context = ContextBuilder.issue_comment(number: 7, body: "/build fix merge conflicts", pull_request: true)
-    executor = RecordingExecutor.new(fail_on: ["rebase origin/main"], conflicts: ["lib/dev/deps/accessor.rb"])
+    executor = RecordingExecutor.new(fail_on: ["rebase --onto origin/main"], conflicts: ["lib/dev/deps/accessor.rb"])
     invariants = AiFlow::OrgInvariants.new(executor: FakeInvariantsExecutor.new(stdout: "- [x] rule\n") { |argv| executor.command_lines << argv.join(" ") })
     agent = FakeAgent.new(["<<<AI-FLOW:SEGMENT 1>>>\nResolved."])
 
@@ -1321,7 +1383,7 @@ class AiFlow::Commands::BuildTest < Minitest::Test
 
     Then "the read precedes the rebase, and the prompt carries the block"
     read_at = T.must(executor.command_lines.index("dev learnings invariants"))
-    rebase_at = T.must(executor.command_lines.index { |line| line.include?("rebase origin/main") })
+    rebase_at = T.must(executor.command_lines.index { |line| line.include?("rebase --onto origin/main") })
     read_at < rebase_at
     T.must(agent.prompts.first).include?("ORG INVARIANTS")
 
@@ -1339,7 +1401,7 @@ class AiFlow::Commands::BuildTest < Minitest::Test
     github.seed_permission("jpduchesne", "write")
     github.seed_pull_request_state(REPO, 7, mergeable: false, base_ref: "main")
     context = ContextBuilder.issue_comment(number: 7, body: "/build fix merge conflicts", pull_request: true)
-    executor = RecordingExecutor.new(fail_on: ["rebase origin/main"], conflicts: ["docs/DECISIONS.md"])
+    executor = RecordingExecutor.new(fail_on: ["rebase --onto origin/main"], conflicts: ["docs/DECISIONS.md"])
     agent = FakeAgent.new([]) { raise AiFlow::Agent::Error, "agent run made no tool call on a pass meant to change the checkout" }
 
     When "iterating"
@@ -1369,7 +1431,7 @@ class AiFlow::Commands::BuildTest < Minitest::Test
     github.seed_pull_request_state(REPO, 7, mergeable: false, base_ref: "main")
     context = ContextBuilder.issue_comment(number: 7, body: "/build", pull_request: true)
     executor = RecordingExecutor.new(
-      fail_on: ["rebase origin/main"], conflicts: ["docs/DECISIONS.md"],
+      fail_on: ["rebase --onto origin/main"], conflicts: ["docs/DECISIONS.md"],
       branch_commits: ["ai-flow /build: the feature", "ai-flow /build: rename per review", "ai-flow /build: tighten"],
     )
     agent = FakeAgent.new(["<<<AI-FLOW:SEGMENT 1>>>\nResolved."])
@@ -1381,7 +1443,7 @@ class AiFlow::Commands::BuildTest < Minitest::Test
     lines = executor.command_lines
     reset_at = T.must(lines.index("git reset --soft #{BASE_SHA}"))
     commit_at = T.must(lines.index { |line| line.include?(" commit -m ai-flow /build: the feature") })
-    rebase_at = T.must(lines.index { |line| line.include?(" rebase origin/main") })
+    rebase_at = T.must(lines.index { |line| line.include?(" rebase --onto origin/main") })
     reset_at < commit_at
     commit_at < rebase_at
     lines.any? { |line| line.include?(" rebase --continue") }
@@ -1393,13 +1455,147 @@ class AiFlow::Commands::BuildTest < Minitest::Test
     nil
   end
 
+  # ai-flow#242: dev#1050 was cut from dev#1047's head; 1047 rebased itself
+  # and merged, and 1050's /build squashed 1047's old commits into its own
+  # (under 1047's title) and replayed them against main — nine conflicts,
+  # most of 1047 against itself. The marker's recorded sha is the fork
+  # point instead, and after the rebase it records the base head.
+  test "a CONFLICTING stacked PR squashes and rebases from the fork point its marker records, then records the base head it now sits on" do
+    Given "a stacked PR whose marker holds the dependency head it was cut from"
+    upstream = "ab5700ea000000000000000000000000000000ea"
+    github = FakeGitHub.new
+    github.seed_permission("jpduchesne", "write")
+    github.seed_pull_request_state(
+      REPO, 7, mergeable: false, base_ref: "main",
+      body: "Implements https://github.com/#{REPO}/issues/3.\n\nCloses #{REPO}#3\n\n<!-- ai-flow:build #3 base:#{upstream} -->\n",
+    )
+    context = ContextBuilder.issue_comment(number: 7, body: "/build", pull_request: true)
+    executor = RecordingExecutor.new(
+      fail_on: ["rebase --onto origin/main"], conflicts: ["docs/DECISIONS.md"],
+      branch_commits: ["ai-flow /build: the feature", "ai-flow /build: rename per review"],
+    )
+    agent = FakeAgent.new(["<<<AI-FLOW:SEGMENT 1>>>\nResolved."])
+
+    When "iterating"
+    run_build(github: github, executor: executor, body: "/build", context: context, agent: agent)
+    lines = executor.command_lines
+    patched = github.api_payloads.select { |path, method, _| method == "PATCH" && path == "repos/#{REPO}/pulls/7" }
+
+    Then "the squash resets to the recorded sha, the rebase replays only what is above it, and the marker now records origin/main's head"
+    lines.include?("git merge-base --is-ancestor #{upstream} HEAD")
+    lines.include?("git reset --soft #{upstream}")
+    lines.any? { |line| line.end_with?(" rebase --onto origin/main #{upstream}") }
+    lines.none? { |line| line == "git merge-base origin/main HEAD" }
+    patched.size == 1
+    T.must(patched.first).fetch(2).fetch(:body) ==
+      "Implements https://github.com/#{REPO}/issues/3.\n\nCloses #{REPO}#3\n\n<!-- ai-flow:build #3 base:#{BASE_SHA} -->\n"
+    !github.comment_edits.fetch(55).include?("⚠️")
+
+    Cleanup
+    nil
+  end
+
+  test "a bare /build's clean rebase of a stacked PR records the base head too" do
+    Given "a stacked PR, nothing else outstanding, a rebase that applies cleanly"
+    github = FakeGitHub.new
+    github.seed_permission("jpduchesne", "write")
+    github.seed_pull_request_state(REPO, 7, mergeable: false, base_ref: "main", body: "<!-- ai-flow:build #3 base:ab5700ea -->")
+    context = ContextBuilder.issue_comment(number: 7, body: "/build", pull_request: true)
+    executor = RecordingExecutor.new
+
+    When "iterating"
+    run_build(github: github, executor: executor, body: "/build", context: context, agent: FakeAgent.new([]))
+    patched = github.api_payloads.select { |path, method, _| method == "PATCH" && path == "repos/#{REPO}/pulls/7" }
+
+    Then "the marker is rewritten with origin/main's head after the push"
+    executor.command_lines.any? { |line| line.end_with?(" rebase --onto origin/main ab5700ea") }
+    patched.map { |_, _, payload| payload.fetch(:body) } == ["<!-- ai-flow:build #3 base:#{BASE_SHA} -->"]
+
+    Cleanup
+    nil
+  end
+
+  test "a recorded fork point the branch no longer holds falls back to the merge-base, says so on the panel, and is replaced by the base head" do
+    Given "a stacked PR whose branch was rewritten outside /build, so the recorded sha is not in its history"
+    github = FakeGitHub.new
+    github.seed_permission("jpduchesne", "write")
+    github.seed_pull_request_state(REPO, 7, mergeable: false, base_ref: "main", body: "<!-- ai-flow:build #3 base:ab5700ea -->")
+    context = ContextBuilder.issue_comment(number: 7, body: "/build", pull_request: true)
+    executor = RecordingExecutor.new(fail_on: ["--is-ancestor"])
+
+    When "iterating"
+    run_build(github: github, executor: executor, body: "/build", context: context, agent: FakeAgent.new([]))
+    panel = github.comment_edits.fetch(55)
+    patched = github.api_payloads.select { |path, method, _| method == "PATCH" && path == "repos/#{REPO}/pulls/7" }
+
+    Then "the rebase ran from the merge-base, the push happened, the panel warns naming the sha, and the marker heals"
+    executor.command_lines.any? { |line| line.end_with?(" rebase --onto origin/main #{BASE_SHA}") }
+    executor.command_lines.include?("git push --force-with-lease")
+    panel.include?("rebased onto `main`")
+    panel.include?("⚠️")
+    panel.include?("`ab5700e`")
+    panel.include?("merge-base")
+    panel.include?("`#{BASE_SHA[0, 7]}`")
+    patched.map { |_, _, payload| payload.fetch(:body) } == ["<!-- ai-flow:build #3 base:#{BASE_SHA} -->"]
+
+    Cleanup
+    nil
+  end
+
+  test "a PR whose marker records no fork point, or has no marker, rebases from the merge-base and its body is left alone" do
+    Given "a PR opened before fork points were recorded, and one a human opened"
+    github = FakeGitHub.new
+    github.seed_permission("jpduchesne", "write")
+    github.seed_pull_request_state(REPO, 7, mergeable: false, base_ref: "main", body: "Closes #3\n\n<!-- ai-flow:build #3 -->\n")
+    github.seed_pull_request_state(REPO, 8, mergeable: false, base_ref: "main", body: "A human's PR.")
+    executor = RecordingExecutor.new
+
+    When "iterating both"
+    run_build(
+      github: github, executor: executor, body: "/build",
+      context: ContextBuilder.issue_comment(number: 7, body: "/build", pull_request: true), agent: FakeAgent.new([]),
+    )
+    run_build(
+      github: github, executor: executor, body: "/build",
+      context: ContextBuilder.issue_comment(number: 8, body: "/build", pull_request: true), agent: FakeAgent.new([]),
+    )
+
+    Then "no ancestry check, the merge-base is the fork point, and no body is patched"
+    executor.command_lines.none? { |line| line.include?("--is-ancestor") }
+    executor.command_lines.count { |line| line.end_with?(" rebase --onto origin/main #{BASE_SHA}") } == 2
+    github.api_payloads.none? { |path, method, _| method == "PATCH" && path.include?("/pulls/") }
+
+    Cleanup
+    nil
+  end
+
+  test "an aborted rebase leaves the marker as it was: the branch still forks from the recorded sha" do
+    Given "a stacked PR whose markers the agent did not clear"
+    github = FakeGitHub.new
+    github.seed_permission("jpduchesne", "write")
+    github.seed_pull_request_state(REPO, 7, mergeable: false, base_ref: "main", body: "<!-- ai-flow:build #3 base:ab5700ea -->")
+    context = ContextBuilder.issue_comment(number: 7, body: "/build", pull_request: true)
+    executor = UnresolvedRebaseExecutor.new(conflicts: ["docs/DECISIONS.md"])
+
+    When "iterating"
+    assert_raises(AiFlow::Rebase::UnresolvedError) do
+      run_build(github: github, executor: executor, body: "/build", context: context, agent: FakeAgent.new(["<<<AI-FLOW:SEGMENT 1>>>\nCould not decide."]))
+    end
+
+    Then "no body patch"
+    github.api_payloads.none? { |path, method, _| method == "PATCH" && path.include?("/pulls/") }
+
+    Cleanup
+    nil
+  end
+
   test "a rebase git cannot continue on the resolved tree is aborted, the branch untouched, and the run fails with git's words" do
     Given "a CONFLICTING PR whose rebase --continue fails"
     github = FakeGitHub.new
     github.seed_permission("jpduchesne", "write")
     github.seed_pull_request_state(REPO, 7, mergeable: false, base_ref: "main")
     context = ContextBuilder.issue_comment(number: 7, body: "/build", pull_request: true)
-    executor = RecordingExecutor.new(fail_on: ["rebase origin/main", "rebase --continue"], conflicts: ["docs/DECISIONS.md"])
+    executor = RecordingExecutor.new(fail_on: ["rebase --onto origin/main", "rebase --continue"], conflicts: ["docs/DECISIONS.md"])
     agent = FakeAgent.new(["<<<AI-FLOW:SEGMENT 1>>>\nResolved."])
 
     When "iterating"
@@ -2508,6 +2704,47 @@ class AiFlow::Commands::BuildTest < Minitest::Test
       AiFlow::Commands::Build::Outcome::AlreadyOpen.new(pull_request: stack_base_pr(5, "d3mlabs/demo", "ai/5-x")).trailer
     trailer.parse("/build\n\n> ⏳ ai-flow is running").nil?
     trailer.parse("").nil?
+
+    Cleanup
+    nil
+  end
+
+  # The marker is /build's stamp on the PR body: the issue it implements,
+  # and for a stacked build the commit the branch was cut from, read back
+  # as the fork point of every rebase (ai-flow#242). One type owns both
+  # directions so the wire form cannot drift between writer and reader.
+  test "a marker round-trips through a PR body, with and without a fork point" do
+    Given "a stacked build's marker and a default-branch build's"
+    marker = AiFlow::Commands::Build::Marker
+    stacked = marker.new(issue_number: 7, upstream: "ab5700ea000000000000000000000000000000ea")
+    plain = marker.new(issue_number: 7, upstream: nil)
+
+    When "rendered and read back"
+    parsed_stacked = T.must(marker.parse("Closes d3mlabs/demo#7\n\n#{stacked}\n"))
+    parsed_plain = T.must(marker.parse("Closes d3mlabs/demo#7\n\n#{plain}\n"))
+
+    Then
+    stacked.to_s == "<!-- ai-flow:build #7 base:ab5700ea000000000000000000000000000000ea -->"
+    plain.to_s == "<!-- ai-flow:build #7 -->"
+    assert_value_semantics(parsed_stacked, equal_to: stacked, unequal_to: [plain])
+    parsed_plain == plain
+    parsed_stacked.upstream == "ab5700ea000000000000000000000000000000ea"
+    parsed_plain.upstream.nil?
+
+    Cleanup
+    nil
+  end
+
+  test "a body without a marker parses to nil; a marker with a new fork point replaces the old one in place" do
+    Given "a body carrying a marker among other text"
+    marker = AiFlow::Commands::Build::Marker
+    body = "Implements x.\n\n<!-- ai-flow:build #7 base:ab5700ea -->\n\nCoordinated PRs from this build:\n- y\n"
+
+    Expect
+    marker.parse("A human's PR body.").nil?
+    marker.parse("<!-- ai-flow:outcome kind=busy -->").nil?
+    T.must(marker.parse(body)).with_upstream("ba5e4ead").write_into(body) ==
+      "Implements x.\n\n<!-- ai-flow:build #7 base:ba5e4ead -->\n\nCoordinated PRs from this build:\n- y\n"
 
     Cleanup
     nil
