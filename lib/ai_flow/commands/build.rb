@@ -61,6 +61,81 @@ module AiFlow
       # commit; the diff surfaces in the result panel as a suggested patch.
       WORKFLOWS_DIR = ".github/workflows"
 
+      # /build's stamp on the PR body, `<!-- ai-flow:build #N base:<sha> -->`:
+      # the issue the PR implements, and — for a stacked build — the commit
+      # the branch was cut from: the dependency's head, or the fan-in merge
+      # of several. Projects automation reads the issue; the PR's own
+      # rebases read the sha as the branch's upstream, the commit everything
+      # above is the branch's own (ai-flow#242): a stacked branch holds its
+      # dependency's commits by sha, and once the dependency rewrote itself
+      # the merge-base with the base falls below them. After a rebase the
+      # sha is the base head the branch was moved onto. A build cut from a
+      # branch of the repo records none — nothing below its commits changes,
+      # so the merge-base is its fork point.
+      class Marker
+        extend T::Sig
+        include ValueEquality::Derived
+
+        PATTERN = /<!-- ai-flow:build #(?<issue>\d+)(?: base:(?<upstream>\h{7,40}))? -->/
+
+        # @return [Integer] the issue the PR implements
+        sig { returns(Integer) }
+        attr_reader :issue_number
+
+        # @return [String, nil] the sha the branch's own commits sit on;
+        #   nil for a build cut from a branch of the repo
+        sig { returns(T.nilable(String)) }
+        attr_reader :upstream
+
+        # @param issue_number [Integer]
+        # @param upstream [String, nil]
+        sig { params(issue_number: Integer, upstream: T.nilable(String)).void }
+        def initialize(issue_number:, upstream:)
+          @issue_number = issue_number
+          @upstream = upstream
+        end
+
+        sig { override.returns(T::Array[Object]) }
+        def equality_members
+          [@issue_number, @upstream]
+        end
+
+        class << self
+          extend T::Sig
+
+          # @param body [String] a PR body, as fetched
+          # @return [Marker, nil] nil when the body carries no marker — a
+          #   PR /build did not open
+          sig { params(body: String).returns(T.nilable(Marker)) }
+          def parse(body)
+            match = PATTERN.match(body)
+            return nil unless match
+
+            new(issue_number: Integer(T.must(match[:issue])), upstream: match[:upstream])
+          end
+        end
+
+        # @param upstream [String] the sha the branch's commits sit on now
+        # @return [Marker] this marker recording it
+        sig { params(upstream: String).returns(Marker) }
+        def with_upstream(upstream)
+          Marker.new(issue_number: issue_number, upstream: upstream)
+        end
+
+        # @param body [String] a PR body carrying a marker
+        # @return [String] the body with its marker replaced by this one
+        sig { params(body: String).returns(String) }
+        def write_into(body)
+          body.sub(PATTERN, to_s)
+        end
+
+        # @return [String] the HTML comment
+        sig { returns(String) }
+        def to_s
+          base = upstream ? " base:#{upstream}" : ""
+          "<!-- ai-flow:build ##{issue_number}#{base} -->"
+        end
+      end
 
       # What building one plan issue produced. Sealed so the issue-mode
       # panel and the --split orchestrator dispatch exhaustively instead of
@@ -440,8 +515,10 @@ module AiFlow
       end
       def build_in_workspaces(code_repos, issue, issue_repo, branch, bases_by_repo, extra_instruction)
         in_workspaces(code_repos) do |checkouts|
+          upstreams = T.let({}, T::Hash[String, String])
           checkouts.each do |repo, checkout|
-            stack_on_bases(checkout, bases_by_repo.fetch(repo, []))
+            upstream = stack_on_bases(checkout, bases_by_repo.fetch(repo, []))
+            upstreams[repo] = upstream if upstream
             create_branch(checkout, branch)
             @provisioner.provision(repo, checkout)
           end
@@ -487,6 +564,7 @@ module AiFlow
               repo, issue_repo, issue, branch,
               primary: repo == primary_repo,
               base: base_branch_for(repo, bases_by_repo.fetch(repo, [])),
+              upstream: upstreams[repo],
             )
             [repo, pr, body]
           end
@@ -589,10 +667,9 @@ module AiFlow
             return
           elsif !rebase.in_progress?
             sha = commit_and_push(segment, rebased: true)
-            @result_writer.write(
-              @context,
-              [[segment, "✅ **/build** — #{rebase_note(rebase)}; head is #{commit_link(T.must(sha))}. Nothing else to address."]],
-            )
+            record_fork_point(rebase)
+            headline = "✅ **/build** — #{rebase_note(rebase)}; head is #{commit_link(T.must(sha))}. Nothing else to address."
+            @result_writer.write(@context, [[segment, ([headline] + rebase_warnings(rebase)).join("\n\n")]])
             return
           end
         end
@@ -622,6 +699,7 @@ module AiFlow
         workflows_patch = extract_workflows_patch(@workdir)
         rebase.continue! if rebase&.in_progress?
         sha = commit_and_push(segment, rebased: !rebase.nil?)
+        record_fork_point(rebase) if rebase
         capture_notes = landed_capture_notes(capture, output)
         reply_to_threads(threads, parsed, sha)
         @result_writer.write(
@@ -635,10 +713,13 @@ module AiFlow
       # the verdict) is rebased onto its base before the agent runs
       # (ai-flow#148): the policy is here, the git is Rebase's. A branch of
       # several iteration commits is squashed to one first, so the rebase
-      # stops at most once. Stopped on conflicts, the markers
-      # stay in the working tree for the agent; Build continues the rebase
-      # after the pass. Resolution never takes the shape of a merge of the
-      # base into the branch (the org's rebase-onto-base rule).
+      # stops at most once. Both start from the fork point the PR's marker
+      # records when it does (a stacked branch: the dependency head it was
+      # cut from, ai-flow#242), else from the merge-base. Stopped on
+      # conflicts, the markers stay in the working tree for the agent;
+      # Build continues the rebase after the pass. Resolution never takes
+      # the shape of a merge of the base into the branch (the org's
+      # rebase-onto-base rule).
       #
       # @return [Rebase, nil] nil when the PR needs no rebase
       # @raise [Rebase::FailedError] a rebase that stopped for any reason but conflicts
@@ -648,7 +729,31 @@ module AiFlow
         return nil unless pull["mergeable"] == false
 
         base = pull.dig("base", "ref") || @github.default_branch(@context.owner_repo)
-        Rebase.onto(base, executor: @executor, workdir: @workdir, identity: CommitIdentity.git_flags(@github))
+        marker = Marker.parse(pull["body"].to_s)
+        Rebase.onto(
+          base, executor: @executor, workdir: @workdir, identity: CommitIdentity.git_flags(@github),
+          upstream: marker&.upstream,
+        )
+      end
+
+      # Once a rebase is pushed, the branch's own commits sit on the base
+      # head it was moved onto: a marker recording a fork point is rewritten
+      # with it, so the next rebase forks from there (ai-flow#242) — the
+      # dependency's commits the branch used to hold are the base's now. A
+      # marker recording none, or no marker, is left alone: the merge-base
+      # is that branch's fork point. Re-read now, not kept from the
+      # pre-rebase read: the body may have moved under a long pass.
+      #
+      # @param rebase [Rebase] the rebase this run pushed
+      # @return [void]
+      sig { params(rebase: Rebase).void }
+      def record_fork_point(rebase)
+        path = "repos/#{@context.owner_repo}/pulls/#{@context.number}"
+        body = @github.api(path)["body"].to_s
+        marker = Marker.parse(body)
+        return unless marker&.upstream
+
+        @github.api(path, method: "PATCH", payload: { body: marker.with_upstream(rebase.base_head).write_into(body) })
       end
 
       # The panel's clause for a rebase this run made: the squash that
@@ -666,6 +771,26 @@ module AiFlow
 
         "#{squash}rebased onto `#{rebase.base}` — #{conflicts.size} conflict#{"s" unless conflicts.size == 1} resolved " \
           "(#{conflicts.join(", ")})"
+      end
+
+      # The recorded fork point the rebase could not use, as a panel block:
+      # the branch was rewritten outside /build, or the commit is gone. The
+      # rebase went ahead from the merge-base — the pre-ai-flow#242
+      # behavior, which replays a rewritten dependency on a stacked
+      # branch — and the marker now records the base head, so this is said
+      # once.
+      #
+      # @param rebase [Rebase]
+      # @return [Array<String>] zero or one blocks
+      sig { params(rebase: Rebase).returns(T::Array[String]) }
+      def rebase_warnings(rebase)
+        upstream = rebase.unreachable_upstream
+        return [] unless upstream
+
+        ["⚠️ The PR's recorded fork point `#{upstream[0, 7]}` is not in the branch's history (the branch was " \
+         "rewritten outside /build, or the commit is gone), so the rebase forked from the merge-base with " \
+         "`#{rebase.base}` instead — a stacked branch whose dependency rewrote itself may have replayed its " \
+         "commits. The PR now records `#{rebase.base_head[0, 7]}`, the base head it sits on."]
       end
 
       # @return [String] the PR head branch, checked out in the job checkout
@@ -959,7 +1084,8 @@ module AiFlow
         # This mode always iterates an existing PR, so a patch always gets
         # the apply-command form.
         patch_notes = workflows_patch ? [workflows_apply_note(pull_request_url, workflows_patch)] : []
-        ([headline] + (summary ? [summary] : []) + capture_notes + patch_notes).join("\n\n")
+        warnings = rebase ? rebase_warnings(rebase) : []
+        ([headline] + (summary ? [summary] : []) + warnings + capture_notes + patch_notes).join("\n\n")
       end
 
       # @return [String] the PR under iteration — this mode only runs on PR
@@ -1354,10 +1480,13 @@ module AiFlow
       # @param checkout [String]
       # @param base_prs [Array<GitHub::PullRequest>] dependency PRs in this
       #   checkout's repo, dependency order
-      # @return [void]
-      sig { params(checkout: String, base_prs: T::Array[GitHub::PullRequest]).void }
+      # @return [String, nil] the commit the checkout was moved onto when it
+      #   stacked on open dependency heads — the branch's upstream, for the
+      #   PR marker (ai-flow#242); nil when it starts from a branch of the
+      #   repo, whose merge-base is the fork point
+      sig { params(checkout: String, base_prs: T::Array[GitHub::PullRequest]).returns(T.nilable(String)) }
       def stack_on_bases(checkout, base_prs)
-        return if base_prs.empty?
+        return nil if base_prs.empty?
 
         # A merged dependency is already on its base branch; its head is
         # gone. Stack on the open ones; with none left, start from the
@@ -1371,7 +1500,7 @@ module AiFlow
           start = T.must(merged_bases.last).base_ref
           run!(["git", "fetch", "origin", start], chdir: checkout)
           run!(["git", "checkout", "--detach", "origin/#{start}"], chdir: checkout)
-          return
+          return nil
         end
         run!(["git", "fetch", "origin", *heads], chdir: checkout)
         run!(["git", "checkout", "--detach", "origin/#{heads.fetch(0)}"], chdir: checkout)
@@ -1380,6 +1509,8 @@ module AiFlow
           # the bot creates.
           run!(["git", *CommitIdentity.git_flags(@github), "merge", "--no-edit", "origin/#{head}"], chdir: checkout)
         end
+        sha, = @executor.capture("git", "rev-parse", "HEAD", chdir: checkout)
+        sha.strip
       end
 
       # @return [String] the issue-mode pass's prompt
@@ -1555,15 +1686,18 @@ module AiFlow
       #
       # @param base [String, nil] the branch the PR opens against — a
       #   stacked build's last base head; nil means the default branch
+      # @param upstream [String, nil] the commit a stacked branch was cut
+      #   from, recorded in the marker as its rebases' fork point; nil for
+      #   a branch cut from a branch of the repo
       # @return [Array(AiFlow::GitHub::PullRequest, String)] the created PR
       #   and its body as posted (the cross-link pass appends to it)
       sig do
         params(
           code_repo: String, issue_repo: String, issue: GitHub::Issue, branch: String,
-          primary: T::Boolean, base: T.nilable(String)
+          primary: T::Boolean, base: T.nilable(String), upstream: T.nilable(String)
         ).returns([GitHub::PullRequest, String])
       end
-      def open_pull_request(code_repo, issue_repo, issue, branch, primary:, base: nil)
+      def open_pull_request(code_repo, issue_repo, issue, branch, primary:, base: nil, upstream: nil)
         requested_by = @context.commenter_login ? "Requested by @#{@context.commenter_login}.\n\n" : ""
         back_reference = primary ? "Closes" : "Part of"
         body = <<~BODY
@@ -1571,7 +1705,7 @@ module AiFlow
 
           #{requested_by}#{back_reference} #{issue_repo}##{issue.number}
 
-          <!-- ai-flow:build ##{issue.number} -->
+          #{Marker.new(issue_number: issue.number, upstream: upstream)}
         BODY
         pr = @github.create_pull_request(
           code_repo,

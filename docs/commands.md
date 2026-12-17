@@ -336,19 +336,36 @@ after the pass. The push is then `--force-with-lease` — the head moved —
 against the `origin/<branch>` the run fetched, so a push that landed on
 the PR meanwhile is refused rather than overwritten.
 
-A branch holding several commits since its merge-base with the base is
-squashed to one before the rebase starts. The squashed commit keeps the
-first commit's message and the co-author trailer of every requester the
-folded commits credited. One commit stops at most once, so the agent sees
-every conflict the branch has with the base in its one pass; a branch's
-iteration commits re-edit the same regions, and a rebase replaying them
-would stop on each in turn. The PR thread and its result panels remain
-the record of the iterations.
+A branch holding several commits above its fork point is squashed to one
+before the rebase starts. The squashed commit keeps the first commit's
+message and the co-author trailer of every requester the folded commits
+credited. One commit stops at most once, so the agent sees every conflict
+the branch has with the base in its one pass; a branch's iteration
+commits re-edit the same regions, and a rebase replaying them would stop
+on each in turn. The PR thread and its result panels remain the record of
+the iterations.
+
+The fork point — the commit everything above is the branch's own — is
+the sha the PR's marker records, `<!-- ai-flow:build #n base:<sha> -->`,
+when it records one; otherwise the branch's merge-base with the base. A
+stacked build (`Depends on:` an open PR) records the dependency head it
+was cut from (the merge of them, for a fan-in), because the stacked branch
+holds the dependency's commits by sha and the dependency rewrites itself
+on its own `/build` rebase: the old commits are then on no branch, the
+merge-base falls below them, and a squash and rebase from there would fold
+the dependency into the stacked branch and replay it against the base's
+copy. A build cut from a branch of the repo records no sha — nothing below
+its commits changes, so the merge-base is its fork point. Once a rebase is
+pushed, a marker recording a sha is rewritten with the base head the
+branch now sits on, so the next rebase forks from there. A recorded sha
+the branch no longer holds (the branch was rewritten outside `/build`)
+falls back to the merge-base with a warning on the panel, and the marker
+is rewritten the same way.
 
 Markers the agent left, or a `--continue` git refuses on the resolved
 tree, abort the rebase, undo the squash, and fail the run naming the files
-or quoting git; the branch is as it was. The panel's headline carries the
-rebase, and the squash when there was one:
+or quoting git; the branch is as it was, its marker untouched. The panel's
+headline carries the rebase, and the squash when there was one:
 
 > ✅ **/build** — rebased onto `main` — 1 conflict resolved (docs/DECISIONS.md); head is abc1234.
 
@@ -500,6 +517,13 @@ Mechanics, per target repo of the dependent:
   build re-reads every base at dispatch and again when it opens its PR:
   a merged dependency is skipped for stacking (its work is on its base
   branch already) and the PR opens against that base branch.
+
+A stacked PR's marker records the commit its branch was cut from (`<!--
+ai-flow:build #n base:<sha> -->`). The stacked branch holds the
+dependency's commits by sha, and the dependency's own `/build` rebase
+rewrites them; the recorded sha is what lets the stacked PR's later
+rebases replay only its own commits (see *On a PR — iterate* under
+`/build`).
 
 Merging is meant to follow the dependency order, and GitHub makes that
 mechanical: when a base branch is deleted on merge, GitHub retargets the

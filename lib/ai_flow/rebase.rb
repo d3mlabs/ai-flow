@@ -20,6 +20,17 @@ module AiFlow
   # commits re-edit the same regions, and a rebase replaying them would
   # stop on each in turn.
   #
+  # Both the squash and the rebase start from the branch's fork point: the
+  # commit everything above is the branch's own. That is the recorded
+  # upstream when the caller has one — a stacked branch was cut from a
+  # dependency's head, and holds that dependency's commits by sha; once
+  # the dependency rewrote itself (its own rebase onto its base) those
+  # commits are on no branch, the merge-base falls below them, and a
+  # squash from the merge-base folds the dependency into the branch while
+  # the rebase replays it against the base's copy (ai-flow#242). With no
+  # upstream, or one the branch no longer holds, the merge-base with the
+  # base is the fork point.
+  #
   # Runs as the given identity (the App), so replayed commits keep their
   # author and carry the bot as committer, and with no editor, so a
   # `--continue` never waits on a message prompt. Every failure aborts the
@@ -52,11 +63,22 @@ module AiFlow
     sig { returns(T::Array[String]) }
     attr_reader :conflicts
 
-    # The number of iteration commits the branch held since its merge-base
-    # with the base, folded into one before the rebase; 0 when it held one
-    # commit and was rebased as it was.
+    # The number of iteration commits the branch held above its fork
+    # point, folded into one before the rebase; 0 when it held one commit
+    # and was rebased as it was.
     sig { returns(Integer) }
     attr_reader :squashed
+
+    # The base's head as fetched — the commit the branch sits on once the
+    # rebase applied, and the fork point of its next rebase.
+    sig { returns(String) }
+    attr_reader :base_head
+
+    # The recorded upstream the branch no longer holds, when the rebase
+    # fell back to the merge-base for its fork point; nil when the
+    # upstream was used, or none was given.
+    sig { returns(T.nilable(String)) }
+    attr_reader :unreachable_upstream
 
     class << self
       extend T::Sig
@@ -67,11 +89,16 @@ module AiFlow
       # @param executor [Executor] process seam
       # @param workdir [String] the checkout, the branch checked out
       # @param identity [Array<String>] git's `-c user.name=… -c user.email=…` flags
+      # @param upstream [String, nil] the sha everything above is the
+      #   branch's own; nil for the merge-base with the base
       # @return [Rebase] applied (no conflicts) or stopped (its conflicts)
       # @raise [FailedError] stopped for any reason but conflicts; aborted
-      sig { params(base: String, executor: Executor, workdir: String, identity: T::Array[String]).returns(Rebase) }
-      def onto(base, executor:, workdir:, identity:)
-        rebase = new(base: base, executor: executor, workdir: workdir, identity: identity)
+      sig do
+        params(base: String, executor: Executor, workdir: String, identity: T::Array[String], upstream: T.nilable(String))
+          .returns(Rebase)
+      end
+      def onto(base, executor:, workdir:, identity:, upstream: nil)
+        rebase = new(base: base, executor: executor, workdir: workdir, identity: identity, upstream: upstream)
         rebase.send(:start!)
         rebase
       end
@@ -81,12 +108,19 @@ module AiFlow
     # @param executor [Executor]
     # @param workdir [String]
     # @param identity [Array<String>]
-    sig { params(base: String, executor: Executor, workdir: String, identity: T::Array[String]).void }
-    def initialize(base:, executor:, workdir:, identity:)
+    # @param upstream [String, nil]
+    sig do
+      params(base: String, executor: Executor, workdir: String, identity: T::Array[String], upstream: T.nilable(String))
+        .void
+    end
+    def initialize(base:, executor:, workdir:, identity:, upstream:)
       @base = base
       @executor = executor
       @workdir = workdir
       @identity = identity
+      @upstream = upstream
+      @base_head = T.let("", String)
+      @unreachable_upstream = T.let(nil, T.nilable(String))
       @conflicts = T.let([], T::Array[String])
       @squashed = T.let(0, Integer)
       @head_before_squash = T.let(nil, T.nilable(String))
@@ -149,43 +183,67 @@ module AiFlow
 
     private
 
-    # Fetch the base, squash the branch to one commit when it holds several,
-    # and run the rebase; a stop with unmerged paths is a stopped rebase,
-    # any other failure is aborted and raised.
+    # Fetch the base, squash the branch to one commit when it holds several
+    # above its fork point, and replay what is above the fork point onto
+    # the base; a stop with unmerged paths is a stopped rebase, any other
+    # failure is aborted and raised.
     #
     # @return [void]
     # @raise [FailedError]
     sig { void }
     def start!
       run!("git", "fetch", "origin", @base)
-      squash!
-      _out, err, ok = git("rebase", "origin/#{@base}")
+      @base_head = capture!("git", "rev-parse", "origin/#{@base}").strip
+      fork_point = resolve_fork_point
+      squash!(fork_point)
+      _out, err, ok = git("rebase", "--onto", "origin/#{@base}", fork_point)
       return if ok
 
       conflicts = unmerged_paths
       if conflicts.empty?
         abort!
-        raise FailedError, "git rebase origin/#{@base} failed: #{err.strip}"
+        raise FailedError, "git rebase --onto origin/#{@base} failed: #{err.strip}"
       end
 
       @conflicts = conflicts
       @in_progress = true
     end
 
-    # Fold the branch's commits since its merge-base with the base into one
-    # commit, as the identity; nothing to do for a branch of one commit.
+    # The recorded upstream while the branch still holds it, else the
+    # merge-base with the base. The checkout is a full clone of the branch,
+    # so a fork point the branch holds is present without a fetch; one it
+    # does not hold (the branch was rewritten outside /build, or the sha
+    # is gone) is unusable whether or not the object exists — `--onto`
+    # from it would replay the branch's whole history — and is reported
+    # rather than failing the build.
     #
+    # @return [String] the fork point's sha
+    sig { returns(String) }
+    def resolve_fork_point
+      upstream = @upstream
+      if upstream
+        _out, _err, ok = @executor.capture("git", "merge-base", "--is-ancestor", upstream, "HEAD", chdir: @workdir)
+        return upstream if ok
+
+        @unreachable_upstream = upstream
+      end
+      capture!("git", "merge-base", "origin/#{@base}", "HEAD").strip
+    end
+
+    # Fold the branch's commits above its fork point into one commit, as
+    # the identity; nothing to do for a branch of one commit.
+    #
+    # @param fork_point [String]
     # @return [void]
     # @raise [FailedError] the squashed commit could not be made; the head is
     #   back where it was
-    sig { void }
-    def squash!
-      merge_base = capture!("git", "merge-base", "origin/#{@base}", "HEAD").strip
-      messages = branch_messages(merge_base)
+    sig { params(fork_point: String).void }
+    def squash!(fork_point)
+      messages = branch_messages(fork_point)
       return if messages.size < 2
 
       head = capture!("git", "rev-parse", "HEAD").strip
-      run!("git", "reset", "--soft", merge_base)
+      run!("git", "reset", "--soft", fork_point)
       _out, err, ok = git("commit", "-m", CommitIdentity.squashed_message(messages))
       unless ok
         run!("git", "reset", "--soft", head)
@@ -196,13 +254,13 @@ module AiFlow
       @head_before_squash = head
     end
 
-    # @param merge_base [String] the sha the branch forks from the base at
-    # @return [Array<String>] the messages of the branch's commits since it,
+    # @param fork_point [String] the sha everything above is the branch's own
+    # @return [Array<String>] the messages of the branch's commits above it,
     #   oldest first
-    sig { params(merge_base: String).returns(T::Array[String]) }
-    def branch_messages(merge_base)
+    sig { params(fork_point: String).returns(T::Array[String]) }
+    def branch_messages(fork_point)
       # -z separates the messages with NULs, the one byte a message cannot hold.
-      out = capture!("git", "log", "-z", "--reverse", "--format=%B", "#{merge_base}..HEAD")
+      out = capture!("git", "log", "-z", "--reverse", "--format=%B", "#{fork_point}..HEAD")
       out.split("\0").map(&:strip).reject(&:empty?)
     end
 
