@@ -17,13 +17,14 @@ class AiFlow::Commands::BuildSplitTest < Minitest::Test
   # failed. `slow` numbers report nothing on their first read, so the
   # orchestrator has to poll again. The orchestrator never sleeps here:
   # the sleeper records the intervals it was asked for.
-  Children = Struct.new(:no_changes_on, :busy_on, :failed_on, :multi_on, :already_open_on, :slow, keyword_init: true) do
+  Children = Struct.new(:no_changes_on, :busy_on, :failed_on, :multi_on, :already_open_on, :held_on, :slow, keyword_init: true) do
     def trailer_for(number, reads)
       return nil if (slow || []).include?(number) && reads < 2
 
       kind =
         if (busy_on || []).include?(number) then AiFlow::Commands::Build::Outcome::Trailer::Kind::Busy
         elsif (failed_on || []).include?(number) then AiFlow::Commands::Build::Outcome::Trailer::Kind::Failed
+        elsif (held_on || []).include?(number) then AiFlow::Commands::Build::Outcome::Trailer::Kind::Held
         elsif (no_changes_on || []).include?(number) then AiFlow::Commands::Build::Outcome::Trailer::Kind::NothingToBuild
         elsif (already_open_on || []).include?(number) then AiFlow::Commands::Build::Outcome::Trailer::Kind::AlreadyOpen
         else AiFlow::Commands::Build::Outcome::Trailer::Kind::PrOpened
@@ -680,6 +681,36 @@ class AiFlow::Commands::BuildSplitTest < Minitest::Test
     checklist.include?(
       "⚠️ **/build --split** — 4 sub-issues · built 1 · needs you 1 ([#{REPO}#1](https://github.com/#{REPO}/issues/1)) · blocked 2",
     )
+
+    Cleanup
+    nil
+  end
+
+  # The issue was unassigned when the run read it and a human took it
+  # before the child ran: the child reports the hold instead of building,
+  # and the orchestrator treats the node as it would have had it known —
+  # a human's step, dependents blocked — never as "no changes".
+  test "a child that reports its issue held makes the node a human's step and blocks its dependents" do
+    Given "a child whose issue a human took after the run started, and a dependent"
+    github = FakeGitHub.new
+    github.seed_issue(REPO, 7, title: "Parent", body: "# Parent\n")
+    seed_split(github, [
+      sub_issue(1, "Release dev", "Cut it.\n"),
+      sub_issue(4, "Integration: Parent", "Integrate.\n"),
+    ], { 4 => [1] })
+
+    When "orchestrating"
+    order, _commands = orchestrate(github, children: Children.new(held_on: [1]))
+    checklist = github.comment_edits.fetch(55)
+
+    Then "the node is ✋, the integration never posted and ⛔ on it, and the headline needs a human"
+    order == [1]
+    checklist.include?("- ✋ – #{REPO}#1 – #{child_row("✋", 1, 1001).split(" – ").last}")
+    checklist.include?("- ⛔ – #{REPO}#4\n#{nested("Blocked by:")}\n#{nested("#{REPO}#1", depth: 2)}")
+    checklist.include?(
+      "⚠️ **/build --split** — 2 sub-issues · needs you 1 ([#{REPO}#1](https://github.com/#{REPO}/issues/1)) · blocked 1",
+    )
+    !checklist.include?("No changes needed")
 
     Cleanup
     nil

@@ -283,6 +283,7 @@ reads the split state and reacts:
 | Unapplied `## Subtasks` spec staged | **Refuse** — an unapplied proposal makes the plan-of-record ambiguous; building past it would silently discard the human's own staging. |
 | Open sub-issues exist | **Proceed**, with the result panel noting them — `--split` is a scoping choice (blast radius, reviewability), never an obligation. |
 | A PR is open on `ai/<n>-<slug>` | **Refuse** — the PR is the place to iterate (comment `/build` on it); close it to rebuild from scratch. Nothing runs, nothing is pushed. A merged or closed PR on the branch does not count: the branch is rebuilt and a new PR opens. |
+| The issue has an assignee | **Refuse** — a human holds it, so the step is theirs: the champion `/split --apply` assigned to a `manual:` entry, or anyone who took the issue. Nothing runs. Close it when done, or unassign it to let the agent build it. Under `/build --split` the node is ✋ and its dependents ⛔. |
 
 The branch is checked again before the push, so a PR that opened on it
 while the agent ran is not overwritten either: the run fails naming the
@@ -309,6 +310,10 @@ The open-sub-issues note, verbatim:
 The open-PR refusal, verbatim:
 
 > ⏹ **/build** — https://github.com/owner/repo/pull/n is open for this issue — comment on the PR to iterate it, or close it to rebuild.
+
+The held-issue refusal, verbatim:
+
+> ✋ **/build** — @login holds this issue: a human's step, not the agent's. Nothing ran — close it when done, or unassign it to let the agent build it.
 
 ### On a PR (top-level conversation comment) — iterate
 
@@ -478,8 +483,9 @@ group, whose selection is each repo's build concurrency. The orchestrator job ru
 `/build` panel ends in a hidden outcome trailer (`<!-- ai-flow:outcome
 kind=… -->`: `pr_opened` with the PR urls, `already_open` with the PR
 already on the branch (counted as built, so dependents stack on it),
-`nothing_to_build`, `busy`, `failed`), and a comment without one is a run
-still going. When every member has reported, the next wave is posted with
+`nothing_to_build`, `busy`, `failed`, `held` — the issue gained an
+assignee after the run read it, so the node is a human's step ✋), and a
+comment without one is a run still going. When every member has reported, the next wave is posted with
 its `--base` computed from the children's actual PRs. The checklist has
 one writer — this job — and is re-rendered after every wave posted and
 every poll: a running child is ⏳, a failed one ❌ (its dependents turn ⛔

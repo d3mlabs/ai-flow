@@ -612,6 +612,33 @@ class AiFlow::Commands::BuildTest < Minitest::Test
     FileUtils.rm_rf(root)
   end
 
+  # An issue with a human assignee is that human's step — the one fact
+  # /split --apply records for a `manual:` entry and /build --split holds
+  # on. A /build posted at it anyway (a child from an orchestrator that
+  # read the issue before it was assigned, a human's by hand) launches no
+  # agent and says whose it is, so its dependents stay blocked.
+  test "/build on an issue a human holds launches no agent and reports the hold" do
+    Given "an issue assigned to a human"
+    github = FakeGitHub.new
+    github.seed_issue(REPO, 7, title: "Release dev", body: "# Release dev\n", assignees: ["jpduchesne"])
+    executor = RecordingExecutor.new
+    agent = FakeAgent.new(["done"])
+
+    When "building"
+    run_build(github: github, executor: executor, agent: agent)
+
+    Then "the comment names the holder and the two ways forward; nothing ran, nothing opened"
+    result = github.comment_edits.values.fetch(-1)
+    result.include?("✋ **/build** — @jpduchesne holds this issue: a human's step, not the agent's.")
+    result.include?("close it when done, or unassign it to let the agent build it")
+    result.include?("<!-- ai-flow:outcome kind=held -->")
+    agent.launches.empty?
+    github.calls.none? { |call| Array(call).first == :create_pull_request }
+
+    Cleanup
+    nil
+  end
+
   # ai-flow#116: the workspace being held is another run doing this repo's
   # work (or an operator's on-box reset) — not a failure of this one. The
   # job says so and exits clean; the human re-runs when it is free.
@@ -2691,14 +2718,16 @@ class AiFlow::Commands::BuildTest < Minitest::Test
   end
 
   test "the kinds without PRs render and parse; a body without a trailer is a run still going" do
-    Given "the three PR-less outcomes"
+    Given "the four PR-less outcomes"
     trailer = AiFlow::Commands::Build::Outcome::Trailer
     nothing = AiFlow::Commands::Build::Outcome::NothingToBuild.new(capture_notes: [], workflows_patch: nil).trailer
     busy = AiFlow::Commands::Build::Outcome::Busy.new(reason: "held").trailer
+    held = AiFlow::Commands::Build::Outcome::Held.new(assignees: ["jpduchesne"]).trailer
 
     Expect
     trailer.parse("> <!-- ai-flow:outcome kind=nothing_to_build -->") == nothing
     trailer.parse("> <!-- ai-flow:outcome kind=busy -->") == busy
+    trailer.parse("> <!-- ai-flow:outcome kind=held -->") == held
     trailer.parse("> <!-- ai-flow:outcome kind=failed -->") == trailer.failed
     trailer.parse("> <!-- ai-flow:outcome kind=already_open prs=https://github.com/d3mlabs/demo/pull/5 -->") ==
       AiFlow::Commands::Build::Outcome::AlreadyOpen.new(pull_request: stack_base_pr(5, "d3mlabs/demo", "ai/5-x")).trailer
