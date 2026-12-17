@@ -633,11 +633,12 @@ module AiFlow
       # A PR GitHub reports as not mergeable (`mergeable: false`; `null` is
       # "still computing" and reads as mergeable — the next iteration sees
       # the verdict) is rebased onto its base before the agent runs
-      # (ai-flow#148): the policy is here, the git is Rebase's. Stopped on
-      # conflicts, the markers stay in the working tree for the agent;
-      # Build continues the rebase after the pass. Resolution never takes
-      # the shape of a merge of the base into the branch (the org's
-      # rebase-onto-base rule).
+      # (ai-flow#148): the policy is here, the git is Rebase's. A branch of
+      # several iteration commits is squashed to one first, so the rebase
+      # stops at most once. Stopped on conflicts, the markers
+      # stay in the working tree for the agent; Build continues the rebase
+      # after the pass. Resolution never takes the shape of a merge of the
+      # base into the branch (the org's rebase-onto-base rule).
       #
       # @return [Rebase, nil] nil when the PR needs no rebase
       # @raise [Rebase::FailedError] a rebase that stopped for any reason but conflicts
@@ -650,16 +651,20 @@ module AiFlow
         Rebase.onto(base, executor: @executor, workdir: @workdir, identity: CommitIdentity.git_flags(@github))
       end
 
-      # The panel's clause for a rebase this run made.
+      # The panel's clause for a rebase this run made: the squash that
+      # preceded it when the branch held several commits, the base, the
+      # conflicts the agent resolved.
       #
       # @param rebase [Rebase]
       # @return [String]
       sig { params(rebase: Rebase).returns(String) }
       def rebase_note(rebase)
+        # A squash folds two commits at least, so the count is never singular.
+        squash = rebase.squashed.zero? ? "" : "squashed #{rebase.squashed} iteration commits, "
         conflicts = rebase.conflicts
-        return "rebased onto `#{rebase.base}`" if conflicts.empty?
+        return "#{squash}rebased onto `#{rebase.base}`" if conflicts.empty?
 
-        "rebased onto `#{rebase.base}` — #{conflicts.size} conflict#{"s" unless conflicts.size == 1} resolved " \
+        "#{squash}rebased onto `#{rebase.base}` — #{conflicts.size} conflict#{"s" unless conflicts.size == 1} resolved " \
           "(#{conflicts.join(", ")})"
       end
 

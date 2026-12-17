@@ -17,6 +17,9 @@ module AiFlow
     DEFAULT_APP_SLUG = "ai-flow"
     DEFAULT_BOT_LOGIN = T.let("#{DEFAULT_APP_SLUG}[bot]".freeze, String)
 
+    # The trailer key crediting a requesting human on a bot commit.
+    CO_AUTHOR_TRAILER = "Co-authored-by:"
+
     # extend self (not module_function): module_function copies methods onto
     # the singleton before sorbet-runtime wraps them, silently skipping every
     # runtime sig validation. extend self keeps one wrapped method in the chain.
@@ -61,7 +64,33 @@ module AiFlow
     def message_with_requester(message, context)
       return message unless context.commenter_login
 
-      "#{message}\n\nCo-authored-by: #{context.commenter_login} <#{requester_email(context)}>"
+      "#{message}\n\n#{CO_AUTHOR_TRAILER} #{context.commenter_login} <#{requester_email(context)}>"
+    end
+
+    # The message of one commit standing for several — a branch squashed
+    # before its rebase: the first commit's message, carrying the co-author
+    # trailers of the folded commits it lacks, so every requester keeps the
+    # credit above through the squash.
+    #
+    # @param messages [Array<String>] the folded commits' messages, oldest first
+    # @return [String]
+    sig { params(messages: T::Array[String]).returns(String) }
+    def squashed_message(messages)
+      first = messages.fetch(0).strip
+      kept = co_author_trailers(first)
+      added = messages.drop(1).flat_map { |message| co_author_trailers(message) }.uniq - kept
+      return first if added.empty?
+
+      # A trailer block is the message's last paragraph: the added trailers
+      # join the first message's block when it has one, start one otherwise.
+      "#{first}#{kept.empty? ? "\n\n" : "\n"}#{added.join("\n")}"
+    end
+
+    # @param message [String] a commit message
+    # @return [Array<String>] its co-author trailer lines, as written
+    sig { params(message: String).returns(T::Array[String]) }
+    def co_author_trailers(message)
+      message.lines.map(&:strip).select { |line| line.start_with?(CO_AUTHOR_TRAILER) }
     end
 
     # The <id>+<login> noreply form links for all accounts (the plain login@
