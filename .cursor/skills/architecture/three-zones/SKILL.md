@@ -40,7 +40,10 @@ it is uniquely cheap or authoritative at:
    — the `agent` and `orchestrator` roles, labels, groups, the agent
    role's `confined: true` (the host names the identity, `ai-agent`),
    `cursor-cli` — is declared in this repo's `dev.yml` and
-   `dependencies.rb`, not in dev. Jobs route by per-command runner labels
+   `dependencies.rb`, not in dev; the roles also ship as data in every
+   release (`ai-flow-roles-<version>.zip`, one file per role: labels,
+   workflows, `confined`, no placement) for a fleet repo to pin at a
+   version. Jobs route by per-command runner labels
    (ai-ask / ai-edit / ai-split / ai-build / ai-learn); one box can carry
    all labels. Runner machines are normal dev machines: `dev` keeps their
    org knowledge cache and skill links fresh, which is what `/build`
