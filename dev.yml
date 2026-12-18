@@ -65,15 +65,18 @@ commands:
 # dispatcher a job runs is the one the adopter declared, installed by the
 # job's own `dev up`.
 runner_roles:
-  # The agent slots: one label per command route, jobs as the ai-agent
-  # identity (user, data-root group, the one-way sudoers edge from the
-  # runner user), in a group whose selected repos are each adopter's
-  # grant.
+  # The agent slots: one label per command route, the work step confined
+  # to a separate non-admin identity, in a group whose selected repos are
+  # each adopter's grant. The declaration says only that the role is
+  # confined; the host names the identity (the `ai-agent` user `dev runner
+  # up` converges, or the project's container for an image-pinned repo on
+  # Linux) and `dev runner register` writes it into the slot's service
+  # env, which is what the dispatcher reads.
   agent:
     labels: [ai-ask, ai-edit, ai-split, ai-build, ai-learn]
     group: ai-flow
     workflows: [.github/workflows/ai-commands.yml, .github/workflows/origin-firing.yml]
-    job_identity: ai-agent
+    confined: true
   # The orchestrator pool `/build --split` runs on: a thin pool open to
   # every repo in the org, since any adopter's split must reach it.
   orchestrator:

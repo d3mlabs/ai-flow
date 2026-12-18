@@ -384,15 +384,17 @@ never overwritten — rotate with `gh secret set`). The by-hand equivalents:
    than a command — `/build --split` routes to it (below). The defining
    source of the vocabulary is this repo's `dev.yml`, under
    `runner_roles:`: the `agent` role carries the five command labels, the
-   `ai-flow` runner group pinned to the two reusable workflows and the
-   `ai-agent` job identity; the `orchestrator` role carries
-   `ai-orchestrator` and its own group, open to every repo. Each role has
-   an address, `d3mlabs/ai-flow:<name>`, that dev's three runner verbs
-   take from any directory: `dev runner up` converges the machine as a
-   runner host (the runner user, the data root, the `ai-agent` identity;
-   root-owned, run by the operator), `dev runner register --role
-   d3mlabs/ai-flow:agent --slots N` enrolls N slots of this host in the
-   role (at the org, in the `ai-flow` group — `--role
+   `ai-flow` runner group pinned to the two reusable workflows and
+   `confined: true` (its work step runs as a separate non-admin identity,
+   which the host names — the declaration never carries the name); the
+   `orchestrator` role carries `ai-orchestrator` and its own group, open
+   to every repo. Each role has an address, `d3mlabs/ai-flow:<name>`,
+   that dev's three runner verbs take from any directory: `dev runner up`
+   converges the machine as a runner host (the runner user, the data
+   root, the confined identity under the name the host gives it,
+   `ai-agent`; root-owned, run by the operator), `dev runner register
+   --role d3mlabs/ai-flow:agent --slots N` enrolls N slots of this host
+   in the role (at the org, in the `ai-flow` group — `--role
    d3mlabs/ai-flow:orchestrator` the same for the thin pool), and `dev
    runner grant <owner/repo> --role d3mlabs/ai-flow:agent` lets a repo's
    jobs use the group. `register` runs `up` first, so a cold host needs
