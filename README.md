@@ -208,10 +208,12 @@ in `exe/`.
 - `VERSION`, `dev.yml`, `dependencies.rb` — what makes ai-flow a released
 tool rather than a checkout: the version every consumer follows by its
 major, the `ai-flow` build target with its `release:` and `deploy: gh`
-channel and the two runner roles (`agent`, `orchestrator`) a host enrolls
-in, and the agent CLI (`cursor-cli`, group `agent`, which the `ai-flow`
-target exports to every adopter's pin) beside the Ruby toolchain and gems.
-See *Releasing and deploying* under Development.
+channel, the two runner roles (`agent`, `orchestrator`) a host enrolls
+in and the `ai-flow-roles` target that publishes them as data
+(`bin/build_roles.rb` is its builder), and the agent CLI (`cursor-cli`,
+group `agent`, which the `ai-flow` target exports to every adopter's pin)
+beside the Ruby toolchain and gems. See *Releasing and deploying* under
+Development.
 - `lib/ai_flow/` — comment parsing, anchor resolution, the `Agent#launch`
 seam (the one place that invokes the `agent` CLI — swap the backend here),
 GitHub API access via `gh`, the five command implementations, `Cli` (the
@@ -356,10 +358,14 @@ never overwritten — rotate with `gh secret set`). The by-hand equivalents:
 1. Copy `templates/caller-workflow.yml` to `.github/workflows/ai-commands.yml`
   (works for code repos and the org plans repo alike), and declare ai-flow
    as a dependency of the repo so its hosts install it. Under dev that is
-   `gh "d3mlabs/ai-flow", "^1", assets: "ai-flow-*.zip"` in
+   `gh "d3mlabs/ai-flow", "^1", assets: "ai-flow-[0-9]*.zip"` in
    `dependencies.rb`, then `dev deps update ai-flow` and commit `deps.lock`
    with it; a job's `dev up` installs the release the lock names, like
-   every other tool the repo declares. The caller's `@v1` is the shell of
+   every other tool the repo declares. The pattern selects the tool's
+   archive alone: a release also carries `ai-flow-roles-<version>.zip`
+   (the runner roles as data, for a fleet to pin; see *The roles archive*
+   under Development), which a bare `ai-flow-*.zip` would extract into the
+   tool's tree as well. The caller's `@v1` is the shell of
    that 1.x dispatcher, and every job checks the two agree — a major bump
    is an edit to both.
 2. Ensure the three secrets reach the repo: `CURSOR_API_KEY`
@@ -723,17 +729,21 @@ exactly those subprocess boundaries and exercise everything else for real.
 ai-flow is its own deployment, released and followed the way dev is
 ([plans#76](https://github.com/d3mlabs/plans/issues/76)). The repo carries
 a `VERSION` (semver; the first deployed version is 1.0.0), and `dev.yml`
-declares one target, `ai-flow`, with no `build:` — the checkout is the
-stage — and an `archive` packager whose `files:` lists what ships: `exe/`,
-`lib/`, `templates/`, `VERSION`, `dependencies.rb`, `deps.lock`, `Gemfile`
-and `Gemfile.lock`, at their checkout paths. The list is positive on
-purpose: a new top-level directory is a deliberate addition to the asset,
-and a forgotten one fails `dev package` or the first run, loudly.
+declares two targets. `ai-flow` is the tool: no `build:` — the checkout is
+the stage — and an `archive` packager whose `files:` lists what ships:
+`exe/`, `lib/`, `templates/`, `VERSION`, `dependencies.rb`, `deps.lock`,
+`Gemfile` and `Gemfile.lock`, at their checkout paths. The list is
+positive on purpose: a new top-level directory is a deliberate addition
+to the asset, and a forgotten one fails `dev package` or the first run,
+loudly. `ai-flow-roles` is the runner roles as data: its builder
+(`bin/build_roles.rb`) writes one file per role under `runner_roles:`
+into the stage, and the archive packager zips them (below).
 
 ```sh
-dev release 1.0.0            # tag, package at the tag, attach ai-flow-1.0.0.zip; the head does not move
+dev release 1.0.0            # tag, package at the tag, attach ai-flow-1.0.0.zip and ai-flow-roles-1.0.0.zip; the head does not move
 dev deploy gh --release 1.0.0   # move the series tag v1 (and latest) to that release
 dev deploy gh --dry-run      # report the heads as they stand and the candidate
+dev build ai-flow-roles      # stage the role files locally (agent.yml, orchestrator.yml)
 ```
 
 A release is immutable bytes; which one is live is the gh channel's
@@ -748,6 +758,30 @@ d3mlabs/ai-flow:agent` from the `VERSION` on this repo's default
 branch. Deploying the previous release rolls the shell and
 the group pin back at once; an adopter's dispatcher rolls back when it
 re-locks. A host records no version of ai-flow.
+
+#### The roles archive
+
+Every release also carries `ai-flow-roles-<version>.zip`: the runner
+roles as data, for a fleet repository to pin at a version (`gh
+"d3mlabs/ai-flow", "^1", assets: "ai-flow-roles-*.zip"`) instead of
+reading them from `dev.yml` at the series tag. The archive holds one
+YAML file per role at its root, named for the role — `agent.yml`,
+`orchestrator.yml` — each a mapping of exactly three keys:
+
+```yaml
+labels:           # what the project's workflows route on
+- ai-ask
+workflows:        # the project's workflow files a group admitting the role pins
+- ".github/workflows/ai-commands.yml"
+confined: true    # whether the work step runs as a separate non-admin identity
+```
+
+A role file says what the project's jobs need from a runner and nothing
+about where the runners sit: the `group:` (and its visibility) a
+`runner_roles:` declaration carries in `dev.yml` is a fleet owner's
+placement and is not published. `dev build ai-flow-roles` writes the
+same files into the local stage; a `dev.yml` declaring no roles, or a
+role referenced from another project (`from:`), fails the build.
 
 The released tree ships its manifest and lock, so dev installs it
 self-contained: the tree's dependencies are converged into the tree, a

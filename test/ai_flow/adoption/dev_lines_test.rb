@@ -58,7 +58,7 @@ class AiFlow::Adoption::DevLinesTest < Minitest::Test
     outcome == AiFlow::Adoption::Outcome::Finding.new(
       step: "dependencies.rb ai-flow pin",
       detail: "dev does not have ai-flow installed here (dev: 'ai-flow' names no locked target (locked: SML) — run dev deps update)",
-      remedy: 'add `gh "d3mlabs/ai-flow", "^1", assets: "ai-flow-*.zip"` to dependencies.rb, in the group the agent host holds, ' \
+      remedy: 'add `gh "d3mlabs/ai-flow", "^1", assets: "ai-flow-[0-9]*.zip"` to dependencies.rb, in the group the agent host holds, ' \
         "then dev deps update ai-flow && dev up",
     )
 

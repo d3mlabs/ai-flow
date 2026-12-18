@@ -25,7 +25,10 @@ module AiFlow
       extend T::Sig
 
       DEPENDENCY = "ai-flow"
-      PIN_ROW = 'gh "d3mlabs/ai-flow", "^1", assets: "ai-flow-*.zip"'
+      # The asset glob selects the tool's archive alone: a release also
+      # carries `ai-flow-roles-<version>.zip`, which `ai-flow-*.zip` would
+      # take too.
+      PIN_ROW = 'gh "d3mlabs/ai-flow", "^1", assets: "ai-flow-[0-9]*.zip"'
       ROLE_FROM = "d3mlabs/ai-flow"
       ROLE_LINES = T.let("runner_roles:\n  agent: { from: #{ROLE_FROM} }".freeze, String)
       # What is appended to a dev.yml without roles: the reference under a

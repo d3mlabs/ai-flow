@@ -217,7 +217,7 @@ class AiFlow::CliTest < Minitest::Test
         finding  ai-flow App: installed in acme but not on acme/widgets
                  → add the repository at https://github.com/organizations/acme/settings/installations/55
         finding  dependencies.rb ai-flow pin: dev does not have ai-flow installed here (dev: 'ai-flow' names no locked target — run dev deps update)
-                 → add `gh "d3mlabs/ai-flow", "^1", assets: "ai-flow-*.zip"` to dependencies.rb, in the group the agent host holds, then dev deps update ai-flow && dev up
+                 → add `gh "d3mlabs/ai-flow", "^1", assets: "ai-flow-[0-9]*.zip"` to dependencies.rb, in the group the agent host holds, then dev deps update ai-flow && dev up
         finding  dev.yml agent role: no dev.yml
                  → the repo is not dev-managed; ai-flow's jobs run dev up
       #{AiFlow::Cli::Adopt::HOST_SIDE}
