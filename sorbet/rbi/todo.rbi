@@ -78,6 +78,10 @@ module AiFlow::AgentOutputTest::Expect; end
 module AiFlow::AgentOutputTest::Then; end
 module AiFlow::AgentTest::Cleanup; end
 module AiFlow::AgentTest::Then; end
+module AiFlow::BuildRolesScriptTest::Cleanup; end
+module AiFlow::BuildRolesScriptTest::Given; end
+module AiFlow::BuildRolesScriptTest::Then; end
+module AiFlow::BuildRolesScriptTest::When; end
 module AiFlow::Cli::DispatchTest::Cleanup; end
 module AiFlow::Cli::DispatchTest::Given; end
 module AiFlow::Cli::DispatchTest::Then; end
@@ -152,6 +156,16 @@ module AiFlow::ReviewUnitTest::Then; end
 module AiFlow::RichDiffTest::Cleanup; end
 module AiFlow::RichDiffTest::Given; end
 module AiFlow::RichDiffTest::Then; end
+module AiFlow::RolesBuilderTest::Cleanup; end
+module AiFlow::RolesBuilderTest::Given; end
+module AiFlow::RolesBuilderTest::Then; end
+module AiFlow::RolesBuilderTest::When; end
+module AiFlow::RolesBuilderTest::Where; end
+module AiFlow::RunnerRoleTest::Expect; end
+module AiFlow::RunnerRoleTest::Given; end
+module AiFlow::RunnerRoleTest::Then; end
+module AiFlow::RunnerRoleTest::When; end
+module AiFlow::RunnerRoleTest::Where; end
 module AiFlow::RunnerSlotTest::Expect; end
 module AiFlow::RunnerSlotTest::Where; end
 module AiFlow::SeriesTest::Cleanup; end

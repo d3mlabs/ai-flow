@@ -31,6 +31,18 @@ targets:
           - /Gemfile.lock
           - /dependencies.rb
           - /deps.lock
+  # The runner roles below as data, for a fleet repo to pin at a release
+  # (`gh "d3mlabs/ai-flow", "^1", assets: "ai-flow-roles-*.zip"`). The
+  # builder writes one file per role into the stage — `agent.yml`,
+  # `orchestrator.yml`: labels, workflows, `confined:` — and nothing about
+  # placement. `group:` stays on the declarations below while hosts still
+  # read them at the series tag. `exports: []`: the archive is data and
+  # exports no group of its own.
+  ai-flow-roles:
+    desc: The runner roles as data (one file per role), for a fleet to pin
+    builder: ./bin/build_roles.rb
+    exports: []
+    packager: archive
 # The three check verbs CI runs, in this order, after `dev up`; the same
 # three a developer runs. CI runs nothing but these, so a check exists
 # exactly when a verb defines it. The job entry points are not commands
@@ -53,8 +65,8 @@ commands:
         desc: Move the series tag and the latest designation to a release
         targets: [ai-flow]
   release:
-    desc: Cut a release (tag, push, ai-flow-<version>.zip on the GitHub release)
-    targets: [ai-flow]
+    desc: Cut a release (tag, push, ai-flow-<version>.zip and ai-flow-roles-<version>.zip on the GitHub release)
+    targets: [ai-flow, ai-flow-roles]
 # The runner shape of an ai-flow host, declared where the shape is known.
 # Each role is addressed as `d3mlabs/ai-flow:<name>` and read at the
 # series tag of VERSION from any directory: `dev runner register --role
