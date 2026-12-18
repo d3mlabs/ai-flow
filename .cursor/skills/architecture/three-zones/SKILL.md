@@ -37,8 +37,9 @@ it is uniquely cheap or authoritative at:
    "d3mlabs/ai-flow", "^1"`), installed into the adopter's checkout by the
    job's own `dev up` — nothing of ai-flow's is read from the runner's
    environment and a host records no version of it — and the host's shape
-   — the `agent` and `orchestrator` roles, labels, groups, the `ai-agent`
-   job identity, `cursor-cli` — is declared in this repo's `dev.yml` and
+   — the `agent` and `orchestrator` roles, labels, groups, the agent
+   role's `confined: true` (the host names the identity, `ai-agent`),
+   `cursor-cli` — is declared in this repo's `dev.yml` and
    `dependencies.rb`, not in dev. Jobs route by per-command runner labels
    (ai-ask / ai-edit / ai-split / ai-build / ai-learn); one box can carry
    all labels. Runner machines are normal dev machines: `dev` keeps their
