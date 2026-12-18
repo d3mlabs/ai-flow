@@ -313,7 +313,7 @@ class AiFlow::DenialsTest < Minitest::Test
     lines.first&.include?("observed")
   end
 
-  test "a sudo/sudoers want renders the runner-host note — a dev runner register, never a declarative PR (ai-flow#99)" do
+  test "a sudo/sudoers want renders the runner-host note — a dev runner up, never a declarative PR (ai-flow#99)" do
     Given "a want whose reason names the sudoers edge the agent hit"
     want = AiFlow::Denials::Want.new(
       subject: "sudo -n -u jpduchesne brew", reason: "dev up escalates brew writes; sudoers refused", channel: :declared,
@@ -323,7 +323,7 @@ class AiFlow::DenialsTest < Minitest::Test
     lines = AiFlow::Denials.render([want])
 
     Then "the host-converge note renders, no Brewfile menu"
-    lines.any? { |line| line.include?("dev runner register") }
+    lines.any? { |line| line.include?("dev runner up") }
     lines.none? { |line| line.include?("Brewfile") }
   end
 
@@ -337,7 +337,7 @@ class AiFlow::DenialsTest < Minitest::Test
     lines = AiFlow::Denials.render([want])
 
     Then "the host-converge note renders"
-    lines.any? { |line| line.include?("dev runner register") }
+    lines.any? { |line| line.include?("dev runner up") }
   end
 
   test "a temporary-path want renders the nothing-to-grant note, never a widening menu (ai-flow#99)" do

@@ -211,7 +211,7 @@ class AiFlow::DispatcherTest < Minitest::Test
     Then "the pass ran and succeeded; the final comment carries the drift line and the footer"
     success == true
     agent.prompts.size == 1
-    github.comment_edit_history.last.include?("host posture drifted on `mac1-agent` — re-run `dev runner register` there")
+    github.comment_edit_history.last.include?("host posture drifted on `mac1-agent` — `dev runner up` there; the job log's ledger names each red fact")
     github.comment_edit_history.last.include?("⚙️ [workflow run](#{RUN_URL})")
 
     Cleanup

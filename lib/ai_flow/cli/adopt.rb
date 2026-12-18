@@ -13,8 +13,10 @@ module AiFlow
 
       # The acts of adoption that are the repo's, not this command's:
       # printed under every report and in the usage.
-      HOST_SIDE = "The `ai-flow` pin in dependencies.rb and the `agent` role in dev.yml are the repo's lines (reported above " \
-        "when absent); the agent lane is `dev runner register --role agent --slots K` from its checkout on the agent host."
+      HOST_SIDE = "The `ai-flow` pin in dependencies.rb is the repo's line (reported above when absent). Runner access is dev's, " \
+        "read from the `agent` role in dev.yml: `dev runner grant` from this checkout admits the repo to ai-flow's agent pool " \
+        "(an organization's repo), or `dev runner register --role agent --slots K` from this checkout on the agent host enrols " \
+        "slots of the repo's own."
 
       USAGE = T.let(<<~USAGE.freeze, String)
         usage: ai-flow adopt <owner/repo> [--checkout DIR] [--knowledge-repo OWNER/REPO] [--app SLUG] [--create-app]
@@ -22,13 +24,15 @@ module AiFlow
         Run from the adopting repository's checkout (or name it with --checkout),
         after `dev up` has installed ai-flow there. Writes the caller workflow and
         .github/ai-flow.yml when absent, re-pins a caller's `uses:` to this
-        release's series tag (`@v<major>`), and wires the identity: for a user
-        account, the owner's App (from dev's credential store, or created through
-        GitHub's manifest flow with one browser confirm) and the three repository
-        secrets; for an organization, the repository on each org secret's
-        selected list. Reports what it cannot change: a caller calling another
-        workflow, a secret it cannot reach, the App to install (one click), the
-        two dev-side lines. Exit 1 when anything was reported.
+        release's series tag (`@v<major>`), appends the `agent` runner role
+        (`runner_roles: agent: { from: d3mlabs/ai-flow }`) to a dev.yml declaring
+        no roles, and wires the identity: for a user account, the owner's App
+        (from dev's credential store, or created through GitHub's manifest flow
+        with one browser confirm) and the three repository secrets; for an
+        organization, the repository on each org secret's selected list. Reports
+        what it cannot change: a caller calling another workflow, a secret it
+        cannot reach, the App to install (one click), the dev-side lines it does
+        not write. Exit 1 when anything was reported.
 
           --checkout DIR             the adopting repo's working tree (default: the current directory)
           --knowledge-repo OWNER/REPO  pre-fill knowledge_repo: in a generated .github/ai-flow.yml

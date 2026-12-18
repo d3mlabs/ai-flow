@@ -298,15 +298,16 @@ module AiFlow
 
     # Host drift (ai-flow#140) where the human reads the outcome: the job
     # log carries `dev runner status --check`'s ledger, this line says a
-    # ledger exists and what to run. Posture is `register`'s to converge,
-    # so the remedy names it.
+    # ledger exists and what to run. Host facts are `dev runner up`'s to
+    # converge, as the operator; the ledger names the verb per red line
+    # (a slot's own facts name its register run), so the line points at it.
     #
     # @return [String, nil] nil when the host is converged
     sig { returns(T.nilable(String)) }
     def host_posture_line
       return nil unless @host_posture.drifted?
 
-      "🩺 host posture drifted on `#{@host_posture.runner_name}` — re-run `dev runner register` there"
+      "🩺 host posture drifted on `#{@host_posture.runner_name}` — `dev runner up` there; the job log's ledger names each red fact"
     end
 
     # @return [String] the panel's attribution line — the panel is a bot

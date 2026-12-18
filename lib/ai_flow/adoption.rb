@@ -32,14 +32,16 @@ module AiFlow
   # - AppInstallation — whether the App is installed on the repo: a
   #   finding for a user account by construction (the one click adopt
   #   cannot make), a read for an organization.
-  # - DevLines — the `ai-flow` pin in `dependencies.rb` and the `agent`
-  #   role in `dev.yml`: dev's files, reported with their text and never
-  #   written here.
+  # - DevLines — the `ai-flow` pin in `dependencies.rb`, reported with its
+  #   text and never written (its placement is the adopter's), and the
+  #   `agent` role in `dev.yml`, `agent: { from: d3mlabs/ai-flow }`:
+  #   appended to a dev.yml declaring no roles, reported otherwise.
   #
-  # Runner enrolment is not a step because it is not ai-flow's: `dev
-  # runner register --role agent` from the repo's checkout on the agent
-  # host. The job itself checks that the dispatcher the adopter installed
-  # is the series this shell is.
+  # Runner access is not a step because it is dev's, read from that role:
+  # `dev runner grant` from the repo's checkout admits it to ai-flow's
+  # agent pool, `dev runner register --role agent` on the agent host
+  # enrols slots of its own. The job itself checks that the dispatcher
+  # the adopter installed is the series this shell is.
   class Adoption
     extend T::Sig
 

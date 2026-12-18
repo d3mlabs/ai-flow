@@ -12,8 +12,8 @@ module AiFlow
     # one cannot reach a public repo and only its owner can switch it, a
     # missing one has to be created with its value by a human.
     #
-    # Needs the org-admin gh auth `dev runner register --org` already
-    # requires; under lesser auth every secret reads as not found.
+    # Needs the org-admin gh auth `dev runner grant` already requires;
+    # under lesser auth every secret reads as not found.
     class SecretAccess
       extend T::Sig
 

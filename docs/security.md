@@ -58,8 +58,10 @@ Two controls, on the same path:
 - **Runner-group workflow pin** — an org runner group with
   `restricted_to_workflows` naming
   `d3mlabs/ai-flow/.github/workflows/ai-commands.yml@v1` — the series tag
-  every caller uses, written by `dev runner register` from the checkout's
-  `VERSION`. A job defined in a reusable workflow is matched against the
+  every caller uses, written by `dev runner register --role
+  d3mlabs/ai-flow:agent` from this repo's `VERSION`; a repo reaches the
+  group through `dev runner grant`, which refuses a public repo into a
+  group without the pin. A job defined in a reusable workflow is matched against the
   reusable workflow's path and ref, so a fork's own YAML never matches and
   gets no runner from the group, approved or not. *Structural.* Only org
   runner groups carry a pin.
@@ -156,15 +158,17 @@ Controls:
 - **OS-user split** — `AI_FLOW_AGENT_USER` makes the dispatcher re-execute
   the agent as a separate OS user through one non-interactive sudoers
   rule; the agent cannot read the runner user's home or auth state.
-  `dev runner register` converges this on every Mac agent host and on a
-  Linux agent host for a repo whose commands run on the host.
+  `dev runner up` converges the user and the rule; `dev runner register`
+  selects this strategy for every Mac slot, every org-pool slot, and a
+  Linux lane for a repo whose commands run on the host.
   *Structural.*
 - **Container boundary** — `AI_FLOW_AGENT_SPAWN=container` makes the
   dispatcher spawn the agent inside the project's persistent container,
   as the runner's own ids; the agent sees the data root, its checkout and
   the Linuxbrew prefix volume, and no docker socket, sudo or home of the
-  host's. `dev runner register` selects this on a Linux agent host for a
-  repo whose lock pins an `image`, where a second OS user could have no
+  host's. `dev runner register` selects this for a lane registered from
+  the checkout of a repo whose lock pins an `image`, on a Linux agent
+  host, where a second OS user could have no
   engine of its own. The agent's token and `CURSOR_API_KEY` cross into
   the container as env and are readable by anything running as its user
   — the same exposure as the host-side agent, one wall inward.
@@ -206,12 +210,16 @@ group.
 A runner registered **at an org**, in a runner group, takes jobs from the
 repos the group selects, through the workflows the group pins, on the
 labels it advertises. The group fixes the first two clauses; the
-registration fixes the third.
+registration fixes the third. `dev runner register --role
+d3mlabs/ai-flow:agent` makes such a runner; `dev runner grant
+<owner/repo> --role d3mlabs/ai-flow:agent` puts a repo on the group's
+selection.
 
-A runner registered **at a repo** takes that repo's jobs, through any of
+A runner registered **at a repo** — a lane, `dev runner register --role
+agent` from the repo's checkout — takes that repo's jobs, through any of
 its workflows, on the labels it advertises. Nothing pins the workflows.
 This is the right shape for a private repo with slots of its own; `dev
-runner register` refuses it for a public repo.
+runner register` refuses it for a public repo, naming `grant`.
 
 ## Further reading
 

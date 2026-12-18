@@ -80,22 +80,90 @@ class AiFlow::Adoption::DevLinesTest < Minitest::Test
     nil
   end
 
-  test "a dev.yml without the role, or with another origin, is a finding carrying the lines to add" do
+  test "a dev.yml declaring its own agent role is settled: the repo is the declaring project" do
+    Given
+    dev_yml = "name: ai-flow\nrunner_roles:\n  agent:\n    labels: [ai-build]\n    group: ai-flow\n"
+
     When
     _pin, role = with_checkout(dev_yml: dev_yml) { |checkout| AiFlow::Adoption::DevLines.new(executor: DevExecutor.new).converge(checkout) }
 
     Then
-    role == AiFlow::Adoption::Outcome::Finding.new(
-      step: "dev.yml agent role",
-      detail: detail,
-      remedy: "add to dev.yml:\nrunner_roles:\n  agent: { from: d3mlabs/ai-flow }\n" \
-        "then dev runner register --role agent --slots K from this checkout on the agent host",
+    role == AiFlow::Adoption::Outcome::Settled.new(step: "dev.yml agent role", detail: "agent role declared here")
+
+    Cleanup
+    nil
+  end
+
+  test "a dev.yml declaring no roles gains the reference, appended after its last line, and parses back" do
+    Given
+    dev_yml = "name: snappy\ncommands:\n  test:\n    run: rake test\n"
+
+    When
+    role, written = with_checkout(dev_yml: dev_yml) do |checkout|
+      _pin, role = AiFlow::Adoption::DevLines.new(executor: DevExecutor.new).converge(checkout)
+      [role, File.read(File.join(checkout, "dev.yml"))]
+    end
+
+    Then
+    role == AiFlow::Adoption::Outcome::Changed.new(
+      step: "dev.yml agent role", detail: "runner_roles: agent: { from: d3mlabs/ai-flow } appended — commit and push it",
     )
+    written.start_with?(dev_yml)
+    written.end_with?("\nrunner_roles:\n  agent: { from: d3mlabs/ai-flow }\n")
+    YAML.safe_load(written) == { "name" => "snappy", "commands" => { "test" => { "run" => "rake test" } }, "runner_roles" => { "agent" => { "from" => "d3mlabs/ai-flow" } } }
+
+    Cleanup
+    nil
+  end
+
+  test "the appended block is separated by one blank line whatever the file's trailing newlines: #{dev_yml.inspect}" do
+    When
+    written = with_checkout(dev_yml: dev_yml) do |checkout|
+      AiFlow::Adoption::DevLines.new(executor: DevExecutor.new).converge(checkout)
+      File.read(File.join(checkout, "dev.yml"))
+    end
+
+    Then
+    written == "name: snappy\n\n#{AiFlow::Adoption::DevLines::ROLE_BLOCK}"
 
     Where
-    dev_yml                                                 | detail
-    "name: snappy\n"                                        | "no agent runner role"
-    "name: snappy\nrunner_roles:\n  agent: { from: x/y }\n" | "agent role referenced from x/y, not d3mlabs/ai-flow"
+    dev_yml
+    "name: snappy"
+    "name: snappy\n"
+    "name: snappy\n\n"
+  end
+
+  test "a second run over the written file settles: the append is idempotent" do
+    When
+    first, second = with_checkout(dev_yml: "name: snappy\n") do |checkout|
+      dev_lines = AiFlow::Adoption::DevLines.new(executor: DevExecutor.new)
+      [dev_lines.converge(checkout).fetch(1), dev_lines.converge(checkout).fetch(1)]
+    end
+
+    Then
+    first.is_a?(AiFlow::Adoption::Outcome::Changed)
+    second == AiFlow::Adoption::Outcome::Settled.new(step: "dev.yml agent role", detail: "agent role referenced from d3mlabs/ai-flow")
+
+    Cleanup
+    nil
+  end
+
+  test "a dev.yml with roles of its own, or an agent role from elsewhere, is a finding adopt does not edit around: #{detail}" do
+    When
+    role, written = with_checkout(dev_yml: dev_yml) do |checkout|
+      _pin, role = AiFlow::Adoption::DevLines.new(executor: DevExecutor.new).converge(checkout)
+      [role, File.read(File.join(checkout, "dev.yml"))]
+    end
+
+    Then
+    role == AiFlow::Adoption::Outcome::Finding.new(step: "dev.yml agent role", detail: detail, remedy: remedy)
+    written == dev_yml
+
+    Where
+    dev_yml | detail | remedy
+    "name: snappy\nrunner_roles:\n  editor: { labels: [ue-editor] }\n" | "no agent role under runner_roles:" | "add `agent: { from: d3mlabs/ai-flow }` under runner_roles: — adopt appends the block only to a dev.yml declaring no roles"
+    "name: snappy\nrunner_roles:\n" | "no agent role under runner_roles:" | "add `agent: { from: d3mlabs/ai-flow }` under runner_roles: — adopt appends the block only to a dev.yml declaring no roles"
+    "name: snappy\nrunner_roles:\n  agent: { from: x/y }\n" | "agent role referenced from x/y, not d3mlabs/ai-flow" | "set `from: d3mlabs/ai-flow` on it — adopt never rewrites a role the repo declared"
   end
 
   test "no dev.yml at all is a finding: the repo is not dev-managed" do

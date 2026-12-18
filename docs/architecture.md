@@ -433,10 +433,13 @@ and something ai-flow can derive or act on:
   readable with the adopter's login, so the finding carries the install
   link (`/apps/<slug>/installations/new`). Installing is a click with the
   owner's own session either way; there is no write.
-- `DevLines` reports dev's two lines when absent, and writes neither:
-  the `ai-flow` pin, checked as `dev deps path ai-flow` in the checkout
-  (installed by `dev up` or not — no parsing of `dependencies.rb`), and
-  the `agent` runner role, read from `dev.yml`'s `runner_roles`.
+- `DevLines` handles dev's two lines. The `ai-flow` pin is checked as
+  `dev deps path ai-flow` in the checkout (installed by `dev up` or not —
+  no parsing of `dependencies.rb`) and reported when absent. The `agent`
+  runner role is read from `dev.yml`'s `runner_roles`: a file declaring
+  no roles gains `runner_roles: agent: { from: d3mlabs/ai-flow }`,
+  appended after its last line; a file with roles of its own, or an
+  `agent` role pointing elsewhere, is reported with the line to add.
 
 `Adoption::SECRETS` is the documented literal for the three names the
 reusable workflow declares under `workflow_call.secrets` and the caller
@@ -445,13 +448,18 @@ template forwards; a test holds the three lists equal. The expected
 `v<major>` of the checkout's `VERSION`; a test holds the template at that
 tag.
 
-The two dev-side lines are reported, not written, because both files are
-dev's: the pin's group is the adopter's choice (which hosts hold ai-flow)
-and the role's spelling is dev's to change. Installing the dispatcher on
-the adopter's hosts is therefore the adopter's own dependency declaration,
-read by its `dev up` like any tool it installs; which release that is the
-job checks at run time (below, *Deployment*). The agent lane is `dev
-runner register --role agent` from the repo's checkout on the agent host.
+The pin is reported, not written, because its placement is the adopter's
+choice: which group it sits in says which hosts hold ai-flow. Installing
+the dispatcher on the adopter's hosts is therefore the adopter's own
+dependency declaration, read by its `dev up` like any tool it installs;
+which release that is the job checks at run time (below, *Deployment*).
+The role has one spelling, a reference to this repo's declaration, so
+adopt writes it; appending a block keeps the adopter's comments and
+layout as they were, and a file that already declares roles is left to
+the adopter. Runner access is dev's, read from that line: `dev runner
+grant` from the checkout admits the repo to the `agent` role's org pool,
+`dev runner register --role agent --slots N` on the agent host enrolls a
+lane of the repo's own.
 
 ## Per-repo config: .github/ai-flow.yml
 
@@ -617,8 +625,9 @@ serve ai-flow is read from this repo's `dev.yml`, `dependencies.rb` and
 | target `ai-flow`, no `build:`, `packager: archive` with `files:` | `dev.yml` `targets:` | the checkout's tracked files are the stage; `dev package` zips the eight paths `files:` selects — `exe/`, `lib/`, `templates/`, `VERSION`, `dependencies.rb`, `deps.lock`, `Gemfile`, `Gemfile.lock` — at their checkout paths, and refuses a list that selects nothing |
 | `release:` | `dev.yml` `commands:` | `dev release <v>` tags, packages at the tag and attaches `ai-flow-<v>.zip` to an immutable GitHub release; the head does not move |
 | `deploy: gh` | `dev.yml` `commands:` | `dev deploy gh --release <v>` moves the series tag `v<major>` (and the latest designation when the series is the newest) to that release; `--dry-run` reports heads and candidate |
-| role `agent` — five command labels, group `ai-flow`, the two reusable workflows, `job_identity: ai-agent` | `dev.yml` `runner_roles:` | `dev runner register --org --role agent --slots N` from a checkout: the group pinned to the workflows at `v<major>`, the `ai-agent` identity converged; a host records no version of ai-flow |
-| role `orchestrator` — `ai-orchestrator`, its own group open to every repo | `dev.yml` `runner_roles:` | `--role orchestrator` re-enrolls the thin `/build --split` pool the same way |
+| role `agent` — five command labels, group `ai-flow`, the two reusable workflows, `job_identity: ai-agent` | `dev.yml` `runner_roles:` | the role's address is `d3mlabs/ai-flow:agent`, read at the series tag from any directory. `dev runner up` converges the host and the `ai-agent` identity; `dev runner register --role d3mlabs/ai-flow:agent --slots N` enrolls N slots at the org, in the group pinned to the workflows at `v<major>`; `dev runner grant <owner/repo> --role d3mlabs/ai-flow:agent` admits a repo to the group. A host records no version of ai-flow |
+| role `orchestrator` — `ai-orchestrator`, its own group open to every repo | `dev.yml` `runner_roles:` | `dev runner register --role d3mlabs/ai-flow:orchestrator --slots N` enrolls the thin `/build --split` pool the same way; its group admits every repo, so nothing is granted |
+| `runner_roles: agent: { from: d3mlabs/ai-flow }` | each adopter's `dev.yml`, written by `ai-flow adopt` | the adopter's jobs run on the `agent` role: bare `dev runner grant` from the checkout admits the repo to the pool, `dev runner register --role agent --slots N` from it enrolls a repo-scoped lane in the role's shape, `dev runner status` reports which is in effect |
 | `group(:agent) { brew "cursor-cli", cask: true }`, the `ai-flow` target's `deps: [agent]` and `exports: [agent]` | `dependencies.rb`, `dev.yml` | a release's `release.json` exports the agent CLI, so an adopter's `gh "d3mlabs/ai-flow"` row locks the cask under its own placement and the job's `dev up` installs it on the host and in the project's container alike; `dev up` in the checkout installs it on the host; the Ruby and gem pins beside it are what the released tree ships, so it installs self-contained |
 
 The reusable workflows are a shell whose contract holds across a major:
@@ -690,7 +699,8 @@ in-container slots for the repos that pin an image.
 
 `dev runner register` decides per slot, from three facts it already holds
 — the platform, a role with a `job_identity:`, and whether the checkout
-it runs in pins an image — and writes the result into the slot's runner
+a lane is registered from pins an image (the org pool, registered by
+address, has no checkout) — and writes the result into the slot's runner
 service env (a LaunchAgent plist on a Mac, a systemd unit drop-in on
 Linux). ai-flow reads exactly that:
 
@@ -701,15 +711,16 @@ Linux). ai-flow reads exactly that:
 | neither | no isolation — dispatcher and agent share one user, as in local development and tests |
 | both, or a spawn value this ai-flow has no strategy for | fails closed before any spawn (`ConflictingStrategiesError`, `UnknownSpawnStrategyError`) |
 
-For an in-container slot register converges no OS user and no sudoers
-edge; the container is the identity. ai-flow reads nothing from the host
-or the lock to decide.
+For an in-container slot `dev runner up` converges no OS user and no
+sudoers edge; the container is the identity. ai-flow reads nothing from
+the host or the lock to decide.
 
 Because the fact is the checkout's, an image-built repo on a Linux host
-is served by repo-scoped slots registered from its own checkout. Slots
-registered from an ai-flow checkout — org-scoped ones — are `HostUser`
-slots, and an image-built repo's agent landing on one has no engine for
-its first `dev` command.
+is served by a lane registered from its own checkout (`dev runner
+register --role agent --slots N`, with the `from:` reference in its
+`dev.yml`). The org pool's slots — `dev runner register --role
+d3mlabs/ai-flow:agent` — are `HostUser` slots, and an image-built repo's
+agent landing on one has no engine for its first `dev` command.
 
 ### The host facts
 
@@ -720,7 +731,7 @@ here so a reader can tell which host a log line came from.
 |---|---|---|
 | Runner user (the service's, the sudoers grantor) | the operator | dev's `runner` |
 | Agent user (`HostUser` slots) | `ai-agent`, hidden, non-admin | `ai-agent`, no sudo, no password; none converged for an in-container slot |
-| Shared group (`AI_FLOW_AGENT_GROUP`) | `dev` (`ai` on a Mac registered before dev wrote the variable, until its next `register`) | `dev` — the data root's group |
+| Shared group (`AI_FLOW_AGENT_GROUP`) | `dev` (`ai` on a Mac registered before dev wrote the variable, until its next `dev runner register`) | `dev` — the data root's group |
 | Service env carrier | LaunchAgent plist | systemd unit drop-in (`UMask=0002` + `Environment=`) |
 | Workspace base (fresh) / persistent root | `/tmp` / `/Users/Shared/ai-flow/workspaces` | `/tmp` / `/var/lib/dev/ai-flow/workspaces` |
 | Shared data root (category-4/5 denials) | `/Users/Shared/dev` | `/var/lib/dev` |

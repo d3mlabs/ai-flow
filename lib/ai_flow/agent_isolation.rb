@@ -225,9 +225,9 @@ module AiFlow
       include AgentIsolation
 
       # AI_FLOW_AGENT_USER names a user this host does not have — the
-      # runner box was never converged (`dev runner register`), so
-      # isolation must fail closed rather than silently run the agent as
-      # the dispatcher.
+      # runner box was never converged (`dev runner up`), so isolation
+      # must fail closed rather than silently run the agent as the
+      # dispatcher.
       class UnknownAgentUserError < StandardError; end
 
       # The group assumed when the service env carries no
@@ -275,7 +275,7 @@ module AiFlow
         rescue ArgumentError
           raise UnknownAgentUserError,
             "#{USER_KEY}=#{user} but this host has no such user — " \
-              "run `dev runner register` to converge the agent bootstrap"
+              "run `dev runner up` to converge the agent identity"
         end
       end
 

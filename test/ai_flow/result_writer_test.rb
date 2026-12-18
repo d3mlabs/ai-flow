@@ -145,7 +145,7 @@ class AiFlow::ResultWriterTest < Minitest::Test
     updated = writer.render(body, [[segments.fetch(0), "RESULT"]], run_url: "https://github.com/d3mlabs/demo/actions/runs/9")
 
     Then "the line sits in the bottom section, above the footer"
-    updated.include?("host posture drifted on `box-agent-2` — re-run `dev runner register` there")
+    updated.include?("host posture drifted on `box-agent-2` — `dev runner up` there; the job log's ledger names each red fact")
     T.must(updated.index("host posture drifted")) < T.must(updated.index("⚙️"))
 
     Cleanup
