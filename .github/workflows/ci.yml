@@ -42,13 +42,5 @@ jobs:
       - uses: actions/checkout@v7
       - uses: d3mlabs/dev/up@main
       - run: dev test
-      - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v7
-        with:
-          token: ${{ secrets.CODECOV_TOKEN }}
-          files: coverage/coverage.xml
-          # Upload only the cobertura report: auto-search also picks up
-          # SimpleCov's native coverage.json, whose "ignored" line entries
-          # (simplecov-sorbet's skipped ranges) error Codecov's processing.
-          disable_search: true
-          fail_ci_if_error: false
+      - run: git fetch --no-tags --depth=1 origin main:refs/remotes/origin/main
+      - run: dev coverage
