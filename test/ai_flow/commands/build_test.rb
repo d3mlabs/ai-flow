@@ -2008,6 +2008,41 @@ class AiFlow::Commands::BuildTest < Minitest::Test
     nil
   end
 
+  test "the issue build prompt names the suite and `dev coverage` as part of done (plans#51)" do
+    Given "an issue build"
+    github = FakeGitHub.new
+    github.seed_issue(REPO, 7, title: "Carve system", body: "# Carve system\n")
+    agent = FakeAgent.new(["done"])
+
+    When "building the issue"
+    run_build(github: github, executor: RecordingExecutor.new, agent: agent)
+
+    Then "the prompt carries the done rule, and no longer the suite-alone wording"
+    agent.prompts.first.include?(AiFlow::Commands::Build::DONE_RULE)
+    agent.prompts.first.include?("`dev coverage`; the work is not done while either fails")
+    !agent.prompts.first.include?("run its test suite if one is configured")
+
+    Cleanup
+    nil
+  end
+
+  test "the PR-iteration prompt lists the suite and `dev coverage` among what to run (plans#51)" do
+    Given "a PR iteration with an instruction"
+    github = FakeGitHub.new
+    context = ContextBuilder.issue_comment(number: 7, body: "/build fix the docs", pull_request: true)
+    agent = FakeAgent.new(["<<<AI-FLOW:SEGMENT 1>>>\nFixed."])
+
+    When "iterating"
+    run_build(github: github, executor: RecordingExecutor.new, body: "/build fix the docs", context: context, agent: agent)
+
+    Then "the rules list carries the done rule as one bullet"
+    agent.prompts.first.include?("- #{AiFlow::Commands::Build::DONE_RULE}")
+    !agent.prompts.first.include?("Run the repository's test suite if one is configured.")
+
+    Cleanup
+    nil
+  end
+
   test "workflow-file changes are excluded from the commit and panelled as a suggested patch" do
     Given "an agent run that edited a workflow file alongside code"
     github = FakeGitHub.new

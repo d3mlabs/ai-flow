@@ -1,7 +1,5 @@
 # ai-flow
 
-[codecov](https://codecov.io/gh/d3mlabs/ai-flow)
-
 ai-flow is the organization's learning loop: agents and humans capture
 durable lessons from the places work already happens, every lesson enters as
 a reviewable proposal, and only what a person merges becomes memory the next
@@ -712,12 +710,18 @@ policy alone is not the control for self-hosted runners — are in
 dev up         # provision the pinned Ruby + install locked gems
 dev style      # rubocop
 dev typecheck  # gem RBIs current, then sorbet static typecheck
-dev test       # run the suite
+dev test       # run the suite; writes coverage/lcov.info
+dev coverage   # every line the branch adds or changes ran under a test
 ```
 
-CI is exactly these four commands (`.github/workflows/ci.yml`), so a check
+CI is exactly these commands (`.github/workflows/ci.yml`), so a check
 exists when `dev.yml` defines its verb, and a `dependencies.rb` edit
-without `dev deps update` fails CI at the first dev command.
+without `dev deps update` fails CI at the first dev command. The `test`
+job runs `dev coverage` after the suite (with a shallow fetch of `main`
+for the base), so a PR leaving one added or changed line uncovered turns
+`test` red, with the line annotated on the diff; locally the same verb
+prints each such line as `path:line`. `/build` passes run both before
+they report done.
 
 The runtime dependency surface is deliberately thin: `sorbet-runtime` (the
 sigs and sealed hierarchies check at runtime too) plus shell-outs to `gh`,
