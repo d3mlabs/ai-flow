@@ -61,6 +61,16 @@ module AiFlow
       # commit; the diff surfaces in the result panel as a suggested patch.
       WORKFLOWS_DIR = ".github/workflows"
 
+      # What both passes run before the work counts as done: the suite and
+      # `dev coverage`, the two verbs the CI test job runs in that order
+      # (plans#51). The gate prints each uncovered added line as
+      # `path:line`, so the agent covers it in the pass instead of
+      # learning about it from a red check after the push. The named
+      # misses are the ones a natural implementation leaves: the arm no
+      # test reaches, the default no test exercises.
+      DONE_RULE = "Run the test suite and `dev coverage`; the work is not done while either fails. " \
+        "The usual miss is an untested `rescue`/`else`/nil arm or a never-run default; `:nocov:` is not a fix."
+
       # /build's stamp on the PR body, `<!-- ai-flow:build #N base:<sha> -->`:
       # the issue the PR implements, and — for a stacked build — the commit
       # the branch was cut from: the dependency's head, or the fan-in merge
@@ -984,7 +994,7 @@ module AiFlow
           - The instruction, when present, is the priority; the feedback items are scope and context.
           - Address each review thread on its merits — a thread may need a code change, or just an explanation of why none is needed.
           - `gh` is available: inspect failing checks with `gh pr checks #{@context.number}` and `gh run view` when CI is part of the feedback.
-          - Run the repository's test suite if one is configured.
+          - #{DONE_RULE}
           - Do not create commits, branches, or PRs — the surrounding tooling owns git. Work only inside this checkout.
           - In any text destined for GitHub, reference files as GitHub URLs (https://github.com/<owner>/<repo>/blob/HEAD/<path>), never as local filesystem paths.
           #{capture_section(capture)}
@@ -1575,7 +1585,7 @@ module AiFlow
 
           #{org_invariants_section}#{Provenance::FENCE_RULE}
 
-          Implement the issue completely: code, tests, and any documentation it calls for. Follow the repository's conventions and run its test suite if one is configured. Do not create commits, branches, or PRs — the surrounding tooling owns git. Work only inside #{confinement}. In any text destined for GitHub, reference files as GitHub URLs (https://github.com/<owner>/<repo>/blob/HEAD/<path>), never as local filesystem paths.
+          Implement the issue completely: code, tests, and any documentation it calls for. Follow the repository's conventions. #{DONE_RULE} Do not create commits, branches, or PRs — the surrounding tooling owns git. Work only inside #{confinement}. In any text destined for GitHub, reference files as GitHub URLs (https://github.com/<owner>/<repo>/blob/HEAD/<path>), never as local filesystem paths.
           #{capture_section(capture)}
         PROMPT
       end
