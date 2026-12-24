@@ -29,7 +29,11 @@ module AiFlow
   # squash from the merge-base folds the dependency into the branch while
   # the rebase replays it against the base's copy (ai-flow#242). With no
   # upstream, or one the branch no longer holds, the merge-base with the
-  # base is the fork point.
+  # base is the fork point. Either way the fork point is then lifted over
+  # the leading commits whose patch the base already holds (`git cherry`):
+  # a PR with no marker — one another tool opened — whose dependency was
+  # rewritten before its merge forks above the dependency's commits, not
+  # below them (ai-flow#266).
   #
   # Runs as the given identity (the App), so replayed commits keep their
   # author and carry the bot as committer, and with no editor, so a
@@ -210,16 +214,23 @@ module AiFlow
     end
 
     # The recorded upstream while the branch still holds it, else the
-    # merge-base with the base. The checkout is a full clone of the branch,
-    # so a fork point the branch holds is present without a fetch; one it
-    # does not hold (the branch was rewritten outside /build, or the sha
-    # is gone) is unusable whether or not the object exists — `--onto`
-    # from it would replay the branch's whole history — and is reported
-    # rather than failing the build.
+    # merge-base with the base — then lifted over the commits above it
+    # whose patch the base already holds. The checkout is a full clone of
+    # the branch, so a fork point the branch holds is present without a
+    # fetch; one it does not hold (the branch was rewritten outside
+    # /build, or the sha is gone) is unusable whether or not the object
+    # exists — `--onto` from it would replay the branch's whole history —
+    # and is reported rather than failing the build.
     #
     # @return [String] the fork point's sha
     sig { returns(String) }
     def resolve_fork_point
+      lift_over_base_patches(recorded_fork_point)
+    end
+
+    # @return [String] the recorded upstream, or the merge-base with the base
+    sig { returns(String) }
+    def recorded_fork_point
       upstream = @upstream
       if upstream
         _out, _err, ok = @executor.capture("git", "merge-base", "--is-ancestor", upstream, "HEAD", chdir: @workdir)
@@ -228,6 +239,32 @@ module AiFlow
         @unreachable_upstream = upstream
       end
       capture!("git", "merge-base", "origin/#{@base}", "HEAD").strip
+    end
+
+    # A stacked branch holds its dependency's commits by sha. Once the
+    # dependency was rebased before its merge, the base holds the same
+    # patches under other shas, and the merge-base — or a marker written
+    # before the rewrite — sits below them: a squash from there folds the
+    # dependency into the branch and takes its message (ai-flow#266).
+    # `git cherry` marks each commit above the fork point `-` when the base
+    # holds its patch; the fork point moves up to the last of the leading
+    # run of them. A `-` above a `+` is the branch's own commit that the
+    # base happens to hold (a fix cherry-picked across) and stays the
+    # branch's — the rebase drops it on its own.
+    #
+    # @param fork_point [String]
+    # @return [String] the fork point, lifted
+    sig { params(fork_point: String).returns(String) }
+    def lift_over_base_patches(fork_point)
+      out = capture!("git", "cherry", "origin/#{@base}", "HEAD", fork_point)
+      lifted = fork_point
+      out.each_line do |line|
+        mark, sha = line.split
+        break unless mark == "-" && sha
+
+        lifted = sha
+      end
+      lifted
     end
 
     # Fold the branch's commits above its fork point into one commit, as

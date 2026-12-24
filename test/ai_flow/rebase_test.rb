@@ -16,14 +16,17 @@ class AiFlow::RebaseTest < Minitest::Test
   # lines fail; `unmerged` is what each successive `--diff-filter=U`
   # listing answers (the last value repeats); `commits` are the messages
   # of the branch's commits above its fork point, oldest first, as the
-  # `log -z` listing answers them.
+  # `log -z` listing answers them; `cherry` is what `git cherry` answers
+  # for the commits above the fork point, oldest first — `-` for one whose
+  # patch the base already holds, `+` for one it does not.
   class RecordingExecutor < AiFlow::Executor
     attr_reader :command_lines, :envs
 
-    def initialize(fail_on: [], unmerged: [[]], commits: ["ai-flow /build: the feature"])
+    def initialize(fail_on: [], unmerged: [[]], commits: ["ai-flow /build: the feature"], cherry: ["+ 0000000a"])
       @fail_on = fail_on
       @unmerged = unmerged.dup
       @commits = commits
+      @cherry = cherry
       @command_lines = []
       @envs = []
     end
@@ -44,6 +47,8 @@ class AiFlow::RebaseTest < Minitest::Test
           argv.last == "origin/main" ? "#{BASE_HEAD}\n" : "#{HEAD}\n"
         elsif argv.take(3) == %w[git log -z]
           @commits.map { |message| "#{message}\n" }.join("\0")
+        elsif argv.take(2) == %w[git cherry]
+          @cherry.map { |line| "#{line}\n" }.join
         else
           ""
         end
@@ -62,13 +67,14 @@ class AiFlow::RebaseTest < Minitest::Test
     When "starting the rebase"
     rebase = onto(executor)
 
-    Then "fetch, the base head read, the branch's commits read, then rebase with the identity flags and GIT_EDITOR=true; the value reads clean"
+    Then "fetch, the base head read, the fork point found and checked against the base's patches, the branch's commits read, then rebase with the identity flags and GIT_EDITOR=true; the value reads clean"
     executor.command_lines.fetch(0) == "git fetch origin main"
     executor.command_lines.fetch(1) == "git rev-parse origin/main"
     executor.command_lines.fetch(2) == "git merge-base origin/main HEAD"
-    executor.command_lines.fetch(3) == "git log -z --reverse --format=%B #{MERGE_BASE}..HEAD"
-    executor.command_lines.fetch(4) == "#{REBASE} #{MERGE_BASE}"
-    executor.envs.fetch(4) == { "GIT_EDITOR" => "true" }
+    executor.command_lines.fetch(3) == "git cherry origin/main HEAD #{MERGE_BASE}"
+    executor.command_lines.fetch(4) == "git log -z --reverse --format=%B #{MERGE_BASE}..HEAD"
+    executor.command_lines.fetch(5) == "#{REBASE} #{MERGE_BASE}"
+    executor.envs.fetch(5) == { "GIT_EDITOR" => "true" }
     rebase.base == "main"
     rebase.base_head == BASE_HEAD
     rebase.conflicts.empty?
@@ -112,6 +118,58 @@ class AiFlow::RebaseTest < Minitest::Test
     lines.none? { |line| line.include?(UPSTREAM) && !line.include?("--is-ancestor") }
     rebase.unreachable_upstream == UPSTREAM
     !rebase.in_progress?
+  end
+
+  # ai-flow#266: the same stacked branch with no marker — a PR another tool
+  # opened — has only the merge-base to start from, and the dependency's
+  # commits sit above it by sha while the base holds their patches under
+  # the shas its own rebase gave them. The fork point is lifted over the
+  # leading commits whose patch the base already holds.
+  test "commits above the merge-base whose patch the base already holds are below the fork point: a dependency rewritten before its merge is neither squashed nor replayed" do
+    Given "no upstream, and two dependency commits the base holds by patch under two branch commits it does not"
+    executor = RecordingExecutor.new(
+      commits: ["dev plan build-node: the feature", "dev plan build-node: rename per review"],
+      cherry: ["- dddd0001", "- dddd0002", "+ 00000001", "+ 00000002"],
+    )
+
+    When "starting the rebase"
+    rebase = onto(executor)
+
+    Then "the last commit the base holds is the fork point: the log, the reset and the rebase all take it, and the squash holds the branch's own commits only"
+    lines = executor.command_lines
+    lines.include?("git cherry origin/main HEAD #{MERGE_BASE}")
+    lines.include?("git log -z --reverse --format=%B dddd0002..HEAD")
+    lines.include?("git reset --soft dddd0002")
+    lines.include?("#{REBASE} dddd0002")
+    lines.none? { |line| line.include?("#{MERGE_BASE}..HEAD") || line == "#{REBASE} #{MERGE_BASE}" }
+    rebase.squashed == 2
+  end
+
+  test "only the leading run lifts the fork point: a branch commit the base happens to hold above one it does not stays the branch's" do
+    Given "a branch whose second commit's patch is on the base — a fix cherry-picked to main — under a first that is not"
+    executor = RecordingExecutor.new(commits: ["first", "second", "third"], cherry: ["+ 00000001", "- 00000002", "+ 00000003"])
+
+    When "starting the rebase"
+    onto(executor)
+
+    Then "the merge-base stays the fork point"
+    lines = executor.command_lines
+    lines.include?("git log -z --reverse --format=%B #{MERGE_BASE}..HEAD")
+    lines.include?("#{REBASE} #{MERGE_BASE}")
+  end
+
+  test "a recorded upstream the branch holds is lifted the same way" do
+    Given "a marker whose sha sits below a dependency commit the base now holds by patch"
+    executor = RecordingExecutor.new(commits: ["the feature"], cherry: ["- dddd0001", "+ 00000001"])
+
+    When "starting the rebase from the upstream"
+    rebase = onto(executor, upstream: UPSTREAM)
+
+    Then "the patches above the upstream are checked and the fork point lifted over the one the base holds"
+    lines = executor.command_lines
+    lines.include?("git cherry origin/main HEAD #{UPSTREAM}")
+    lines.include?("#{REBASE} dddd0001")
+    rebase.unreachable_upstream.nil?
   end
 
   test "with no upstream no ancestry is checked: the merge-base is the fork point" do
