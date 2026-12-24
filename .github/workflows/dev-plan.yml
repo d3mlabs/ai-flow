@@ -1,0 +1,99 @@
+# mirrored from dev share/workflows/dev-plan.yml — do not hand-edit; run `dev plan init` to update
+#
+# The plan workflow stub dev ships (plans#104; dev#1076): the job a `dev
+# plan build` driver dispatches on this repo, once per node of a plan that
+# lands here, and once per sub-plan whose driver it delegates. `dev plan
+# init` writes this file beside the plan template mirror; a copy carrying
+# the marker above is dev's to update, one without it is the repo's. The
+# job is dev's generic plan workflow, by reference: `@v0` is dev's gh
+# channel's series head — the `^0` constraint in the one syntax Actions
+# resolves — moved only by `dev deploy gh` from an immutable dev release,
+# never by a merge to main. A major bump is an edit here. The body
+# (d3mlabs/dev/.github/workflows/dev-plan.yml) is what runs: it checks out
+# the default branch, brings dev to the tap's latest, exits *already
+# underway* when the node has an open PR or an earlier run in progress,
+# mints the App token from the secrets below, runs the verb and ends with
+# `dev cache gc`.
+#
+# `workflow_dispatch` returns no run id, so the run is named from the
+# inputs and the driver finds it by that name: `plan build-node <plan>
+# <node> <id>` for a node, `plan build <plan> <id>` when `node` is empty —
+# a sub-plan's driver. The concurrency group serialises two dispatches of
+# one node (`plan-node-<node>`) or two drivers of one plan (`plan-<plan>`)
+# and cancels neither: the later run's first step finds the earlier one,
+# or its PR, and exits. A surface that runs a driver in its own job
+# declares `plan-<plan>` on that job for the same reason (ai-flow#255).
+#
+# The secrets are ai-flow's adoption secrets, present in every adopter; the
+# body mints the App token from them in-job. dev never holds the key.
+name: dev plan
+run-name: "${{ inputs.node != '' && format('plan build-node {0} {1} {2}', inputs.plan, inputs.node, inputs.id) || format('plan build {0} {1}', inputs.plan, inputs.id) }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      plan:
+        description: "the plan being built, as `owner/repo#n`"
+        required: true
+        type: string
+      node:
+        description: "the node to build, as `owner/repo#n`; empty dispatches the plan's own driver (a sub-plan)"
+        required: false
+        type: string
+        default: ""
+      bases:
+        description: "the node's base refs — its dependencies' PR heads — comma-separated; empty for a root node or a driver"
+        required: false
+        type: string
+        default: ""
+      requester:
+        description: "login of the person who asked for the build (attribution on the PR and the node's start comment)"
+        required: true
+        type: string
+      id:
+        description: "the dispatch id the driver minted (`<utc instant>-<nonce>`); the run is named from it"
+        required: true
+        type: string
+      model:
+        description: "the agent model the driver passes through from `--model`; empty leaves the node's own"
+        required: false
+        type: string
+        default: ""
+      driver_run:
+        description: "the driver's run URL, echoed by the node's start comment; empty for a laptop driver"
+        required: false
+        type: string
+        default: ""
+      runner:
+        description: "runner label the job demands beside self-hosted (the agent role's pool serving this repo)"
+        required: true
+        type: string
+
+concurrency:
+  group: "${{ inputs.node != '' && format('plan-node-{0}', inputs.node) || format('plan-{0}', inputs.plan) }}"
+  cancel-in-progress: false
+
+# The job's own token reads and writes nothing: the checkout, the open-PR
+# and in-progress-run reads of the already-underway step. What the verb
+# writes to the forge — the PR, the node's comments, a closure — it writes
+# with the App token the body mints, so the grant stays the App's.
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
+
+jobs:
+  plan:
+    uses: d3mlabs/dev/.github/workflows/dev-plan.yml@v0
+    with:
+      plan: ${{ inputs.plan }}
+      node: ${{ inputs.node }}
+      bases: ${{ inputs.bases }}
+      requester: ${{ inputs.requester }}
+      id: ${{ inputs.id }}
+      model: ${{ inputs.model }}
+      driver_run: ${{ inputs.driver_run }}
+      runner: ${{ inputs.runner }}
+    secrets:
+      AI_FLOW_APP_ID: ${{ secrets.AI_FLOW_APP_ID }}
+      AI_FLOW_APP_PRIVATE_KEY: ${{ secrets.AI_FLOW_APP_PRIVATE_KEY }}
