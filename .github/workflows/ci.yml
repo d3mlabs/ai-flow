@@ -42,5 +42,9 @@ jobs:
       - uses: actions/checkout@v7
       - uses: d3mlabs/dev/up@main
       - run: dev test
-      - run: git fetch --no-tags --depth=1 origin main:refs/remotes/origin/main
-      - run: dev coverage
+      # The patch gate judges a pull request's lines against main; a push to
+      # main has no patch, and its origin/main moves under a shallow fetch.
+      - if: github.event_name == 'pull_request'
+        run: git fetch --no-tags --depth=1 origin main:refs/remotes/origin/main
+      - if: github.event_name == 'pull_request'
+        run: dev coverage
