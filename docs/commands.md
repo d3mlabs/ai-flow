@@ -365,7 +365,13 @@ pushed, a marker recording a sha is rewritten with the base head the
 branch now sits on, so the next rebase forks from there. A recorded sha
 the branch no longer holds (the branch was rewritten outside `/build`)
 falls back to the merge-base with a warning on the panel, and the marker
-is rewritten the same way.
+is rewritten the same way. Whichever of the two it is, the fork point is
+then lifted over the leading commits above it whose patch the base
+already holds (`git cherry`): a PR opened by another tool carries no
+marker, and when its dependency was rebased before its merge the base
+holds the dependency's patches under new shas while the branch holds them
+under the old — the squash and the rebase start above them, so the
+squashed commit's message is the branch's own.
 
 Markers the agent left, or a `--continue` git refuses on the resolved
 tree, abort the rebase, undo the squash, and fail the run naming the files
