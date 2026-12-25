@@ -196,19 +196,20 @@ module AiFlow
       [e.message, false]
     end
 
-    # A bidirectional conversation with a subprocess — the ACP transport's
-    # seam (plans#33): the block gets the child's stdin and stdout and
-    # drives a JSON-RPC dialogue over them; stderr drains on a thread like
-    # stream. Isolation and env composition are identical to stream, so the
-    # agent's ACP spawn runs under the same sudo prefix and scrubbed env as
-    # its stream-json predecessor did.
+    # A bidirectional conversation with a subprocess: the block gets the
+    # child's stdin and stdout and drives a dialogue over them; stderr
+    # drains on a thread like stream. Isolation and env composition are
+    # identical to stream, so the child runs under the same prefix and
+    # scrubbed env. No command in ai-flow converses with its agent any more
+    # (the launch is dev's, through `dev agent run`); the seam stays for a
+    # subprocess that needs a dialogue rather than a one-shot stream.
     #
-    # After the block returns, stdin closes (an ACP server exits on EOF);
-    # a child that lingers past reap_timeout is TERMed, then KILLed — a
-    # hung agent must never wedge the dispatcher. Under a strategy whose
-    # child is only the agent's client (dev's exec into the container,
-    # plans#61), each signal also goes to the agent inside, named by the
-    # spawned argv[0], so it does not outlive its client.
+    # After the block returns, stdin closes; a child that lingers past
+    # reap_timeout is TERMed, then KILLed — a hung child must never wedge
+    # the dispatcher. Under a strategy whose child is only a client (dev's
+    # exec into the container, plans#61), each signal also goes to the
+    # process inside, named by the spawned argv[0], so it does not outlive
+    # its client.
     #
     # @param argv [Array<String>] command and arguments
     # @param chdir [String, nil] working directory

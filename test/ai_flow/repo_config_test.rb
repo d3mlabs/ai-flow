@@ -76,72 +76,43 @@ class AiFlow::RepoConfigTest < Minitest::Test
     nil
   end
 
-  test "mcp and workspace defaults: deny-all, no session hooks, disposable tmpdirs" do
-    Given "no ai-flow.yml at all"
-    config = load_config(nil)
+  test "no ai-flow.yml, or one without retired keys, raises no notice" do
+    Given "a file that sets only what ai-flow still reads"
+    config = load_config("models:\n  default: m\n")
 
-    Expect "the closed defaults"
-    config.mcp_configured? == false
-    config.mcp_allowlist == []
-    config.mcp_session_start.nil?
-    config.mcp_session_stop.nil?
-    config.persistent_workspace? == false
+    Expect
+    load_config(nil).retired_notices == []
+    config.retired_notices == []
 
     Cleanup
     nil
   end
 
-  test "a full mcp + workspace section reads through" do
-    Given "the cb3d-shaped opt-in"
-    config = load_config(<<~YAML)
-      workspace: persistent
-      mcp:
-        allow: [unreal-mcp]
-        session:
-          start: bin/agent-editor start
-          stop: bin/agent-editor stop
-    YAML
+  test "a retired key still set is noticed once, naming where it lives now: #{name}" do
+    Given "a config carrying the pre-delegation shape"
+    config = load_config(yaml)
+
+    Expect "one notice per retired key, each naming its destination"
+    config.retired_notices.size == count
+    config.retired_notices.first.start_with?(".github/ai-flow.yml sets `#{key}`, which ai-flow no longer reads")
+    config.retired_notices.first.include?(destination)
+
+    Where
+    name              | yaml                                                     | count | key           | destination
+    "mcp.allow"       | "mcp:\n  allow: [unreal-mcp]\n"                          | 1     | "mcp.allow"   | "`agent: mcp: allow:` in the repo's dev.yml"
+    "mcp.session"     | "mcp:\n  session:\n    start: bin/start\n"               | 1     | "mcp.session" | "`dev plan build`"
+    "workspace"       | "workspace: persistent\n"                                | 1     | "workspace"   | "`dev plan build`"
+    "mcp.allow+space" | "workspace: persistent\nmcp:\n  allow: [unreal-mcp]\n"   | 2     | "mcp.allow"   | "dev.yml"
+  end
+
+  test "a scalar where a mapping was is not a retired key" do
+    Given "mcp set to a scalar — it has no allow child"
+    config = load_config("mcp: yes\n")
 
     Expect
-    config.mcp_configured? == true
-    config.mcp_allowlist == ["unreal-mcp"]
-    config.mcp_session_start == "bin/agent-editor start"
-    config.mcp_session_stop == "bin/agent-editor stop"
-    config.persistent_workspace? == true
+    config.retired_notices == []
 
     Cleanup
     nil
-  end
-
-  test "mcp junk coerces closed: #{name}" do
-    Given "a config with a malformed mcp value"
-    config = load_config(yaml)
-
-    Expect "deny-all / unset rather than a crash or an accidental grant"
-    config.mcp_allowlist == allowlist
-    config.mcp_session_start.nil?
-    config.mcp_session_stop.nil?
-
-    Where
-    name                      | yaml                                            | allowlist
-    "allow is a string"       | "mcp:\n  allow: unreal-mcp\n"                   | []
-    "allow mixes junk"        | "mcp:\n  allow: [unreal-mcp, \"\", 3, null]\n"  | ["unreal-mcp"]
-    "mcp is a scalar"         | "mcp: yes\n"                                    | []
-    "session is a scalar"     | "mcp:\n  session: bin/start\n"                  | []
-    "session values blank"    | "mcp:\n  session:\n    start: \"\"\n"           | []
-  end
-
-  test "workspace junk never opts in: #{name}" do
-    Given "a workspace value that is not the literal opt-in"
-    config = load_config(yaml)
-
-    Expect
-    config.persistent_workspace? == false
-
-    Where
-    name             | yaml
-    "a boolean"      | "workspace: true\n"
-    "another word"   | "workspace: shared\n"
-    "a mapping"      | "workspace:\n  mode: persistent\n"
   end
 end

@@ -4,6 +4,7 @@
 require "test_helper"
 require "support/fakes"
 require "fileutils"
+require "json"
 require "tmpdir"
 
 transform!(RSpock::AST::Transformation)
@@ -36,7 +37,8 @@ class AiFlow::Commands::BatchTest < Minitest::Test
     end
   end
 
-  def build_batch(github:, agent:, context:, workdir:, executor: ProvisioningExecutor.new)
+  def build_batch(github:, agent:, context:, workdir:, executor: ProvisioningExecutor.new,
+    checks_executor: FakeDevExecutor.new(graph: CLEAN_GRAPH), summary_path: nil)
     AiFlow::Commands::Batch.new(
       context: context,
       github: github,
@@ -45,8 +47,13 @@ class AiFlow::Commands::BatchTest < Minitest::Test
       result_writer: AiFlow::ResultWriter.new(github: github, agent: agent),
       workdir: workdir,
       provisioner: AiFlow::WorkspaceProvisioner.new(executor: executor),
+      checks: AiFlow::PlanChecks.new(
+        reader: AiFlow::PlanGraphReader.new(executor: checks_executor, workdir: workdir), summary_path: summary_path,
+      ),
     )
   end
+
+  CLEAN_GRAPH = '{"schema":"dev-plan-graph/1","plan":"d3mlabs/demo#7","nodes":[],"checks":[]}'
 
   def parse(body)
     AiFlow::CommentParser.new.parse(body)
@@ -88,6 +95,57 @@ class AiFlow::Commands::BatchTest < Minitest::Test
     edited.scan("<summary>Source diff</summary>").size == 1
     edited.include?("<ins>")
     !File.exist?(File.join(dir, PLAN_FILE))
+
+    Cleanup
+    FileUtils.rm_rf(dir)
+  end
+
+  test "an applied /edit ends on `dev plan graph <ref> --check`: the findings follow the diff and land in the job summary" do
+    Given "an edit that lands, and a dev whose checks find a failure and a notice"
+    dir = Dir.mktmpdir("ai-flow-batch-test-")
+    summary = File.join(dir, "summary.md")
+    github = FakeGitHub.new
+    github.seed_issue(REPO, 7, title: "Carve system", body: SNAPSHOT)
+    comment = "/edit cover LOD1 too"
+    context = ContextBuilder.issue_comment(body: comment)
+    agent = FakeAgent.new(["<<<AI-FLOW:SEGMENT 1>>>\nExtended."]) { File.write(File.join(dir, PLAN_FILE), SNAPSHOT.sub("LOD0 only", "LOD0 and LOD1")) }
+    checks_executor = FakeDevExecutor.new(graph_ok: false, graph: JSON.generate(
+      "schema" => "dev-plan-graph/1", "plan" => "d3mlabs/demo#7", "nodes" => [], "checks" => [
+        { "level" => "notice", "ref" => "d3mlabs/demo#9", "message" => "waits on d3mlabs/other#1 outside the plan" },
+        { "level" => "failure", "ref" => "d3mlabs/demo#8", "message" => "body lacks Provides" },
+      ],
+    ))
+
+    When "running the batch"
+    build_batch(github:, agent:, context:, workdir: dir, checks_executor: checks_executor, summary_path: summary).run(parse(comment))
+
+    Then "the check ran once on the issue's full ref, after the PATCH; both surfaces carry the same section"
+    checks_executor.captured_commands == ["dev plan graph d3mlabs/demo#7 --json --check"]
+    edited = github.comment_edits.fetch(55)
+    edited.index("**Plan checks (`dev plan graph --check`)**") > edited.index("**Plan updated**")
+    edited.include?("> - ❌ d3mlabs/demo#8 body lacks Provides\n> - ℹ️ d3mlabs/demo#9 waits on d3mlabs/other#1 outside the plan")
+    File.read(summary).include?("- ❌ d3mlabs/demo#8 body lacks Provides\n- ℹ️ d3mlabs/demo#9 waits on d3mlabs/other#1 outside the plan")
+
+    Cleanup
+    FileUtils.rm_rf(dir)
+  end
+
+  test "an /edit on a pull request description runs no plan check" do
+    Given "an edit to a PR body"
+    dir = Dir.mktmpdir("ai-flow-batch-test-")
+    github = FakeGitHub.new
+    github.seed_issue(REPO, 7, title: "PR", body: SNAPSHOT)
+    comment = "/edit cover LOD1 too"
+    context = ContextBuilder.issue_comment(body: comment, pull_request: true)
+    agent = FakeAgent.new(["<<<AI-FLOW:SEGMENT 1>>>\nExtended."]) { File.write(File.join(dir, PLAN_FILE), SNAPSHOT.sub("LOD0 only", "LOD0 and LOD1")) }
+    checks_executor = FakeDevExecutor.new(graph: CLEAN_GRAPH)
+
+    When "running the batch"
+    build_batch(github:, agent:, context:, workdir: dir, checks_executor: checks_executor).run(parse(comment))
+
+    Then
+    checks_executor.captures.empty?
+    github.comment_edits.fetch(55).include?("**Description updated**")
 
     Cleanup
     FileUtils.rm_rf(dir)

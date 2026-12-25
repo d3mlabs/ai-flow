@@ -8,12 +8,9 @@ name: ai-flow
 targets:
   ai-flow:
     desc: The deployed tool (exe, lib, templates, VERSION, the manifest and its locks)
-    # The agent CLI is what the tool runs (deps) and what an adopter's
-    # pin on a release brings along (exports): a consumer's `gh` row locks
-    # the cask under that row's own placement, so a host and a project's
-    # container both land it (dependencies.rb, group :agent).
-    deps: [agent]
-    exports: [agent]
+    # Exports nothing: the agent provider is dev's (`dev agent run`), so
+    # an adopter's pin on a release brings the dispatcher alone.
+    exports: []
     # The checkout is the stage. The manifest and both locks ship, which
     # is what makes the installed tree self-contained: dev converges them
     # into it and writes bin/ — never ours to ship. Listed positively so a
@@ -89,8 +86,10 @@ runner_roles:
     group: ai-flow
     workflows: [.github/workflows/ai-commands.yml, .github/workflows/origin-firing.yml]
     confined: true
-  # The orchestrator pool `/build --split` runs on: a thin pool open to
-  # every repo in the org, since any adopter's split must reach it.
+  # The orchestrator pool `/build` on an issue runs on — the job that runs
+  # `dev plan build` and renders its stream: a thin pool open to every
+  # repo in the org, since any adopter's plan must reach it. No agent runs
+  # here; the nodes run on the plan workflow's own pool.
   orchestrator:
     labels: [ai-orchestrator]
     group: { name: ai-orchestrator, visibility: all }

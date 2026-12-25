@@ -1,35 +1,45 @@
 # typed: strict
 # frozen_string_literal: true
 
-require "bundler"
 require "json"
+require "fileutils"
 
 module AiFlow
-  # The one seam through which every command runs the Cursor agent (see the
-  # ai-flow plan, Decision 4): it drives the `agent` CLI's ACP server
-  # (`agent acp`, plans#33) on the self-hosted runner; an alternative
-  # backend (e.g. the cloud REST API) would be a change here, not in the
-  # four command scripts.
+  # The one seam through which every command runs an agent (see the ai-flow
+  # plan, Decision 4, and plans#104's `Dev::Agent` decision): a launch is
+  # `dev agent run <prompt-file> --cwd <checkout> --json`, and this class
+  # is a view over the NDJSON stream that verb passes through — the
+  # `session/update` notifications rendered as the run log's progress
+  # lines, knowledge reads and boundary wants collected from them, the
+  # resolved model and the transport resumes read off dev's own events.
+  # Nothing of the launch itself is here: the ACP client, the provider and
+  # its install line, the permission policy and the transport-error resume
+  # are dev's (`Dev::Agent`), configured by the deployment and the
+  # checkout's `dev.yml`, so ai-flow names no vendor and reads no vendor
+  # config.
   #
-  # Invocation details owned here: binary path (AI_FLOW_AGENT_BIN), model
-  # resolution (repo config via RepoConfig, env override) and its catalog
-  # handoff to the ACP session, working directory, prompt passing, the
-  # permission-request policy (force allows, non-force rejects mutating
-  # kinds — the tool gate's successor to the old --force flag), and
-  # progress rendering from session updates. Runaway runs are bounded by
-  # the workflow job's timeout-minutes, not here. ai-flow code carries no
-  # model opinion of its own: per-repo policy lives in .github/ai-flow.yml
-  # (see RepoConfig), and no policy means the CLI's account default.
+  # What stays ai-flow's is what the surface knows: which command the pass
+  # runs under and the model its repo policy names for it (`models.<command>`
+  # in .github/ai-flow.yml, passed as `--model`; see RepoConfig), whether
+  # the pass may change the checkout (`--force`), the isolation posture the
+  # spawn runs under (Executor), and the rendering. Runaway runs are
+  # bounded by the workflow job's timeout-minutes, not here.
   class Agent
     extend T::Sig
 
     class Error < StandardError; end
 
+    # The dev on this runner has no `dev agent run`: ai-flow delegates
+    # every launch to it and runs nothing without it.
+    class DevVerbMissingError < Error; end
+
     # What each command actually ran on — every launch's selection, in
     # order, grouped by command. Keying a single selection per command let
     # a later launch erase an earlier one (#49: the promote pass overwrote
     # the drafting pass's name in the footer). Feeds the ResultWriter
-    # footer's model note, which dedupes for display.
+    # footer's model note, which dedupes for display. The selection is
+    # what dev resolved (its `start` event), so a host override dev
+    # applied is what the footer reports.
     #
     # @return [Hash{AiFlow::Command => Array<AiFlow::ModelSelection>}]
     sig { returns(T::Hash[Command, T::Array[ModelSelection]]) }
@@ -44,12 +54,21 @@ module AiFlow
     attr_reader :knowledge_applied
 
     # Boundary wants surfaced across this run's launches (plans#33):
-    # declared WANTED lines extracted from final texts (and later, observed
-    # denials). Feeds the dispatcher's step summary and the result panel.
+    # declared WANTED lines extracted from final texts, and observed
+    # denials in tool output or rejected permission requests. Feeds the
+    # dispatcher's step summary and the result panel.
     #
     # @return [Array<AiFlow::Denials::Want>] deduped, first-seen order
     sig { returns(T::Array[Denials::Want]) }
     attr_reader :wants
+
+    # The CLI error lines dev resumed this agent's launches from, in order
+    # — one per `resume` event. Feeds the ResultWriter footer's count, so a
+    # flaky host is seen per run.
+    #
+    # @return [Array<String>]
+    sig { returns(T::Array[String]) }
+    attr_reader :transport_resumes
 
     # A read under one of these paths is knowledge consumption, not generic
     # file reading: on-demand skills (installed user-globally by dev) and a
@@ -62,124 +81,64 @@ module AiFlow
       T::Array[Regexp],
     )
 
-    # The ACP tool kinds a non-force pass may allow — reads of the world,
-    # never changes to it. An allowlist, not a mutating-kinds blocklist:
-    # a kind this list has never seen (protocol additions, "other") fails
-    # closed and surfaces as a want instead of silently passing. force
-    # passes allow everything — the boundary is the OS user, plans#26 —
-    # same stance as the old --force flag.
-    READONLY_TOOL_KINDS = T.let(%w[read search fetch think].freeze, T::Array[String])
+    # The stream `dev agent run --json` writes, one object per line, each
+    # carrying this schema. A line of another schema is not read.
+    STREAM_SCHEMA = "dev.agent.stream/1"
 
-    # The agent CLI's own failure, as it tells it: one `Error: <Class>:
-    # <message>` line on the message channel, then a turn closed as if
-    # complete (ai-flow#219: `Error: RetriableError: [unavailable] PING
-    # timed out` after the backend connection dropped). Read off a turn's
-    # last line only — the failure ends the turn — so an agent that quotes
-    # such a line in the middle of an answer is not misread.
-    class CliError < T::Struct
-      extend T::Sig
+    # dev's own model override, the highest rung of its resolution — read
+    # here too so the dispatcher's pre-launch prediction (the ⏳ line)
+    # agrees with what dev will run.
+    DEV_MODEL_ENV = "DEV_AGENT_MODEL"
 
-      const :name, String
-      const :message, String
+    # The override this env variable replaces (plans#104): honoured for one
+    # release, with a notice naming the new name.
+    LEGACY_MODEL_ENV = "AI_FLOW_MODEL"
 
-      LINE = T.let(/\AError: (?<name>[A-Z]\w*Error): (?<message>.+)\z/, Regexp)
-
-      # The CLI's word for a failure of its own channel to the backend —
-      # the connection dropped, a ping timed out, a stream was cancelled —
-      # as opposed to one about the request (auth, quota, a bad model).
-      RETRIABLE = "RetriableError"
-
-      class << self
-        extend T::Sig
-
-        # @param text [String] a turn's whole message text
-        # @return [CliError, nil] the failure the turn ended on, if any
-        sig { params(text: String).returns(T.nilable(CliError)) }
-        def ending(text)
-          match = LINE.match(text.strip.lines.last.to_s.strip)
-          return nil unless match
-
-          new(name: T.must(match[:name]), message: T.must(match[:message]))
-        end
-      end
-
-      # @return [Boolean] whether the CLI itself calls this failure retriable
-      sig { returns(T::Boolean) }
-      def retriable?
-        name == RETRIABLE
-      end
-
-      # @return [String] the line as the CLI printed it
-      sig { returns(String) }
-      def to_s
-        "Error: #{name}: #{message}"
-      end
-    end
-
-    # The wait before each resume of a turn the CLI ended on a retriable
-    # error — the CLI's process and session outlive the error, so the turn
-    # is prompted again in-session rather than the launch failed (#225).
-    # A launch resumes as many times as the turn ends that way; the
-    # workflow job's timeout-minutes is the bound (#227).
-    RESUME_BACKOFF_SECONDS = 20
-
-    # What separates one turn's text from the next in a launch's final
-    # text, where a launch took more than one.
-    TURN_SEPARATOR = "\n\n"
-
-    # The CLI error lines this agent's launches resumed from, in order —
-    # one per resume. Feeds the ResultWriter footer's count, so a flaky
-    # host is seen per run.
-    #
-    # @return [Array<String>]
-    sig { returns(T::Array[String]) }
-    attr_reader :transport_resumes
+    # The prompt's file for one launch, written into the checkout the
+    # agent works in — the one path every isolation posture can read (the
+    # group-shared tree of the host-user split, the mount of the container
+    # strategy) — and removed before the launch returns, so the caller's
+    # `git add -A` never stages it.
+    PROMPT_FILE = ".ai-flow-prompt.md"
 
     # @param executor [AiFlow::Executor]
-    # @param path [String] the PATH a bare agent-CLI name resolves through
-    #   (the dispatcher's own, by default) — see #binary
-    # @param sleeper [#call] what waits `seconds` before a resume —
-    #   Kernel#sleep, injectable for tests
-    sig do
-      params(
-        executor: Executor,
-        path: String,
-        sleeper: T.proc.params(seconds: Integer).void,
-      ).void
-    end
-    def initialize(executor: Executor.new, path: ENV.fetch("PATH", ""), sleeper: ->(seconds) { sleep(seconds) })
+    # @param path [String] the PATH a bare `dev` resolves through (the
+    #   dispatcher's own, by default) — see #dev_binary
+    sig { params(executor: Executor, path: String).void }
+    def initialize(executor: Executor.new, path: ENV.fetch("PATH", ""))
       @executor = executor
       @path = path
-      @sleeper = sleeper
       @models_used = T.let({}, T::Hash[Command, T::Array[ModelSelection]])
       @knowledge_applied = T.let([], T::Array[String])
       @wants = T.let([], T::Array[Denials::Want])
       @transport_resumes = T.let([], T::Array[String])
-      @mcp_policy_applied = T.let([], T::Array[String])
       # The log line last printed per toolCallId — the enriched-title and
       # outcome lines key on it (see render_update).
       @tool_titles = T.let({}, T::Hash[String, String])
+      # Whether the legacy model override's notice was printed this run.
+      @legacy_model_noticed = T.let(false, T::Boolean)
     end
 
-    # Run the agent to completion over ACP and return its final answer text.
+    # Run the agent to completion through `dev agent run` and return its
+    # final answer text.
     #
-    # The CLI runs as an ACP server (`agent acp`, JSON-RPC over stdio) and
-    # every session update prints as a concise progress line the moment it
-    # arrives — the Actions run page live-streams a running step's stdout,
-    # so this is what makes "follow the run" worth following.
+    # Every event dev streams prints as a concise progress line the moment
+    # it arrives — the Actions run page live-streams a running step's
+    # stdout, so this is what makes "follow the run" worth following.
     #
     # @param prompt [String]
     # @param workdir [String] repo checkout the agent works in
     # @param command [AiFlow::Command] the policy the pass runs under
-    # @param force [Boolean] answer permission requests with allow (used by
-    #   /edit-on-PR and /build, which work in disposable worktrees); a
-    #   non-force pass rejects mutating tool kinds per request
+    # @param force [Boolean] allow every permission request (used by
+    #   /build on a PR and /edit, which work in disposable worktrees); a
+    #   non-force pass has dev reject mutating tool kinds
     # @param policy_root [String] the checkout whose .github/ai-flow.yml
     #   governs the pass — the workdir unless the pass executes on behalf of
     #   another repo's request (a /learn promote pass runs in the knowledge
     #   clone under the source repo's policy, #49)
     # @return [String] the agent's result text
     # @raise [Error] when the agent fails
+    # @raise [DevVerbMissingError] when this runner's dev has no `agent run`
     sig do
       params(
         prompt: String,
@@ -191,21 +150,15 @@ module AiFlow
     end
     def launch(prompt:, workdir:, command:, force: false, policy_root: workdir)
       selection = model_for(command, policy_root)
-      (@models_used[command] ||= []) << selection
+      selections = (@models_used[command] ||= [])
+      selections << selection
       # Display names speak the comment vocabulary, so they come from the
       # parser's table.
       word = CommentParser.word_for(command)
       # Ungrouped so the effective model is scannable on the run page next
       # to the config printout from the Log versions step.
       $stdout.puts "ai-flow model (/#{word}): #{log_label(selection)}"
-      apply_mcp_policy(workdir, policy_root)
-      # The handle crosses into the session via the ACP catalog — the
-      # global --model flag does not apply to ACP sessions.
-      handle = case selection
-               when ModelSelection::Named then selection.handle
-               when ModelSelection::AccountDefault then nil
-               else T.absurd(selection)
-               end
+      RepoConfig.load(policy_root).retired_notices.each { |notice| $stdout.puts "::notice::ai-flow: #{notice}" }
 
       # The denial-surfacing contract (plans#33) rides every isolated
       # launch here — the one seam all commands cross — so no command can
@@ -215,75 +168,36 @@ module AiFlow
 
       log_group("ai-flow agent prompt (/#{word})", prompt)
       $stdout.puts "ai-flow agent token (/#{word}): read-only, installation-wide (plans#25)"
-      $stdout.puts "ai-flow agent spawn (/#{word}): #{spawn_label(@executor.isolation)} transport=acp"
-      chunks = T.let([], T::Array[String])
-      # Every tool the turn reached for (a tool_call update or a permission
-      # request), by title — the evidence a pass did work (see below).
-      tools = T.let([], T::Array[String])
-      stop_reason = T.let(nil, T.nilable(String))
-      protocol_error = T.let(nil, T.nilable(AcpClient::ProtocolError))
-      # The env: overlay wins over the executor's default auth injection, so
-      # this is what replaces the dispatcher's full-permission token with the
-      # read-only one for the agent subprocess.
-      agent_env = @executor.agent_auth_env
-      err, _ok, exit_status = @executor.duplex(binary, "acp", chdir: workdir, env: agent_env, isolate: true) do |to_agent, from_agent|
-        client = AcpClient.new(
-          input: from_agent,
-          output: to_agent,
-          on_update: ->(params) { render_update(word, params, chunks, tools) },
-          on_permission: ->(params) { decide_permission(word, params, force, tools) },
-        )
-        begin
-          stop_reason = client.run(prompt: prompt, cwd: workdir, model: handle)
-          stop_reason = resume_transport_errors(word, client, chunks, stop_reason)
-        rescue AcpClient::ProtocolError => e
-          # Captured, not raised: the transport must still close down and
-          # surface its stderr before the failure story is told.
-          protocol_error = e
+      $stdout.puts "ai-flow agent spawn (/#{word}): #{spawn_label(@executor.isolation)} transport=dev agent run"
+      run = Run.new
+      err, ok = with_prompt_file(workdir, prompt) do |prompt_path|
+        # The env: overlay wins over the executor's default auth injection,
+        # so this is what replaces the dispatcher's full-permission token
+        # with the read-only one for the agent subprocess.
+        T.unsafe(@executor).stream(
+          *argv(prompt_path, workdir, selection, force), chdir: workdir, env: @executor.agent_auth_env, isolate: true,
+        ) do |line|
+          consume(word, line, run, selections)
         end
       end
 
-      # The updates already scrolled by live, so the post-hoc groups carry
-      # only the prompt (above), the final text, and any stderr.
-      final_text = chunks.join
+      final_text = run.text
       log_group("ai-flow agent final result (/#{word})", final_text)
       # Declared wants come out of the text before anything downstream
       # parses it, so segment blocks and FIRED: lines never carry them.
       declared, final_text = Denials.extract_declared(final_text)
       declared.each { |want| record_want(word, want) }
       log_group("ai-flow agent stderr (/#{word})", err) unless err.strip.empty?
-      raise Error, cli_not_found_message if cli_not_found?(err, protocol_error)
+      raise DevVerbMissingError, dev_verb_missing_message(err) if dev_verb_missing?(err)
+      raise Error, "agent run failed: #{failure_detail(err, run)}" unless ok
 
-      if protocol_error
-        # A spawn that died before it spoke is told by what it printed
-        # (the protocol error quotes the stream's noise) and its exit
-        # status; stderr where there was any.
-        detail = [
-          protocol_error.message,
-          err.strip.empty? ? nil : "stderr: #{err.strip}",
-          exit_status.nil? ? nil : "exit #{exit_status}",
-        ].compact.join("; ")
-        raise Error, "agent run failed: #{detail}"
-      end
-      # A completed turn is the success criterion; transport exit noise
-      # after end_turn (e.g. a lingering server the reap killed) is logged
-      # above but not fatal.
-      unless stop_reason == "end_turn"
-        detail = err.strip.empty? ? final_text.strip : err.strip
-        detail = "see the streamed agent log above" if detail.empty?
-        raise Error, "agent run failed (stop: #{stop_reason || "none"}): #{detail}"
-      end
-      # The CLI reports its own failure as prose and still closes the turn
-      # normally, so the stop reason does not see it — the text does.
-      cli_error = CliError.ending(final_text)
-      raise Error, "agent run failed: the agent CLI reported an error — #{cli_error}" if cli_error
       # A pass permitted to change the checkout that never reached for a
       # tool changed nothing: the turn was an answer where work was asked —
       # a plan or quota refusal, an auth error told as prose, a question
       # asked back — whatever the text says (dev#860: "Upgrade your plan to
       # continue" was taken as a resolved rebase and committed with its
       # markers). A non-force pass answers in text and may need no tool.
-      if force && tools.empty?
+      if force && run.tools.empty?
         detail = final_text.strip
         detail = "see the streamed agent log above" if detail.empty?
         raise Error, "agent run made no tool call on a pass meant to change the checkout — an answer, not work: #{detail}"
@@ -292,13 +206,16 @@ module AiFlow
       final_text
     end
 
-    # Model precedence: AI_FLOW_MODEL env (ops escape hatch on the runner
-    # box) > models.<command> > models.default (both from the repo's
-    # .github/ai-flow.yml) > AccountDefault. Absence exists inside the
-    # chain (config keys are optional) but dies at this return: callers
-    # always receive a ModelSelection, never nil. Public and pure: the
-    # dispatcher calls it pre-launch to predict the model for the ⏳
-    # status line.
+    # Model precedence, as this surface predicts it: DEV_AGENT_MODEL (dev's
+    # own host override, its highest rung) > AI_FLOW_MODEL (the name it
+    # replaces, one release) > models.<command> > models.default (both from
+    # the repo's .github/ai-flow.yml) > AccountDefault, which passes no
+    # `--model` and leaves dev's lower rungs (the checkout's `agent:
+    # models:`, the deployment's default, the provider's) to decide.
+    # Absence exists inside the chain (config keys are optional) but dies
+    # at this return: callers always receive a ModelSelection, never nil.
+    # Public and pure: the dispatcher calls it pre-launch to predict the
+    # model for the ⏳ status line.
     #
     # @param command [AiFlow::Command]
     # @param workdir [String]
@@ -311,124 +228,209 @@ module AiFlow
 
     private
 
-    # Resume a turn the CLI ended on a retriable error, for as long as it
-    # keeps ending that way: the turn closed normally, so the stop reason
-    # is end_turn and the text ends on the CLI's line; the session still
-    # holds the conversation and the checkout holds the edits, so a fresh
-    # prompt into the same session picks the work up where the transport
-    # dropped it. Any other ending — a completed turn, another stop
-    # reason, a failure the CLI does not call retriable — is handed back
-    # for #launch to judge.
-    #
-    # @param word [String] the command word, for the log line
-    # @param client [AiFlow::AcpClient] the open session
-    # @param chunks [Array<String>] the launch's message-text accumulator;
-    #   a turn's text is what it appended
-    # @param stop_reason [String] the first turn's stopReason
-    # @return [String] the last turn's stopReason
-    # @raise [AcpClient::ProtocolError] a resumed turn broke the protocol
-    sig do
-      params(
-        word: String,
-        client: AcpClient,
-        chunks: T::Array[String],
-        stop_reason: String,
-      ).returns(String)
-    end
-    def resume_transport_errors(word, client, chunks, stop_reason)
-      turn_start = 0
-      while stop_reason == "end_turn"
-        failure = CliError.ending(chunks.drop(turn_start).join)
-        break unless failure&.retriable?
+    # What a launch accumulates while its stream runs: the tools the turn
+    # reached for (the evidence a pass did work), and the `end` event's
+    # facts — the final text and the stop reason.
+    class Run
+      extend T::Sig
 
-        @transport_resumes << failure.to_s
-        $stdout.puts "[/#{word}] transport error (#{failure}) — resuming the turn in-session " \
-                     "(resume #{@transport_resumes.length}) in #{RESUME_BACKOFF_SECONDS}s"
-        @sleeper.call(RESUME_BACKOFF_SECONDS)
-        # Turns are paragraphs of the final text: the error line stays
-        # where it fell, and the resumed turn's text does not run into it.
-        chunks << TURN_SEPARATOR
-        turn_start = chunks.length
-        stop_reason = client.turn(prompt: resume_prompt(failure))
-      end
-      stop_reason
-    end
+      # @return [Array<String>] every tool the turn reached for, by title
+      sig { returns(T::Array[String]) }
+      attr_reader :tools
 
-    # @param failure [CliError] the line the previous turn ended on
-    # @return [String] the prompt that resumes the work
-    sig { params(failure: CliError).returns(String) }
-    def resume_prompt(failure)
-      <<~PROMPT
-        Your previous turn ended on the agent CLI's own transport error, not on a decision of yours:
+      # @return [String] the agent's final text, from the `end` event
+      sig { returns(String) }
+      attr_accessor :text
 
-        #{failure}
+      # @return [String, nil] the last turn's stop reason, from the `end` event
+      sig { returns(T.nilable(String)) }
+      attr_accessor :stop_reason
 
-        The workspace is as you left it. Continue the task from where you stopped; do not start over or redo work that is already on disk.
-      PROMPT
-    end
-
-    # MCP policy for the pass (issue #11): enumerate the servers the CLI
-    # sees from the workdir (the project's .cursor/mcp.json merged with
-    # the spawn user's global config) and converge each onto the repo's
-    # allowlist. `mcp enable` IS the approval ("add to the local approved
-    # list"), and approval state lives per user + per project slug — so
-    # every command here runs under the same isolation seam as the agent
-    # spawn itself (same sudo user, same workdir), or the approval would
-    # land on the wrong identity. Gated on the policy root declaring an
-    # mcp: section (see RepoConfig#mcp_configured?); failures warn and
-    # proceed — the pass still runs, the agent just lacks the tools — and
-    # the outcome memoizes per workdir so multi-launch passes converge
-    # once.
-    #
-    # @param workdir [String] the checkout the agent will spawn in
-    # @param policy_root [String] the checkout whose ai-flow.yml governs
-    # @return [void]
-    sig { params(workdir: String, policy_root: String).void }
-    def apply_mcp_policy(workdir, policy_root)
-      return if @mcp_policy_applied.include?(workdir)
-
-      config = RepoConfig.load(policy_root)
-      return unless config.mcp_configured?
-
-      @mcp_policy_applied << workdir
-      allow = config.mcp_allowlist
-      mcp_servers(workdir).each do |name|
-        action = allow.include?(name) ? "enable" : "disable"
-        _err, ok = @executor.stream(binary, "mcp", action, name, chdir: workdir, isolate: true) { |_line| }
-        $stdout.puts "ai-flow mcp policy: #{action} #{name}#{ok ? "" : " failed — proceeding without it"}"
+      sig { void }
+      def initialize
+        @tools = T.let([], T::Array[String])
+        @text = T.let("", String)
+        @stop_reason = T.let(nil, T.nilable(String))
       end
     end
 
-    # The configured MCP server names visible from the workdir, via
-    # `agent mcp list` ("name: status" per line — status text may itself
-    # carry colons, e.g. "Error: Connection failed", so only the first
-    # split counts). A failed list warns and yields [] — never a failed
-    # run.
+    # The verb's argv: the prompt file, the checkout, the stream, the
+    # permission stance, and the model when this surface names one.
+    #
+    # @param prompt_path [String]
+    # @param workdir [String]
+    # @param selection [AiFlow::ModelSelection]
+    # @param force [Boolean]
+    # @return [Array<String>]
+    sig { params(prompt_path: String, workdir: String, selection: ModelSelection, force: T::Boolean).returns(T::Array[String]) }
+    def argv(prompt_path, workdir, selection, force)
+      argv = [dev_binary, "agent", "run", prompt_path, "--cwd", workdir, "--json"]
+      argv << "--force" if force
+      case selection
+      when ModelSelection::Named then argv.push("--model", selection.handle)
+      when ModelSelection::AccountDefault then nil
+      else T.absurd(selection)
+      end
+      argv
+    end
+
+    # Write the prompt where the agent's identity can read it, for the
+    # block's duration: inside the checkout, the one path every posture
+    # reaches (the host-user split's group-shared tree, the container's
+    # mount — a host tmpdir is not in the container). Excluded from git
+    # for the checkout's lifetime so an agent's own `git add -A` never
+    # stages it; removed before the launch returns.
     #
     # @param workdir [String]
-    # @return [Array<String>]
-    sig { params(workdir: String).returns(T::Array[String]) }
-    def mcp_servers(workdir)
-      names = T.let([], T::Array[String])
-      err, ok = @executor.stream(binary, "mcp", "list", chdir: workdir, isolate: true) do |line|
-        next unless line.include?(":")
-
-        name = T.must(line.split(":", 2).first).strip
-        names << name unless name.empty?
-      end
-      return names if ok
-
-      $stdout.puts "ai-flow mcp policy: mcp list failed (#{err.strip.lines.first&.strip}) — proceeding without policy"
-      []
+    # @param prompt [String]
+    # @yieldparam prompt_path [String]
+    # @return [Object] the block's value
+    sig do
+      type_parameters(:Result)
+        .params(workdir: String, prompt: String, blk: T.proc.params(prompt_path: String).returns(T.type_parameter(:Result)))
+        .returns(T.type_parameter(:Result))
+    end
+    def with_prompt_file(workdir, prompt, &blk)
+      path = File.join(workdir, PROMPT_FILE)
+      exclude_from_git(workdir)
+      File.write(path, prompt)
+      yield path
+    ensure
+      FileUtils.rm_f(path) if path
     end
 
-    # The AI_FLOW_MODEL override coerced at its boundary: blank is unset.
+    # Append the prompt file's name to the checkout's `info/exclude` (the
+    # repository-local ignore list, never committed); nothing when the
+    # workdir is not a git checkout.
+    #
+    # @param workdir [String]
+    # @return [void]
+    sig { params(workdir: String).void }
+    def exclude_from_git(workdir)
+      out, _err, ok = @executor.capture("git", "rev-parse", "--git-path", "info/exclude", chdir: workdir)
+      return unless ok
+
+      exclude = File.expand_path(out.strip, workdir)
+      entry = "/#{PROMPT_FILE}"
+      return if File.exist?(exclude) && File.read(exclude).lines.map(&:strip).include?(entry)
+
+      FileUtils.mkdir_p(File.dirname(exclude))
+      File.open(exclude, "a") { |file| file.puts(entry) }
+    end
+
+    # One stream line: a dev event applied to the run and rendered. A line
+    # that is not an event of the stream's schema (nothing dev prints on
+    # stdout under --json, but a protocol addition must never break a run)
+    # prints as it came.
+    #
+    # @param word [String] the command word, for the line prefix
+    # @param line [String] one stdout line
+    # @param run [Run] the launch's accumulator
+    # @param selections [Array<AiFlow::ModelSelection>] this command's
+    #   selections, whose last entry the `start` event corrects
+    # @return [void]
+    sig { params(word: String, line: String, run: Run, selections: T::Array[ModelSelection]).void }
+    def consume(word, line, run, selections)
+      event = parse_event(line)
+      unless event
+        $stdout.puts line.chomp
+        return
+      end
+
+      case event["event"]
+      when "start"
+        model = event["model"]
+        selections[-1] = model ? ModelSelection::Named.new(model.to_s) : ModelSelection::AccountDefault.new
+        resumed = event["resume"] ? ", resuming session #{event["resume"]}" : ""
+        $stdout.puts "[/#{word}] dev agent: provider #{event["provider"]}, model #{model || "(provider default)"} " \
+                     "(#{event["model_source"]})#{resumed}"
+      when "update"
+        render_update(word, T.let(event["update"] || {}, T::Hash[String, T.untyped]), run.tools)
+      when "decision"
+        render_decision(word, event, run.tools)
+      when "resume"
+        @transport_resumes << event["error"].to_s
+        $stdout.puts "[/#{word}] transport error (#{event["error"]}) — dev resumes the turn in-session " \
+                     "(resume #{event["attempt"]}) in #{event["backoff_seconds"]}s"
+      when "notice"
+        $stdout.puts "[/#{word}] dev agent: #{event["text"]}"
+      when "end"
+        run.text = event["text"].to_s
+        run.stop_reason = event["stop_reason"]&.to_s
+      end
+    end
+
+    # @param line [String]
+    # @return [Hash, nil] the event, nil for a line that is not one
+    sig { params(line: String).returns(T.nilable(T::Hash[String, T.untyped])) }
+    def parse_event(line)
+      parsed = JSON.parse(line)
+      parsed.is_a?(Hash) && parsed["schema"] == STREAM_SCHEMA ? parsed : nil
+    rescue JSON::ParserError
+      nil
+    end
+
+    # Why a failed run failed, for the error: dev's stderr (its own typed
+    # errors print there — the provider's install line, the stop reason,
+    # the CLI's error line), else the final text, else the log.
+    #
+    # @param err [String] dev's stderr
+    # @param run [Run]
+    # @return [String]
+    sig { params(err: String, run: Run).returns(String) }
+    def failure_detail(err, run)
+      detail = err.strip.empty? ? run.text.strip : err.strip
+      detail = "see the streamed agent log above" if detail.empty?
+      stop = run.stop_reason
+      stop && stop != "end_turn" ? "(stop: #{stop}) #{detail}" : detail
+    end
+
+    # How dev says a verb is not its: `dev: Command 'agent run' not found`
+    # (an older dev, before `Dev::Agent`) — or the spawn's own ENOENT when
+    # no dev is there at all.
+    DEV_VERB_MISSING = T.let(
+      [/Command 'agent(?: run)?' not found/, /No such file or directory/].freeze,
+      T::Array[Regexp],
+    )
+
+    # @param err [String] the spawn's stderr
+    # @return [Boolean]
+    sig { params(err: String).returns(T::Boolean) }
+    def dev_verb_missing?(err)
+      DEV_VERB_MISSING.any? { |pattern| pattern.match?(err) }
+    end
+
+    # The refusal names what installs the verb: the dev release the
+    # orchestrator and agent pools run, from the deployment's tap.
+    #
+    # @param err [String] the spawn's stderr
+    # @return [String]
+    sig { params(err: String).returns(String) }
+    def dev_verb_missing_message(err)
+      "ai-flow runs every agent pass through `dev agent run`, which this runner's dev lacks " \
+        "(#{err.strip.lines.first&.strip}) — install a dev release that has it: " \
+        "`brew install d3mlabs/d3mlabs/dev` (or `brew upgrade d3mlabs/d3mlabs/dev`)"
+    end
+
+    # The model override coerced at its boundary: blank is unset. dev's
+    # name first; the legacy name still selects, with a notice naming its
+    # replacement, for one release.
     #
     # @return [AiFlow::ModelSelection::Named, nil]
     sig { returns(T.nilable(ModelSelection::Named)) }
     def env_selection
-      handle = ENV["AI_FLOW_MODEL"].to_s.strip
-      handle.empty? ? nil : ModelSelection::Named.new(handle)
+      handle = ENV[DEV_MODEL_ENV].to_s.strip
+      return ModelSelection::Named.new(handle) unless handle.empty?
+
+      legacy = ENV[LEGACY_MODEL_ENV].to_s.strip
+      return nil if legacy.empty?
+
+      unless @legacy_model_noticed
+        @legacy_model_noticed = true
+        $stdout.puts "::notice::ai-flow: #{LEGACY_MODEL_ENV} is deprecated — set #{DEV_MODEL_ENV} instead; " \
+                     "`dev agent run` reads it as its own override"
+      end
+      ModelSelection::Named.new(legacy)
     end
 
     # This boundary's rendering of a selection — the run-log vocabulary.
@@ -439,7 +441,7 @@ module AiFlow
     def log_label(selection)
       case selection
       when ModelSelection::Named then selection.handle
-      when ModelSelection::AccountDefault then "(CLI account default)"
+      when ModelSelection::AccountDefault then "(dev's resolution: the checkout's, the deployment's, the provider's)"
       else T.absurd(selection)
       end
     end
@@ -447,31 +449,19 @@ module AiFlow
     # One concise progress line per session update, printed as it arrives.
     # Unknown update kinds print nothing (protocol additions must never
     # break a run). The `[/word]` prefix names the policy the pass runs
-    # under — a batch is a single pass (as /edit when any edit is present),
-    # and /build --split runs one /build pass per sub-issue.
+    # under — a batch is a single pass (as /edit when any edit is present).
     #
-    # Message chunks accumulate silently (they are stream fragments, not
-    # lines; the final-result log group carries the whole text) — tool
-    # calls are the live progress signal.
+    # Message chunks print nothing (they are stream fragments, not lines;
+    # the final-result log group carries the whole text, which dev's `end`
+    # event delivers) — tool calls are the live progress signal.
     #
     # @param word [String] the command's comment word, for the line prefix
     # @param params [Hash] a session/update notification's params
-    # @param chunks [Array<String>] accumulator for the final answer text
     # @param tools [Array<String>] accumulator for the tools the turn reached for
-    sig do
-      params(
-        word: String,
-        params: T::Hash[String, T.untyped],
-        chunks: T::Array[String],
-        tools: T::Array[String],
-      ).void
-    end
-    def render_update(word, params, chunks, tools)
+    sig { params(word: String, params: T::Hash[String, T.untyped], tools: T::Array[String]).void }
+    def render_update(word, params, tools)
       update = T.let(params["update"] || {}, T::Hash[String, T.untyped])
       case update["sessionUpdate"]
-      when "agent_message_chunk"
-        text = update.dig("content", "text").to_s
-        chunks << text unless text.empty?
       when "tool_call"
         tools << update["title"].to_s
         knowledge = knowledge_name(update)
@@ -493,9 +483,34 @@ module AiFlow
       end
     end
 
+    # A permission request dev answered (its `decision` event): the tool
+    # counts as reached for either way; a rejection is a natural WANTED
+    # carrier (plans#33, decision 2) — the request names exactly what was
+    # blocked.
+    #
+    # @param word [String] the command word, for the log line
+    # @param event [Hash] the decision event
+    # @param tools [Array<String>] accumulator for the tools the turn reached for
+    # @return [void]
+    sig { params(word: String, event: T::Hash[String, T.untyped], tools: T::Array[String]).void }
+    def render_decision(word, event, tools)
+      kind = event["kind"].to_s
+      title = event["title"].to_s
+      tools << title
+      decision = event["decision"].to_s
+      $stdout.puts "[/#{word}] permission: #{decision} #{kind.empty? ? "tool" : kind} (#{truncate(title)})"
+      return if decision == "allow"
+
+      record_want(word, Denials::Want.new(
+        subject: title.empty? ? kind : title,
+        reason: "permission request rejected (non-force pass)",
+        channel: :observed,
+      ))
+    end
+
     # The two log lines a tool call earns after its first (ai-flow#109).
-    # cursor-agent emits Edit/grep/Find tool_calls before their arguments
-    # have streamed — bare title, empty rawInput — and the composed title
+    # Agents emit Edit/grep/Find tool_calls before their arguments have
+    # streamed — bare title, empty rawInput — and the composed title
     # ("Edit `path`", "grep \"pattern\"") on a later update: that title
     # gets its own arrow line, so the log names the file or query without
     # ai-flow composing anything from rawInput. A completion with a
@@ -629,80 +644,11 @@ module AiFlow
       kind.empty? ? "tool call" : kind
     end
 
-    # The permission-request policy (plans#33, decision 2): force passes
-    # allow everything — the boundary is the OS user, not the tool gate,
-    # exactly like the old --force flag; non-force passes allow only the
-    # read-only kinds and reject the rest (unknown kinds fail closed).
-    #
-    # @param word [String] the command word, for the log line
-    # @param params [Hash] the session/request_permission params
-    # @param force [Boolean]
-    # @param tools [Array<String>] accumulator for the tools the turn reached for
-    # @return [Symbol] :allow or :reject
-    sig do
-      params(
-        word: String,
-        params: T::Hash[String, T.untyped],
-        force: T::Boolean,
-        tools: T::Array[String],
-      ).returns(Symbol)
-    end
-    def decide_permission(word, params, force, tools)
-      kind = params.dig("toolCall", "kind").to_s
-      title = params.dig("toolCall", "title").to_s
-      tools << title
-      if force || READONLY_TOOL_KINDS.include?(kind)
-        $stdout.puts "[/#{word}] permission: allow #{kind.empty? ? "tool" : kind} (#{truncate(title)})"
-        :allow
-      else
-        $stdout.puts "[/#{word}] permission: reject #{kind} (#{truncate(title)}) — non-force pass"
-        # Deny-with-context is a natural WANTED carrier (plans#33,
-        # decision 2): the request names exactly what was blocked.
-        record_want(word, Denials::Want.new(
-          subject: title.empty? ? kind : title,
-          reason: "permission request rejected (non-force pass)",
-          channel: :observed,
-        ))
-        :reject
-      end
-    end
-
     # @param text [String]
     # @return [String] at most ~120 chars, ellipsized
     sig { params(text: String, max: Integer).returns(String) }
     def truncate(text, max = 120)
       text.length > max ? "#{text[0, max - 1]}…" : text
-    end
-
-    # How a spawn says the agent binary was not there: the host-user
-    # spawn's popen3 ENOENT (on stderr), or docker's OCI runtime failing
-    # to start the command inside the container — on stdout, which the
-    # protocol error quotes.
-    CLI_NOT_FOUND = T.let(["No such file", "executable file not found"].freeze, T::Array[String])
-
-    # @param err [String] the spawn's stderr
-    # @param protocol_error [AcpClient::ProtocolError, nil]
-    # @return [Boolean] whether the spawn said the agent binary was not there
-    sig { params(err: String, protocol_error: T.nilable(AcpClient::ProtocolError)).returns(T::Boolean) }
-    def cli_not_found?(err, protocol_error)
-      said = [err, protocol_error&.message].compact
-      CLI_NOT_FOUND.any? { |phrase| said.any? { |text| text.include?(phrase) } }
-    end
-
-    # Where the CLI was looked for and what puts it there, by strategy:
-    # the container's PATH is the checkout's lock, which an ai-flow pin
-    # fills (ai-flow#221); a host's is the operator's to install.
-    #
-    # @return [String]
-    sig { returns(String) }
-    def cli_not_found_message
-      case @executor.isolation
-      when AgentIsolation::Container
-        "agent CLI not found in the project's container: its PATH holds no `#{binary}`. The checkout's lock " \
-          "brings the CLI (the cursor-cli cask, which an ai-flow pin exports); `dev up` in the container installs it"
-      else
-        "agent CLI not found — install the Cursor agent CLI on this runner"
-      end
     end
 
     # The run log's word for who executed the pass: the strategy's
@@ -731,23 +677,20 @@ module AiFlow
       $stdout.puts "::endgroup::"
     end
 
-    # The agent CLI to spawn: `cursor-agent`, the one binary the cursor-cli
-    # cask installs (a fresh runner slot has nothing else on its PATH —
-    # #118), unless AI_FLOW_AGENT_BIN names another. A bare name is
-    # resolved through the dispatcher's PATH here when the spawn strategy
-    # cannot resolve it itself (AgentIsolation#resolves_bare_binary?): sudo
-    # looks the command up through sudoers' secure_path, not the caller's
-    # PATH — on a Linux host whose CLI lives under a Linuxbrew prefix that
-    # is `sudo: 'cursor-agent': command not found` (#138). Inside the
-    # project's container the name stays bare: the container's own PATH
-    # holds the CLI, and a host path may not exist there (plans#61). A
-    # name no PATH entry holds stays bare so the spawn's own error names it.
+    # The dev to spawn. A bare name is resolved through the dispatcher's
+    # PATH here when the spawn strategy cannot resolve it itself
+    # (AgentIsolation#resolves_bare_binary?): sudo looks the command up
+    # through sudoers' secure_path, not the caller's PATH — on a Linux host
+    # whose dev lives under a Linuxbrew prefix that is `sudo: 'dev':
+    # command not found` (#138). Inside the project's container the name
+    # stays bare: the container's own PATH holds dev at the host's version,
+    # and a host path may not exist there (plans#61). A name no PATH entry
+    # holds stays bare so the spawn's own error names it.
     #
     # @return [String]
     sig { returns(String) }
-    def binary
-      name = ENV.fetch("AI_FLOW_AGENT_BIN", "cursor-agent")
-      return name if name.include?(File::SEPARATOR)
+    def dev_binary
+      name = "dev"
       return name if @executor.isolation&.resolves_bare_binary?
 
       found = @path.split(File::PATH_SEPARATOR).map { |dir| File.join(dir, name) }

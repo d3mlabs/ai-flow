@@ -65,13 +65,20 @@ module AiFlow
         @env.fetch(WORKDIR_KEY, Dir.pwd)
       end
 
+      # @return [String, nil] the run page's step summary file; nil outside a job
+      sig { returns(T.nilable(String)) }
+      def step_summary_path
+        path = @env[STEP_SUMMARY_KEY]
+        path.nil? || path.to_s.empty? ? nil : path.to_s
+      end
+
       # Add a report to the run page's step summary; nothing outside a job.
       #
       # @param report [String]
       # @return [void]
       sig { params(report: String).void }
       def append_step_summary(report)
-        step_summary = @env[STEP_SUMMARY_KEY]
+        step_summary = step_summary_path
         File.write(step_summary, "#{report}\n", mode: "a") if step_summary
       end
 

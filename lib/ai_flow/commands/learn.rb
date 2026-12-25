@@ -143,9 +143,9 @@ module AiFlow
       end
 
       # The built surface /build captures learnings from: the branch is the
-      # refine key (issue-keyed, so --split sub-builds never force-push over
-      # each other's drafts), ref is "owner/repo#n" for the marker, url the
-      # PR-body link.
+      # refine key (keyed by the built surface, so two builds never
+      # force-push over each other's drafts), ref is "owner/repo#n" for the
+      # marker, url the PR-body link.
       class CaptureSource
         extend T::Sig
 
@@ -477,8 +477,8 @@ module AiFlow
       # @return [String, nil] a panel note, nil when there was nothing to land
       sig { params(result: T.nilable(String)).returns(T.nilable(String)) }
       def land_capture(result: nil)
-        # Consume the capture: a Build instance is reused across --split
-        # sub-builds, and one build's capture must not haunt the next.
+        # Consume the capture: one build's capture must not haunt a later
+        # pass of the same instance.
         capture = @capture
         @capture = nil
         return nil if capture.nil?

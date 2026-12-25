@@ -24,15 +24,20 @@ that one class:
   (parseability, the permission gate, batch validity), acks with the 👀
   reaction, edits the ⏳ follow-along line onto the comment, and routes:
   batchable segments (/ask, /edit) to `Commands::Batch` as a single agent
-  pass, `/split` and `/build [--split]` to their command objects. It also
+  pass, `/split` to `Commands::Split` (`dev plan split`), `/build` on a
+  PR to `Commands::Build` and on an issue to `Commands::PlanBuild` (`dev
+  plan build --json`, rendered by `PlanGraph` + `PlanPanel`). It also
   owns run-page telemetry that spans launches (the `GITHUB_STEP_SUMMARY`
   knowledge-applied list).
-- **`Agent`** is the one seam to the headless Cursor CLI (the ai-flow
-  plan's Decision 4): binary, model policy (`AI_FLOW_MODEL` env >
-  `.github/ai-flow.yml` per-command > default > code fallback), stream-json
-  parsing, and the per-event progress lines (including `knowledge:` lines
-  for skill/rule reads). A different backend is a change here, not in the
-  commands.
+- **`Agent`** is the one seam to the agent, and the agent is dev's:
+  `Agent#launch` spawns `dev agent run <prompt-file> --cwd <checkout>
+  --json [--model]` and renders its NDJSON stream. It keeps model policy
+  (`DEV_AGENT_MODEL` env > `.github/ai-flow.yml` per-command > default >
+  the provider's; `AI_FLOW_MODEL` selects for one release with a notice)
+  and the per-event progress lines (including `knowledge:` lines for
+  skill/rule reads), and nothing of the launch — no binary, no vendor
+  config, no MCP policy (that is `agent: mcp: allow:` in `dev.yml`, read
+  by dev). A different backend is a change in dev, followed by a dev pin.
 - **`Executor`** is the one subprocess boundary (`capture` buffered,
   `stream` line-by-line for the live run log). Auth freshness lives here:
   every spawn asks `TokenProvider` for an age-checked token and injects it

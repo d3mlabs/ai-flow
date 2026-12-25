@@ -1,10 +1,9 @@
 # ai-flow per-repo configuration (see templates/ai-flow.yml).
 #
 # models: command name => agent model, plus an optional `default` blanket
-# covering unlisted commands. Valid names come from the ACP session
-# catalog, NOT from `agent --list-models` (ai-flow#84); a handle that
-# fails to resolve dumps the catalog (names + modelIds) in the run error.
-# Precedence per command: models.<command> > models.default > CLI default.
+# covering unlisted commands; passed to `dev agent run --model`.
+# Precedence per command: DEV_AGENT_MODEL > models.<command> >
+# models.default > dev's resolution.
 models:
   default: claude-fable-5-1
 

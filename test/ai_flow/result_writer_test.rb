@@ -54,26 +54,10 @@ class AiFlow::ResultWriterTest < Minitest::Test
     nil
   end
 
-  test "run_url_of reads back the run the footer wrote, and nothing before the footer exists (ai-flow#128)" do
-    Given "a rendered comment with a footer, and the bare command"
-    body = "/build --for=jpduchesne"
-    segments = AiFlow::CommentParser.new.parse(body)
-    writer = AiFlow::ResultWriter.new(github: FakeGitHub.new)
-    rendered = writer.render(body, [[segments.fetch(0), "⏳ **/build**"]], run_url: "https://github.com/d3mlabs/demo/actions/runs/9")
-
-    Expect "the rendered body yields its run; the bare one yields nil"
-    AiFlow::ResultWriter.run_url_of(rendered) == "https://github.com/d3mlabs/demo/actions/runs/9"
-    AiFlow::ResultWriter.run_url_of(body).nil?
-  end
-
-  test "run_url_of reads the ⏳ running line too — the run is known from the dispatcher's first write, not its last (ai-flow#134)" do
-    Given "a command comment as announced: the running line, with a models note after it"
-    body = "/build --for=jpduchesne\n\n> #{AiFlow::ResultWriter.running_line("https://github.com/d3mlabs/demo/actions/runs/9")} · model: `fake-model`"
-
-    Expect "the running line names the run and yields it"
+  test "the running line names the run — the dispatcher's first write on a command comment" do
+    Expect
     AiFlow::ResultWriter.running_line("https://github.com/d3mlabs/demo/actions/runs/9") ==
       "⏳ ai-flow is running — [follow the run](https://github.com/d3mlabs/demo/actions/runs/9)"
-    AiFlow::ResultWriter.run_url_of(body) == "https://github.com/d3mlabs/demo/actions/runs/9"
   end
 
   test "without an appendix the footer gets its own bottom section" do
@@ -273,7 +257,7 @@ class AiFlow::ResultWriterTest < Minitest::Test
 
     Then "neither selection hides the other"
     footer == "⚙️ [workflow run](https://github.com/d3mlabs/demo/actions/runs/9) · " \
-              "model: `claude-fable-5-high`, `cursor default`"
+              "model: `claude-fable-5-high`, `provider default`"
 
     Cleanup
     nil

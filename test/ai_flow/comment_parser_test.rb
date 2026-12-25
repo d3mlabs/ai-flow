@@ -1,4 +1,4 @@
-# typed: true
+# typed: false — rspock Where tables are load-time rewritten and have no static typing.
 # frozen_string_literal: true
 
 require "test_helper"
@@ -227,6 +227,25 @@ class AiFlow::CommentParserTest < Minitest::Test
 
     Cleanup
     nil
+  end
+
+  test "a valued flag reads in either spelling, and the instruction is what is left: #{body.inspect}" do
+    Given "a /build with a model flag"
+    segment = parse(body).fetch(0)
+
+    Expect
+    [segment.value_of("model"), segment.instruction_after("model")] == [model, rest]
+
+    Where
+    body                                          | model           | rest
+    "/build --model=claude-4"                     | "claude-4"      | ""
+    "/build --model claude-4"                     | "claude-4"      | ""
+    "/build --model claude-4 and hurry"           | "claude-4"      | "and hurry"
+    "/build --model=claude-4 and hurry"           | "claude-4"      | "and hurry"
+    "/build --split --model claude-4"             | "claude-4"      | ""
+    "/build --model"                              | nil             | ""
+    "/build"                                      | nil             | ""
+    "/build hurry"                                | nil             | "hurry"
   end
 
   test "word_for inverts the vocabulary table" do

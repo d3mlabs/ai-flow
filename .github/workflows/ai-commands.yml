@@ -1,11 +1,12 @@
-# ai-flow: reusable slash-command dispatcher (/ask, /edit, /split, /build).
+# ai-flow: reusable slash-command dispatcher (/ask, /edit, /split, /build,
+# /learn).
 #
 # Adopting repos reference this via a ~10-line caller workflow (see
 # templates/caller-workflow.yml) at `@v1` — the series tag `dev deploy gh`
 # moves — and install the dispatcher on their hosts as a dependency of
 # their own, like any tool (the README's adoption checklist). Jobs run on
-# self-hosted runners carrying the headless Cursor `agent` CLI — Actions
-# bills nothing for self-hosted jobs.
+# self-hosted runners; every agent pass is `dev agent run` against the
+# deployment's provider — Actions bills nothing for self-hosted jobs.
 #
 # The dispatch job is a thin shell whose contract holds across a major:
 # check out the adopter → `dev up` (installs what the adopter declared,
@@ -15,6 +16,13 @@
 # environment: the dispatcher a job runs is the one the adopter
 # installed, this YAML is the one `@v1` points at. Adding a step is a 1.x
 # change; renaming an input the dispatcher reads is a major.
+#
+# /build on an issue takes the `build` job instead (plans#104): the build
+# is `dev plan build <issue>`, which dispatches one plan-workflow job per
+# node — those converge the project, this job never does. It checks
+# nothing out: dev comes from its release, ai-flow from the head of this
+# shell's series, and the dispatcher renders dev's stream onto the
+# command comment.
 #
 # Identity: an org-owned GitHub App (`ai-flow`) is the acting identity — no
 # hosted component, purely a per-job token mint. App tokens (unlike the
@@ -84,16 +92,15 @@ jobs:
   # The Bot-type guard keeps other bots' comments (and the bot's own
   # replies quoting a command) from spawning runs — noise, and a latent
   # self-trigger surface. One exception, by design (ai-flow#115): a comment
-  # *performed via a GitHub App* passes the coarse filter so that the
-  # /build --split orchestrator's child commands — /build comments the
-  # ai-flow App posts on each sub-issue — dispatch like a human's. The
+  # *performed via a GitHub App* passes the coarse filter so that a
+  # command the ai-flow App itself posts dispatches like a human's. The
   # authorize job then admits only comments performed via THIS App (its id
   # against the AI_FLOW_APP_ID secret), which only the dispatcher can
   # author; every other App's comment is denied like a stranger's. The
   # author_association check is the human branch's alone: an App's bot
   # user is CONTRIBUTOR only where one of its PRs has merged and NONE
-  # elsewhere, so a shared clause dropped cross-repo children on repos the
-  # App had never committed to (ai-flow#125).
+  # elsewhere, so a shared clause dropped the App's cross-repo commands on
+  # repos it had never committed to (ai-flow#125).
   #
   # Review summaries (pull_request_review) are deliberately absent here:
   # reviews have no reactions API, so their acknowledgment is the
@@ -186,6 +193,7 @@ jobs:
       authorized: ${{ steps.gate.outputs.authorized }}
       commanded: ${{ steps.scan.outputs.commanded }}
       runner: ${{ steps.scan.outputs.runner }}
+      route: ${{ steps.scan.outputs.route }}
     env:
       AI_FLOW_APP_ID: ${{ secrets.AI_FLOW_APP_ID }}
     steps:
@@ -202,8 +210,7 @@ jobs:
 
       # A Bot-authored comment never reaches the association or permission
       # paths: it is authorized iff the App that performed it is this one
-      # (ai-flow#115) — the orchestrator's child /build — and denied
-      # otherwise. The dispatcher's Context#authorized? applies the same
+      # (ai-flow#115) and denied otherwise. The dispatcher's Context#authorized? applies the same
       # rule from the payload, as defense in depth.
       - name: Check the author's repo permission
         id: gate
@@ -252,6 +259,11 @@ jobs:
       # multi-repo heavy, so it routes above /split); a heavier pool can
       # run anything lighter. Bodies ride env vars, never inline expansion —
       # comment text must not reach the shell as code.
+      #
+      # /build on an issue (not a PR) is the one command that is not agent
+      # work here: `dev plan build` dispatches the nodes' own jobs and the
+      # dispatcher only renders its stream, so it takes the `build` job on
+      # the thin ai-orchestrator pool (plans#53), never an agent slot.
       - name: Scan for commands and route the runner
         id: scan
         if: ${{ steps.gate.outputs.authorized == 'true' }}
@@ -260,6 +272,7 @@ jobs:
           PREFIX: ${{ inputs.command_prefix }}
           COMMENT_BODY: ${{ github.event.comment.body }}
           REVIEW_BODY: ${{ github.event.review.body }}
+          ISSUE_SURFACE: ${{ github.event_name == 'issue_comment' && github.event.issue.pull_request == null }}
         run: |
           bodies="$COMMENT_BODY"
           if [ "${{ github.event_name }}" = "pull_request_review" ]; then
@@ -268,6 +281,7 @@ jobs:
           fi
           commanded=false
           runner="ai-ask"
+          route="dispatch"
           for word in build learn split edit ask; do
             if printf '%s' "$bodies" | grep -qF "/${PREFIX}${word}"; then
               commanded=true
@@ -275,19 +289,16 @@ jobs:
               break
             fi
           done
-          # /build --split is the one command that is not agent work: its
-          # orchestrator posts the wave's child /builds and polls them for
-          # the plan's whole critical path, so it routes to the thin
-          # ai-orchestrator pool (plans#53), never an agent slot. Children
-          # are plain /build (--base/--for), so they route as builds.
-          if printf '%s' "$bodies" | grep -qE "/${PREFIX}build[[:space:]]+--split"; then
+          if [ "$runner" = "ai-build" ] && [ "$ISSUE_SURFACE" = "true" ]; then
             runner="ai-orchestrator"
+            route="plan"
           fi
           if [ "$commanded" != "true" ]; then
             echo "ai-flow: no command in the ${{ github.event_name }} surface — nothing to dispatch"
           fi
           echo "commanded=$commanded" >> "$GITHUB_OUTPUT"
           echo "runner=$runner" >> "$GITHUB_OUTPUT"
+          echo "route=$route" >> "$GITHUB_OUTPUT"
 
   # Gated behind authorize (above): denials never reach a self-hosted
   # runner, and the dispatcher's in-Ruby permission gate demotes to
@@ -298,13 +309,12 @@ jobs:
     needs: authorize
     if: >-
       needs.authorize.outputs.authorized == 'true' &&
-      needs.authorize.outputs.commanded == 'true'
+      needs.authorize.outputs.commanded == 'true' &&
+      needs.authorize.outputs.route == 'dispatch'
     # per_actor_runners routes to the commenter's own box; otherwise each
     # command routes to its own fixed label, ai-<command> — convention over
     # configuration (deployment decides the topology: one box can carry all
-    # five labels, or a beefy box takes ai-build alone) — except
-    # /build --split, which routes to ai-orchestrator: a capability label,
-    # not a command's, for an always-on thin host (plans#53). The label comes
+    # five labels, or a beefy box takes ai-build alone). The label comes
     # from the authorize job's scan step, which reads every body on the
     # surface (a review's commands may live only in its comments, which
     # engine expressions can't see) and routes by the heaviest command
@@ -317,16 +327,11 @@ jobs:
     # Serialize runs per issue/PR: batches assume a stable body snapshot.
     # A review's commands can't evict each other — the whole review is one
     # run (ai-flow#73) — but distinct surfaces still race for the single
-    # pending slot; the newest queued run wins. Per issue, not per repo:
-    # /build --split's children are separate issues, so a wave runs as
-    # many jobs at once as the repo has visible runner slots (ai-flow#115).
+    # pending slot; the newest queued run wins.
     concurrency:
       group: ai-flow-${{ github.repository }}-${{ github.event.issue.number || github.event.pull_request.number }}
-    # An agent run is bounded at two hours. The orchestrator route waits
-    # on child runs across waves — the plan's critical path — and gets six;
-    # past that the job dies, the children land their own PRs regardless,
-    # and a human's /build --split on the parent is the resume.
-    timeout-minutes: ${{ needs.authorize.outputs.runner == 'ai-orchestrator' && 360 || 120 }}
+    # An agent run is bounded at two hours.
+    timeout-minutes: 120
     # The secrets context is not valid in step-level `if:` (compile-time
     # "Unrecognized named-value: 'secrets'"), so the App presence check reads
     # the secret through a job-level env var instead.
@@ -427,23 +432,19 @@ jobs:
 
       # The run must record exactly what code ran — the job log is ai-flow's
       # observability surface: the dispatcher the adopter installed (with
-      # the Ruby it runs under, its own tree's) and this workflow YAML, what
-      # the caller's `@v1` resolved to. The model policy (.github/ai-flow.yml) is logged;
-      # the valid model names live in the ACP session catalog, which model
-      # resolution dumps (names + modelIds) when a configured handle fails
-      # to resolve — `agent --list-models` ids are a different naming
-      # domain and were actively misleading here (ai-flow#84). Probes must
-      # never fail the job.
+      # the Ruby it runs under, its own tree's), the dev every agent pass
+      # runs through, and this workflow YAML, what the caller's `@v1`
+      # resolved to. The model policy (.github/ai-flow.yml) is logged; a
+      # handle the provider does not know is dev's error on the pass.
+      # Probes must never fail the job.
       - name: Log versions
-        env:
-          CURSOR_API_KEY: ${{ secrets.CURSOR_API_KEY }}
         run: |
           echo "ai-flow dispatcher: $(shadowenv exec -- ai-flow version) at $(shadowenv exec -- sh -c 'command -v ai-flow')"
           echo "ai-flow workflow yaml: ${{ github.job_workflow_sha || '(empty on this runner — see referenced_workflows on the run API)' }}"
           echo "target repo: ${{ github.repository }}@$(git log -1 --format='%H')"
-          echo "agent CLI: $("${AI_FLOW_AGENT_BIN:-cursor-agent}" --version 2>/dev/null || echo 'not found')"
+          echo "dev: $(dev version 2>/dev/null || echo 'not found')"
           echo "::group::repo config (.github/ai-flow.yml)"
-          [ -f .github/ai-flow.yml ] && cat .github/ai-flow.yml || echo "no .github/ai-flow.yml — code policy / CLI default"
+          [ -f .github/ai-flow.yml ] && cat .github/ai-flow.yml || echo "no .github/ai-flow.yml — dev's model resolution"
           echo "::endgroup::"
 
       # Under the project environment (`shadowenv exec`), where dev put the
@@ -459,6 +460,7 @@ jobs:
           # before any subprocess (above all the agent) is spawned.
           AI_FLOW_APP_ID: ${{ secrets.AI_FLOW_APP_ID }}
           AI_FLOW_APP_PRIVATE_KEY: ${{ secrets.AI_FLOW_APP_PRIVATE_KEY }}
+          # The provider's credential, for `dev agent run`; dev reads it.
           CURSOR_API_KEY: ${{ secrets.CURSOR_API_KEY }}
           AI_FLOW_COMMAND_PREFIX: ${{ inputs.command_prefix }}
           AI_FLOW_WORKDIR: ${{ github.workspace }}
@@ -466,4 +468,101 @@ jobs:
           # named ai-flow — derive the bot login from the actual slug.
           AI_FLOW_BOT_LOGIN: ${{ format('{0}[bot]', steps.app-token.outputs.app-slug || 'ai-flow') }}
           AI_FLOW_HOST_POSTURE: ${{ steps.posture.outcome == 'failure' && 'drifted' || 'converged' }}
+        run: shadowenv exec -- ai-flow dispatch
+
+  # /build on an issue: the build is dev's (`dev plan build <issue>`, which
+  # lifts the plan's hold, dispatches one plan-workflow job per ready node
+  # on the node's own repo and stays to the tally); the dispatcher here is
+  # the surface that renders its stream onto the command comment. Nothing
+  # of the adopter is checked out or converged — only node runs converge
+  # the project — so the job installs its two tools from their releases:
+  # dev through its action (no dev.yml beneath it, so the host layer
+  # alone), ai-flow as a `gh` dependency of a scratch manifest at the head
+  # of this shell's series, which is what `^SHELL_SERIES` resolves to and
+  # replaces the dispatch job's post-`dev up` series check on this route.
+  build:
+    needs: authorize
+    if: >-
+      needs.authorize.outputs.authorized == 'true' &&
+      needs.authorize.outputs.commanded == 'true' &&
+      needs.authorize.outputs.route == 'plan'
+    # The thin orchestrator pool (plans#53): no agent runs in this job.
+    runs-on: >-
+      ${{ inputs.per_actor_runners && fromJSON(format('["self-hosted", "dev-{0}"]', github.event.comment.user.login))
+          || fromJSON('["self-hosted", "ai-orchestrator"]') }}
+    # The plan workflow stub's own group for a driver of this plan
+    # (`plan-<owner/repo#n>`), so this job serialises with a `plan build
+    # <issue>` a parent's driver dispatched on the stub: two drivers of one
+    # plan never run at once, and neither is cancelled.
+    concurrency:
+      group: plan-${{ github.repository }}#${{ github.event.issue.number }}
+      cancel-in-progress: false
+    # A plan's driver waits on node runs across the whole critical path.
+    timeout-minutes: 360
+    env:
+      AI_FLOW_APP_ID: ${{ secrets.AI_FLOW_APP_ID }}
+      # This file's major; a major bump edits it (a test holds it to VERSION).
+      SHELL_SERIES: "1"
+    steps:
+      - name: Require the ai-flow App
+        if: ${{ env.AI_FLOW_APP_ID == '' && !inputs.allow_token_fallback }}
+        run: |
+          echo "::error::ai-flow requires its GitHub App (AI_FLOW_APP_ID / AI_FLOW_APP_PRIVATE_KEY secrets — see the README's identity section). To knowingly run degraded on github.token (writes act as github-actions[bot], /build PRs get no CI), set allow_token_fallback: true in the caller workflow."
+          exit 1
+
+      # Scoped to the triggering repo (plans#25): the fallback token and
+      # the scratch manifest's resolution of ai-flow's release. The driver
+      # itself runs on the dispatcher's own mints (TokenProvider), which
+      # reach every repo the plan's nodes land in.
+      - name: Mint the ai-flow App token
+        id: app-token
+        if: ${{ env.AI_FLOW_APP_ID != '' }}
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          app-id: ${{ secrets.AI_FLOW_APP_ID }}
+          private-key: ${{ secrets.AI_FLOW_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+
+      # No checkout beneath it: the action installs dev from the tap's
+      # release and converges the host layer, nothing of a project.
+      - name: Install dev
+        uses: d3mlabs/dev/up@main
+
+      # ai-flow from its release: a scratch project whose one dependency is
+      # the `gh` row on this shell's series — dev resolves `^SHELL_SERIES`
+      # to the series head, installs the tree self-contained and puts its
+      # bin/ on the project PATH. The dispatcher runs from here; dev
+      # resolves the issue's refs through the `origin` the dispatcher names.
+      - name: Install ai-flow from its release
+        id: install
+        run: |
+          scratch="$RUNNER_TEMP/ai-flow-build"
+          mkdir -p "$scratch" && cd "$scratch"
+          printf 'name: ai-flow-build\n' > dev.yml
+          printf 'require "dev/deps"\n\nDev::Deps.define do\n  gh "ai-flow", "^%s", github: "d3mlabs/ai-flow"\nend\n' "$SHELL_SERIES" > dependencies.rb
+          dev deps update
+          dev up
+          echo "workdir=$scratch" >> "$GITHUB_OUTPUT"
+
+      - name: Log versions
+        working-directory: ${{ steps.install.outputs.workdir }}
+        run: |
+          echo "ai-flow dispatcher: $(shadowenv exec -- ai-flow version) at $(shadowenv exec -- sh -c 'command -v ai-flow')"
+          echo "ai-flow workflow yaml: ${{ github.job_workflow_sha || '(empty on this runner — see referenced_workflows on the run API)' }}"
+          echo "dev: $(dev version 2>/dev/null || echo 'not found')"
+
+      - name: Dispatch
+        working-directory: ${{ steps.install.outputs.workdir }}
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+          AI_FLOW_APP_ID: ${{ secrets.AI_FLOW_APP_ID }}
+          AI_FLOW_APP_PRIVATE_KEY: ${{ secrets.AI_FLOW_APP_PRIVATE_KEY }}
+          AI_FLOW_COMMAND_PREFIX: ${{ inputs.command_prefix }}
+          AI_FLOW_WORKDIR: ${{ steps.install.outputs.workdir }}
+          AI_FLOW_BOT_LOGIN: ${{ format('{0}[bot]', steps.app-token.outputs.app-slug || 'ai-flow') }}
+          # Who asked: dev's hosted driver cannot ask GitHub on the App's
+          # token, so the dispatch carries it (the dispatcher sets it on
+          # the driver's spawn too, from the comment).
+          DEV_PLAN_REQUESTER: ${{ github.event.comment.user.login }}
         run: shadowenv exec -- ai-flow dispatch

@@ -17,11 +17,6 @@ module AiFlow
   class ResultWriter
     extend T::Sig
 
-    # The two places a command comment names its run — the ⏳ running line
-    # while the dispatcher works (.running_line), the ⚙️ footer once it has
-    # reported (#footer) — and the one reader of both (.run_url_of).
-    RUN_LINK = T.let(%r{(?:⏳ ai-flow is running — \[follow the run\]|⚙️ \[workflow run\])\((\S+)\)}, Regexp)
-
     # @param github [AiFlow::GitHub]
     # @param agent [AiFlow::Agent, nil] source of truth for the models the
     #   run actually used; nil (e.g. in tests) leaves the footer run-link-only
@@ -98,8 +93,7 @@ module AiFlow
 
     # In practice this renders one name: a job launches under a single
     # command policy (a batch is one agent pass — run as /edit when any
-    # edit is present — and /build --split's fan-out passes all share the
-    # Build key), and inner passes inherit the request's policy (#49).
+    # edit is present), and inner passes inherit the request's policy (#49).
     # Distinct values list out rather than hide each other — uniq works
     # because ModelSelection carries value equality. nil for an empty hash
     # (no agent pass: failure before launch, /split --apply) so the
@@ -143,23 +137,13 @@ module AiFlow
         "⏳ ai-flow is running — [follow the run](#{run_url})"
       end
 
-      # The run a command comment names — the ⏳ running line from the
-      # dispatcher's first write, the ⚙️ footer from its last — the inverse
-      # of .running_line and #footer, beside them so the shapes have one
-      # owner. The orchestrator reads it off each child's comment
-      # (ai-flow#128, #134).
-      #
-      # @param body [String] a command comment as rendered
-      # @return [String, nil] nil before the dispatcher wrote anything
-      sig { params(body: String).returns(T.nilable(String)) }
-      def run_url_of(body)
-        body[RUN_LINK, 1]
-      end
-
       private
 
       # This boundary's rendering of a selection — the comment-footer
-      # vocabulary (deliberately distinct from Agent's run-log label).
+      # vocabulary (deliberately distinct from Agent's run-log label). The
+      # account default is dev's resolution (the checkout's `agent:
+      # models:`, the deployment's default, the provider's own); ai-flow
+      # names no vendor.
       #
       # @param selection [AiFlow::ModelSelection]
       # @return [String]
@@ -167,7 +151,7 @@ module AiFlow
       def model_label(selection)
         case selection
         when ModelSelection::Named then selection.handle
-        when ModelSelection::AccountDefault then "cursor default"
+        when ModelSelection::AccountDefault then "provider default"
         else T.absurd(selection)
         end
       end
