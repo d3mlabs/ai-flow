@@ -62,7 +62,7 @@ module AiFlow
     # One quote+command pair. `quote` is the anchor text (de-quoted, nil when
     # unscoped); `instruction` is the command line's remainder plus the free
     # text it owns (a prop: parsing appends owned lines as it walks); `flags`
-    # are leading --options (e.g. /build --split); `end_line` is the 0-based
+    # are leading --options (e.g. /split --dry); `end_line` is the 0-based
     # index of the last line the segment owns — the insertion point for its
     # interleaved result.
     class Segment < T::Struct
@@ -75,8 +75,7 @@ module AiFlow
       prop :end_line, Integer
 
       # A valued flag, `--name=value` — one token, so the instruction
-      # grammar is untouched (the --split orchestrator's child commands
-      # carry their bases and requester this way, ai-flow#115).
+      # grammar is untouched.
       #
       # @param name [String] the flag name without dashes
       # @return [String, nil] the value, nil when the flag is absent
@@ -85,6 +84,45 @@ module AiFlow
         prefix = "--#{name}="
         flag = flags.find { |candidate| candidate.start_with?(prefix) }
         flag&.delete_prefix(prefix)
+      end
+
+      # A valued flag in either spelling: `--name=value`, or `--name
+      # value` — the flag run stops at the first token without dashes, so
+      # a spaced value is the instruction's first word (`/build --model
+      # claude-4` names a model, not an instruction).
+      #
+      # @param name [String] the flag name without dashes
+      # @return [String, nil] the value, nil when the flag is absent or
+      #   spaced with nothing after it
+      sig { params(name: String).returns(T.nilable(String)) }
+      def value_of(name)
+        valued = option(name)
+        return valued unless valued.nil? || valued.empty?
+        return nil unless spaced_value?(name)
+
+        first = instruction.split(" ", 2).first.to_s
+        first.empty? ? nil : first
+      end
+
+      # The instruction less the word a spaced `--name value` took.
+      #
+      # @param name [String] the flag name without dashes
+      # @return [String]
+      sig { params(name: String).returns(String) }
+      def instruction_after(name)
+        return instruction unless spaced_value?(name)
+
+        instruction.split(" ", 2).drop(1).join.strip
+      end
+
+      private
+
+      # @param name [String]
+      # @return [Boolean] whether the flag is spelled bare (`--name`), its
+      #   value — if any — the instruction's first word
+      sig { params(name: String).returns(T::Boolean) }
+      def spaced_value?(name)
+        flags.include?("--#{name}") && option(name).nil?
       end
     end
 

@@ -127,6 +127,7 @@ module AiFlow
       # @param workdir [String] the job's repo checkout
       # @param provisioner [AiFlow::WorkspaceProvisioner] equips the job
       #   checkout before an edit pass
+      # @param checks [AiFlow::PlanChecks] the checks an edit ends on
       sig do
         params(
           context: Context,
@@ -136,9 +137,10 @@ module AiFlow
           result_writer: ResultWriter,
           workdir: String,
           provisioner: WorkspaceProvisioner,
+          checks: PlanChecks,
         ).void
       end
-      def initialize(context:, github:, agent:, rich_diff:, result_writer:, workdir:, provisioner:)
+      def initialize(context:, github:, agent:, rich_diff:, result_writer:, workdir:, provisioner:, checks:)
         @context = context
         @github = github
         @agent = agent
@@ -146,6 +148,7 @@ module AiFlow
         @result_writer = result_writer
         @workdir = workdir
         @provisioner = provisioner
+        @checks = checks
         @provenance = T.let(Provenance.new(github: github, owner_repo: context.owner_repo), Provenance)
       end
 
@@ -165,7 +168,7 @@ module AiFlow
         appendix =
           if new_body
             patch_body(snapshot, new_body)
-            plan_diff_appendix(snapshot, new_body)
+            [plan_diff_appendix(snapshot, new_body), checks_appendix].compact.join("\n\n")
           end
 
         deliver(segments, results, appendix: appendix)
@@ -226,6 +229,19 @@ module AiFlow
         title = @context.pull_request? ? "**Description updated**" : "**Plan updated**"
         header = [title, diff.backlink].compact.join(" — ")
         "#{header}\n\n#{diff.collapsed}"
+      end
+
+      # An edit to an issue body may have changed a plan's contract: the
+      # batch ends on `dev plan graph <ref> --check`, rendered here and in
+      # the job summary. A PR description is no plan and gets no check.
+      #
+      # @return [String, nil] the checks section, nil when there is nothing to say
+      sig { returns(T.nilable(String)) }
+      def checks_appendix
+        return nil if @context.pull_request?
+
+        section = @checks.report("#{@context.owner_repo}##{@context.number}")
+        section.empty? ? nil : section
       end
 
       # Phase 1, the resolution ladder: each quote resolves to a document

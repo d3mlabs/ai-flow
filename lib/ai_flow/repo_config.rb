@@ -10,6 +10,11 @@ module AiFlow
   # caller workflow). Optional: a missing file is an empty config. Invalid
   # YAML fails loudly so a configuration error surfaces as the usual failure
   # panel instead of silently falling back to defaults.
+  #
+  # What it carries: the model policy (`models.<command>`, `models.default`
+  # — passed to `dev agent run --model`), the knowledge repo `/learn
+  # --promote` targets, and the App slug. Agent runtime policy (provider,
+  # MCP allowlist) is the checkout's `dev.yml`, read by dev.
   class RepoConfig
     extend T::Sig
 
@@ -111,10 +116,11 @@ module AiFlow
       value.is_a?(String) && !value.strip.empty? ? value.strip : nil
     end
 
-    # Whether /build runs an opportunistic learning-capture pass after a
-    # successful build (the proposal PR + human merge is the gate; the agent
-    # drafts nothing when nothing generalizes). On by default — the loop is
-    # the point — with an explicit off switch for repos that want quiet.
+    # Whether /build on a PR runs an opportunistic learning-capture pass
+    # after its iteration (the proposal PR + human merge is the gate; the
+    # agent drafts nothing when nothing generalizes). On by default — the
+    # loop is the point — with an explicit off switch for repos that want
+    # quiet.
     #
     # @return [Boolean]
     sig { returns(T::Boolean) }
@@ -122,96 +128,48 @@ module AiFlow
       learn["on_build"] != false
     end
 
-    # Whether the repo declares MCP policy at all. Gates the launch-time
-    # converge pass: approval already defaults closed (an unapproved
-    # server is "not loaded"), so repos without a section skip the
-    # enumeration entirely — no new latency or failure surface for them.
-    # A repo retiring MCP keeps `mcp: {allow: []}` to actively revoke
-    # previously approved servers (approval state persists per user +
-    # project slug).
-    #
-    # @return [Boolean]
-    sig { returns(T::Boolean) }
-    def mcp_configured?
-      @config.key?("mcp")
-    end
+    # Keys this file no longer reads, each with where its setting lives
+    # now. Every agent launch and every issue build runs through dev since
+    # plans#104: the MCP allowlist is the checkout's `dev.yml` (`agent: mcp:
+    # allow:`, plans#120); the session hooks and the workspace mode were
+    # the issue build's and went with it to `dev plan build`. Honoured for
+    # one release as a notice on the run, so an adopter sees the move;
+    # read nowhere.
+    RETIRED_KEYS = T.let(
+      {
+        ["mcp", "allow"] => "the MCP allowlist is `agent: mcp: allow:` in the repo's dev.yml, read by dev",
+        ["mcp", "session"] => "session hooks went with the issue build to `dev plan build`; ai-flow runs none",
+        ["workspace"] => "the workspace mode went with the issue build to `dev plan build`",
+      }.freeze,
+      T::Hash[T::Array[String], String],
+    )
 
-    # The MCP servers an agent pass may use in this repo's checkouts
-    # (issue #11): names matching the repo's own MCP config
-    # (.cursor/mcp.json). Deny-all by default — absent section, absent
-    # key, or a non-array value all coerce to [] (an agent lane must never
-    # gain a tool surface because of a typo). Same lenient element
-    # coercion as models: only non-blank strings survive.
+    # One notice per retired key the file still sets, naming where the
+    # setting lives now.
     #
-    # @return [Array<String>] server names, [] = deny all
+    # @return [Array<String>]
     sig { returns(T::Array[String]) }
-    def mcp_allowlist
-      allow = mcp["allow"]
-      return [] unless allow.is_a?(Array)
+    def retired_notices
+      RETIRED_KEYS.filter_map do |path, destination|
+        next unless set?(path)
 
-      allow.filter_map { |value| value.strip if value.is_a?(String) && !value.strip.empty? }
-    end
-
-    # The repo-owned session-start hook (mcp.session.start): an opaque
-    # command the dispatcher runs in the primary checkout before the agent
-    # launches (e.g. cb3d boots the editor that serves its MCP port).
-    # ai-flow never learns what the command does.
-    #
-    # @return [String, nil] nil when unset
-    sig { returns(T.nilable(String)) }
-    def mcp_session_start
-      presence(mcp_session["start"])
-    end
-
-    # The repo-owned session-stop hook (mcp.session.stop), run in an
-    # ensure after the agent pass — it must be safe when start
-    # half-succeeded (idempotent teardown is the adopter's contract).
-    #
-    # @return [String, nil] nil when unset
-    sig { returns(T.nilable(String)) }
-    def mcp_session_stop
-      presence(mcp_session["stop"])
-    end
-
-    # Whether /build reuses one durable named workspace for this repo
-    # instead of a disposable tmpdir, keeping gitignored build state warm
-    # across runs (the warm-machine philosophy applied to agent lanes).
-    # Default off: disposable tmpdirs stay the posture for code-only repos
-    # — only explicit `workspace: persistent` opts in.
-    #
-    # @return [Boolean]
-    sig { returns(T::Boolean) }
-    def persistent_workspace?
-      @config["workspace"].to_s.strip == "persistent"
+        "#{PATH} sets `#{path.join(".")}`, which ai-flow no longer reads — #{destination}"
+      end
     end
 
     private
 
-    # A string value coerced at this boundary: blank or non-string is nil.
-    #
-    # @param value [Object]
-    # @return [String, nil]
-    sig { params(value: T.untyped).returns(T.nilable(String)) }
-    def presence(value)
-      value.is_a?(String) && !value.strip.empty? ? value.strip : nil
-    end
+    # @param path [Array<String>] a key path into the mapping
+    # @return [Boolean] whether the file sets a value there
+    sig { params(path: T::Array[String]).returns(T::Boolean) }
+    def set?(path)
+      node = T.let(@config, T.untyped)
+      path.each do |key|
+        return false unless node.is_a?(Hash) && node.key?(key)
 
-    # The optional `mcp:` section (or empty when absent/non-mapping).
-    #
-    # @return [Hash]
-    sig { returns(T::Hash[T.untyped, T.untyped]) }
-    def mcp
-      section = @config["mcp"]
-      section.is_a?(Hash) ? section : {}
-    end
-
-    # The optional `mcp.session:` sub-mapping (or empty).
-    #
-    # @return [Hash]
-    sig { returns(T::Hash[T.untyped, T.untyped]) }
-    def mcp_session
-      section = mcp["session"]
-      section.is_a?(Hash) ? section : {}
+        node = node[key]
+      end
+      true
     end
 
     # The raw models: mapping (or empty when absent/non-mapping).
@@ -223,7 +181,7 @@ module AiFlow
       section.is_a?(Hash) ? section : {}
     end
 
-    # The optional `learn:` section (the build-capture switch). A
+    # The optional `learn:` section (the PR build's capture switch). A
     # non-mapping value (or absence) means all defaults.
     #
     # @return [Hash]

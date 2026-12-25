@@ -9,30 +9,36 @@ in [architecture.md](architecture.md).
 
 An issue is the canonical plan. The local plan file
 (`.cursor/plans/*.plan.md`) is a transient working copy synced by
-`dev plan` ([d3mlabs/dev](https://github.com/d3mlabs/dev)); sub-issues are
-the plan's decomposition; PRs are the plan's output. The slash commands are
-the remote controls that move a plan between those states without leaving
-GitHub.
+`dev plan` ([d3mlabs/dev](https://github.com/d3mlabs/dev)); the plan's
+nodes — its sub-issues, and the sub-plans among them — are its
+decomposition; PRs are the plan's output. dev owns every transition of a
+plan: `dev plan split` decomposes it, `dev plan graph` derives what each
+node's state is and checks the plan's contracts, `dev plan build`
+dispatches the nodes and drives them to a tally. The slash commands are
+the remote controls over those verbs: `/split` is `dev plan split`,
+`/build` on an issue is `dev plan build`, and `/ask`, `/edit` and
+`/build` on a PR run an agent pass through `dev agent run` — all without
+leaving GitHub.
 
 ```mermaid
 stateDiagram-v2
     direction LR
     authoring: Authoring in Cursor
     canonical: Canonical plan issue
-    staged: Staged Subtasks spec
-    decomposed: Sub-issues (applied)
-    building: PRs in flight
+    staged: Staged split
+    held: Nodes, held
+    building: Nodes building, PRs in flight
     closed: Plan closed
 
     authoring --> canonical: dev plan new / link
-    canonical --> canonical: /ask, /edit (refine the body)
+    canonical --> canonical: /ask, /edit (refine the body; checks run)
     canonical --> staged: /split --dry
-    staged --> staged: human edits the yaml spec
-    staged --> decomposed: /split --apply
-    canonical --> decomposed: /split (bare, one shot)
-    canonical --> building: /build (simple plan, one PR)
-    decomposed --> building: /build --split (waves) or per-sub-issue /build
-    building --> building: /build on the PR (iterate, sweep feedback)
+    staged --> staged: human edits the stage
+    staged --> held: /split (applies the stage)
+    canonical --> held: /split (bare, one shot)
+    held --> building: /build on the plan (lifts held, dispatches the subtree)
+    building --> held: dev plan hold
+    building --> building: /build on a PR (iterate, sweep feedback)
     building --> closed: PRs merge, Closes owner/repo#n
 ```
 
@@ -49,67 +55,61 @@ stateDiagram-v2
    the plan's work lands outside its own repo.
 3. **Refine remotely.** `/ask` and `/edit` on the issue (or from anyone
    reviewing it) evolve the body; `dev plan pull` brings it back to Cursor
-   whenever local editing is more comfortable.
-4. **Split, in two phases.** `/split --dry` stages the proposal as an
-   editable `## Subtasks` yaml section in the plan body — title-only
-   entries (the plan is the spec; sub-issues are thin tracking shards of
-   it) with routing per-subtask (`repo:`), dependency indices, `existing:`
-   adoptions, and Ruby-suggested `# possible match:` comments. The
-   proposal is read from the implementation table and the Tech design's
-   Rollout section: an act the Rollout names that no row carries is staged
-   too (`manual: true` for a human's), or listed on the panel as *named in
-   Rollout, not staged*. The human
-   reviews and edits the section like any other body content (it
-   round-trips through `dev plan pull/push`). `/split --apply` executes
-   exactly what the section says — no agent, no drift between what was
-   reviewed and what runs. Bare `/split` does both in one shot when staging
-   review isn't needed. At apply, canonicity transfers to the sub-issues
-   (created with thin `Part of owner/repo#n.` bodies — add bespoke context
-   directly on a sub-issue, it survives later reconciliations), each
-   `depends_on` becomes a native *blocked by* edge, each `manual:` entry is
-   assigned to the plan's champion, and the section is deleted. The
-   sub-issues panel is the record from here on; `dev plan pull` renders it
-   into the local file as a read-only section.
-5. **Build.** Either `/build` on the plan for one whole-plan PR (the
-   simple-plan path stays first-class — splitting is a scoping choice for
-   blast radius and reviewability, never an obligation), `/build` on
-   individual sub-issues (the prompt reconstructs the subtask's scope: the
-   parent plan body rides along and sibling titles are fenced out of
-   scope), or `/build --split` on the parent to orchestrate all of them in
-   dependency waves with a live checklist. Nodes the orchestrator does not
-   drive (intended-repo fallbacks, human-held steps) are listed with their
-   reason and their dependents reported blocked.
-6. **Iterate.** On each PR, review feedback accumulates as threads and
+   whenever local editing is more comfortable. Every `/edit` on an issue
+   ends by running `dev plan graph <ref> --check` and renders its
+   findings on the result comment and the job summary, so a body edit
+   that breaks one of the plan's contracts is seen where it was made.
+4. **Split.** `/split --dry` runs `dev plan split <ref> --dry`: the agent
+   proposes the decomposition from the plan's body and dev stages the
+   drafts under the checkout's `.cursor/plans/split/` for review. Bare
+   `/split` applies a stage it finds, or proposes and applies in one run:
+   the nodes are created as sub-issues with their `blocked_by` edges, a
+   human's step is labelled `manual` and assigned to the champion, and
+   the checks run on the result. What a node's body carries, how the
+   stage is edited and what each label means are dev's contract.
+5. **Hold, until the first build.** A plan is `held` from its creation:
+   its nodes exist, nothing dispatches. `/build` on the plan is what lifts
+   the hold — it is `dev plan build <n>`, which lifts the `held` label as
+   it starts — and `dev plan hold <n>` pauses it again. A held node or
+   sub-plan renders ⏸️ on the panel, and a node blocked by one ⛔ with
+   `held by owner/repo#n`.
+6. **Build.** `/build` on the plan builds its **subtree** — every node
+   under it, sub-plans included — and nothing above it: dev derives the
+   graph, dispatches what is ready as one job per node on the node's own
+   repo's runners, stacks each dependent's PR on its dependencies' heads,
+   and stays until the subtree is done. A blocker outside the plan is
+   waited on, not built, and the panel names the plan it belongs to; the
+   upstream closure is `dev plan build <ref> --reach` from a laptop. The
+   panel on the command comment is edited in place from dev's stream and
+   pings nobody; when dev's tally arrives, one comment under it tells the
+   requester how the build ended. `/build` on a single node renders a
+   one-row panel and returns once the node is dispatched. A plan's
+   checks gate its build: a failure of `dev plan graph --check` refuses
+   it, quoted.
+7. **Iterate.** On each PR, review feedback accumulates as threads and
    comments; `/build` on the PR sweeps and addresses it, replying in each
    thread with its disposition and the commit link. Humans resolve threads
    and merge.
-7. **Close.** Merged PRs carry `Closes owner/repo#n`, so sub-issues and
+8. **Close.** Merged PRs carry `Closes owner/repo#n`, so nodes and
    eventually the plan close from the merge record.
 
 ## Body conventions
 
-Everything ai-flow reads from or writes into issue bodies, in one place:
+Everything ai-flow reads from or writes into issue and PR bodies, in one
+place. The body is the spec: a node's job reads the issue's body and
+nothing posted under it, so issue comments are not context and a
+correction is a body edit, never a comment.
 
 | Convention | Where | Written by | Read by |
 |---|---|---|---|
-| `Target repos: owner/a, owner/b` | plan body | human (or `dev plan new --org` scaffold) | `/split` (narrows the repo menu), `/build` on an issue (every entry gets a checkout and, when changed, a PR; the first is the primary — working directory, learning capture, the `Closes` PR) |
-| `Champion: login` (under `## Team`) | plan body | human (plan template) | `/split --apply` (the assignee of a `manual:` entry) |
-| `## Subtasks` + fenced yaml spec | plan body | `/split --dry` | human (edit freely), `/split --apply` (executes it, then deletes the section), `/build` (refuses while staged) |
-| `existing: owner/repo#n` | spec entry | agent or human | `/split --apply` (adopt parentless / reference parented, never create) |
-| `# possible match: owner/repo#n "title"` | spec entry | `/split --dry` (deterministic title search) | human — promote into `existing:` or delete |
-| `manual: true` | spec entry | agent or human | `/split --apply` (assigns the champion) |
-| `Part of owner/repo#n.` | sub-issue body | `/split` at apply (thin templated body) | humans — decoration only; `/build` locates the parent via the native sub-issue relationship, not prose |
-| `Intended repo: owner/repo` | sub-issue body | `/split` fallback (App not installed on the target) | `/build --split` (skips the node), humans (install the App there, re-run `/split`) |
+| `Target repos: owner/a, owner/b` | plan body | human (or `dev plan new --org` scaffold) | `dev plan split` and `dev plan build` (where a node's work lands) |
+| `Champion: login` (under `## Team`) | plan body | human (plan template) | `dev plan split` (the assignee of a `manual` node) |
 | `<!-- ai-flow:build #n base:<sha> -->` | PR body | `/build` (the sha on a stacked build: the dependency head the branch was cut from; rewritten with the base head after each `/build` rebase) | Projects automation, humans; `/build` on the PR (the sha is its rebases' fork point) |
 
-After apply, the decomposition is not in any body. It is three GitHub
-facts, read at run time and rendered where needed:
-
-| Fact | Written by | Read by |
-|---|---|---|
-| Sub-issue relationship | `/split --apply` (create, adopt) | `/build` (the parent is the spec), `/build --split` (the set to drive), `dev plan pull` (the render) |
-| *Blocked by* edge | `/split --apply` (one per `depends_on`), `/build --split` (the integration issue's) | `/build --split` (wave ordering; an open out-of-set blocker holds its dependents), `dev plan pull` |
-| Assignee | `/split --apply` (the champion, for `manual:`), humans | `/build --split` (a held sub-issue is a human's step), the sub-issues panel, `dev plan pull` |
+The decomposition is not in any body. It is GitHub facts dev writes at
+split and reads at build — the sub-issue relationship, the *blocked by*
+edge, the `held` and `manual` labels, the assignee — derived into a graph
+by `dev plan graph` and rendered by the panel and by `dev plan pull`.
 
 ## Where commands run — adoption vs. routing
 

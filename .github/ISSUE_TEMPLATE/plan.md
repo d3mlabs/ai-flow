@@ -153,8 +153,8 @@ are written:
 2. **A human step is a step.** A release gate, an "every adopter done"
    check, a secret, a repository setting, an App install: each is its own
    subtask, never a sentence inside another one. `/split` then proposes it
-   `manual: true`, and `/build --split` holds its dependents until a human
-   closes it ([ai-flow `manual:`](https://github.com/d3mlabs/ai-flow/blob/HEAD/docs/commands.md)).
+   `manual`, and `/build` holds its dependents until a human closes it
+   ([ai-flow `/build`](https://github.com/d3mlabs/ai-flow/blob/HEAD/docs/commands.md)).
 3. **The usual shape** for a change to an artifact every checkout carries
    (the lock, `dev.yml`, a host-layer file):
    1. the feature — reads the old shape, writes the new; the old spelling

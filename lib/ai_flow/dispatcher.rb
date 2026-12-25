@@ -17,6 +17,8 @@ module AiFlow
     # @param executor [AiFlow::Executor]
     # @param host_posture [AiFlow::HostPosture] the host's posture as the
     #   job found it; drift lands in the command's reply (ai-flow#140)
+    # @param summary_path [String, nil] the job summary file
+    #   (GITHUB_STEP_SUMMARY); nil outside a job
     sig do
       params(
         context: Context,
@@ -26,17 +28,19 @@ module AiFlow
         github: GitHub,
         agent: Agent,
         host_posture: HostPosture,
+        summary_path: T.nilable(String),
       ).void
     end
     def initialize(context:, workdir:, prefix: "", executor: Executor.new,
                    github: GitHub.new(executor: executor), agent: Agent.new(executor: executor),
-                   host_posture: HostPosture.from_env({}))
+                   host_posture: HostPosture.from_env({}), summary_path: nil)
       @context = context
       @workdir = workdir
       @prefix = prefix
       @executor = executor
       @github = github
       @agent = agent
+      @summary_path = summary_path
       # One read per job, shared by the passes that inject it and the panel
       # that reports a failed read (dev#860).
       @org_invariants = T.let(OrgInvariants.new(executor: executor), OrgInvariants)
@@ -74,8 +78,9 @@ module AiFlow
       # itself must still go red so a failed command is visible from Actions.
       warn "ai-flow: one or more segments failed — see the command comment."
       false
-    rescue CommentParser::ParseError, GitHub::Error, Agent::Error, SubtasksSection::Error, RepoConfig::Error,
-           WorkspaceProvisioner::ProvisionError, Commands::Build::Error, Commands::BuildSplit::Error => e
+    rescue CommentParser::ParseError, GitHub::Error, Agent::Error, RepoConfig::Error,
+           WorkspaceProvisioner::ProvisionError, PlanGraphReader::ReadError,
+           Commands::PlanBuild::Error, Commands::Split::Error => e
       report_failure(segments, e)
       false
     end
@@ -144,10 +149,14 @@ module AiFlow
     # @param segments [Array<CommentParser::Segment>]
     # @return [Hash{AiFlow::Command => Array<AiFlow::ModelSelection>}] the
     #   effective command => its selection (same shape as Agent#models_used,
-    #   which will hold exactly this entry after the pass)
+    #   which will hold exactly this entry after the pass); empty for a
+    #   command that runs no agent of its own (`/build` on an issue and
+    #   `/split` are dev's — its node passes resolve their own models)
     sig { params(segments: T::Array[CommentParser::Segment]).returns(T::Hash[Command, T::Array[ModelSelection]]) }
     def predicted_models(segments)
       command = effective_command(segments)
+      return {} if command == Command::Split.new || (command == Command::Build.new && !@context.pull_request?)
+
       { command => [@agent.model_for(command, @workdir)] }
     end
 
@@ -185,15 +194,9 @@ module AiFlow
       when Command::Learn
         learn.run(segment)
       when Command::Build
-        if segment.flags.include?("--split")
-          if @context.pull_request?
-            raise CommentParser::ParseError, "/build --split runs on plan issues, not pull requests."
-          end
-
-          build_split.run(segment)
-        else
-          build.run(segment)
-        end
+        # A PR is iterated here; an issue — a plan or a node — is built by
+        # dev, and PlanBuild is the surface over its stream.
+        @context.pull_request? ? build.run(segment) : plan_build.run(segment)
       else
         T.absurd(command)
       end
@@ -206,7 +209,7 @@ module AiFlow
       Commands::Batch.new(
         context: @context, github: @github, agent: @agent,
         rich_diff: RichDiff.new(executor: @executor),
-        result_writer: @result_writer, workdir: @workdir, provisioner: @provisioner,
+        result_writer: @result_writer, workdir: @workdir, provisioner: @provisioner, checks: plan_checks,
       )
     end
 
@@ -214,8 +217,25 @@ module AiFlow
     sig { returns(Commands::Split) }
     def split
       Commands::Split.new(
-        context: @context, github: @github, agent: @agent,
-        result_writer: @result_writer, workdir: @workdir,
+        context: @context, result_writer: @result_writer, executor: @executor, workdir: @workdir, checks: plan_checks,
+      )
+    end
+
+    # @return [Commands::PlanBuild]
+    sig { returns(Commands::PlanBuild) }
+    def plan_build
+      Commands::PlanBuild.new(
+        context: @context, github: @github, result_writer: @result_writer, executor: @executor,
+        workdir: @workdir, summary_path: @summary_path,
+      )
+    end
+
+    # @return [AiFlow::PlanChecks] the `graph --check` rendering `/edit`
+    #   and `/split` end on
+    sig { returns(PlanChecks) }
+    def plan_checks
+      PlanChecks.new(
+        reader: PlanGraphReader.new(executor: @executor, workdir: @workdir), summary_path: @summary_path,
       )
     end
 
@@ -227,12 +247,6 @@ module AiFlow
         result_writer: @result_writer, workdir: @workdir, prefix: @prefix, provisioner: @provisioner,
         org_invariants: @org_invariants,
       )
-    end
-
-    # @return [Commands::BuildSplit]
-    sig { returns(Commands::BuildSplit) }
-    def build_split
-      Commands::BuildSplit.new(context: @context, github: @github, result_writer: @result_writer)
     end
 
     # @return [Commands::Learn]
@@ -300,10 +314,6 @@ module AiFlow
       message = "⚠️ **ai-flow failed:** #{error.message}"
       first_segment = segments&.first
       if first_segment
-        # A failed /build still reports: the --split orchestrator reads the
-        # trailer off its children's comments (ai-flow#115), and a crash
-        # with no trailer would read as a run still going.
-        message = "#{message}\n\n#{Commands::Build::Outcome::Trailer.failed}" if first_segment.command.is_a?(Command::Build)
         @result_writer.write(@context, [[first_segment, message]])
       else
         footer = @result_writer.footer(@context.run_url)

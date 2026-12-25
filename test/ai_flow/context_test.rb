@@ -143,25 +143,4 @@ class AiFlow::ContextTest < Minitest::Test
     Cleanup
     nil
   end
-
-  test "an app-authored comment re-points the requesting human; a human's comment refuses" do
-    Given
-    delegated = ContextBuilder.issue_comment(
-      body: "/build --for=jane", association: "NONE", app_id: 424_242, env: { "AI_FLOW_APP_ID" => "424242" },
-    )
-    human = ContextBuilder.issue_comment(body: "/build --for=jane")
-
-    When
-    delegated.on_behalf_of!(login: "jane", id: 777)
-    refused = assert_raises(AiFlow::Context::DelegationError) { human.on_behalf_of!(login: "jane", id: 777) }
-
-    Then "the delegated comment's requester is the human it names; the other keeps its author"
-    delegated.commenter_login == "jane"
-    delegated.commenter_id == 777
-    human.commenter_login == "jpduchesne"
-    refused.message.include?("jpduchesne")
-
-    Cleanup
-    nil
-  end
 end

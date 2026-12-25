@@ -3,10 +3,10 @@
 
 module AiFlow
   # The outcome of model resolution as a sealed value-object hierarchy: a
-  # named handle, or the CLI's account default when no policy resolved.
-  # Resolvers (Agent#model_for) coerce to this before returning — the
-  # nil-means-default convention and its "cursor default" sentinel string
-  # died here. Display words are context-dependent, so each boundary owns
+  # named handle, or the provider's default when no policy resolved (dev
+  # resolves the pass's model then). Resolvers (Agent#model_for) coerce to
+  # this before returning — a nil-means-default convention and a sentinel
+  # string died here. Display words are context-dependent, so each boundary owns
   # its rendering (Agent's log label, ResultWriter's footer note); the
   # type carries no strings beyond the handle itself.
   #
@@ -17,7 +17,7 @@ module AiFlow
     include ValueEquality
     sealed!
 
-    # An explicit handle from repo config or the AI_FLOW_MODEL override.
+    # An explicit handle from repo config or the DEV_AGENT_MODEL override.
     # Unverified by design: ai-flow relays what the adopter wrote and the
     # CLI stays the authority that rejects unknown handles.
     class Named

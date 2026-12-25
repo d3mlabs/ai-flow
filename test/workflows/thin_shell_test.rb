@@ -14,7 +14,10 @@ transform!(RSpock::AST::Transformation)
 # `dev runner status --check` → `ai-flow dispatch` / `ai-flow gate`. No
 # second checkout and no per-job install: the dispatcher a job runs is the
 # one the adopter installed, and this YAML is what the adopter's
-# `@v<major>` resolves to.
+# `@v<major>` resolves to. The one route apart is `/build` on an issue
+# (the `build` job): nothing of the adopter is checked out or converged —
+# dev and ai-flow come from their releases, ai-flow pinned to this shell's
+# series — and the job serialises under the plan stub's own group.
 class ThinShellTest < Minitest::Test
   WORKFLOWS_DIR = File.join(AI_FLOW_ROOT, ".github", "workflows")
   SERIES = AiFlow::Series.of_tree(AI_FLOW_ROOT)
@@ -44,13 +47,86 @@ class ThinShellTest < Minitest::Test
     end
   end
 
-  test "no shipped workflow checks ai-flow out or installs it per job" do
+  test "no shipped workflow checks ai-flow out or installs it into the adopter's job" do
     Given "every workflow under .github"
     texts = Dir.glob(File.join(WORKFLOWS_DIR, "*.yml")).to_h { |path| [File.basename(path), File.read(path)] }
 
     Expect "the acceptance grep: rg '\\.ai-flow|dev deps install' .github returns nothing"
     !texts.empty?
     texts.select { |_name, text| text.match?(/\.ai-flow\b|dev deps install/) }.keys == []
+  end
+
+  test "ai-commands.yml's build job checks nothing out: dev from its action, ai-flow from its release at this shell's series, then `ai-flow dispatch` from the scratch project" do
+    Given "the build job"
+    job = YAML.safe_load(File.read(File.join(WORKFLOWS_DIR, "ai-commands.yml"))).fetch("jobs").fetch("build")
+    job_steps = job.fetch("steps")
+    uses = job_steps.map { |step| step["uses"].to_s }
+    install = job_steps.find { |step| step["id"] == "install" }
+    dispatch = job_steps.find { |step| step["name"] == "Dispatch" }
+
+    Expect "no checkout, dev/up once; the scratch manifest pins `^SHELL_SERIES`; dispatch runs where it was installed"
+    uses.none? { |value| value.start_with?("actions/checkout@") }
+    uses.count("d3mlabs/dev/up@main") == 1
+    job.fetch("env").fetch("SHELL_SERIES") == SERIES.major.to_s
+    install.fetch("run").include?(%q(gh "ai-flow", "^%s", github: "d3mlabs/ai-flow"))
+    install.fetch("run").include?("dev deps update\n")
+    install.fetch("run").include?("dev up\n")
+    job_steps.none? { |step| SERIES_CHECK_STEPS.include?(step["name"]) }
+    job_steps.none? { |step| step["run"] == "dev runner status --check" }
+    dispatch.fetch("run") == "shadowenv exec -- ai-flow dispatch"
+    dispatch.fetch("working-directory") == "${{ steps.install.outputs.workdir }}"
+    dispatch.fetch("env").fetch("AI_FLOW_WORKDIR") == "${{ steps.install.outputs.workdir }}"
+    dispatch.fetch("env").fetch("DEV_PLAN_REQUESTER") == "${{ github.event.comment.user.login }}"
+  end
+
+  test "ai-commands.yml's build job runs only on the plan route, on the orchestrator pool, under the plan stub's group, for six hours" do
+    Given "the build job"
+    job = YAML.safe_load(File.read(File.join(WORKFLOWS_DIR, "ai-commands.yml"))).fetch("jobs").fetch("build")
+
+    Expect
+    job.fetch("if").include?("needs.authorize.outputs.route == 'plan'")
+    job.fetch("runs-on").include?("ai-orchestrator")
+    job.fetch("concurrency") == { "group" => "plan-${{ github.repository }}#${{ github.event.issue.number }}", "cancel-in-progress" => false }
+    job.fetch("timeout-minutes") == 360
+  end
+
+  test "the build job's install script writes the scratch manifest, resolves it with dev, and reports its directory" do
+    Given "the install step, run with a stand-in dev that logs its verbs"
+    step = step_named("ai-commands.yml", "build", "Install ai-flow from its release")
+
+    When "its script runs for a v1 shell"
+    result = run_install_step(step)
+
+    Then
+    result.fetch(:ok)
+    result.fetch(:project) == "name: ai-flow-build\n"
+    result.fetch(:manifest) == "require \"dev/deps\"\n\nDev::Deps.define do\n  gh \"ai-flow\", \"^1\", github: \"d3mlabs/ai-flow\"\nend\n"
+    result.fetch(:dev_log) == "dev deps update\ndev up\n"
+    result.fetch(:output) == "workdir=#{result.fetch(:scratch)}\n"
+
+    Cleanup
+    nil
+  end
+
+  # Run the install step's script under a tmpdir standing in for
+  # RUNNER_TEMP, with a `dev` on the PATH that only records what it was
+  # asked; returns what the script left behind.
+  def run_install_step(step)
+    Dir.mktmpdir do |dir|
+      dev_log = File.join(dir, "dev.log")
+      dev = File.join(dir, "dev")
+      File.write(dev, "#!/bin/sh\necho \"dev $*\" >> #{dev_log}\n")
+      File.chmod(0o755, dev)
+      output_path = File.join(dir, "github_output")
+      File.write(output_path, "")
+      env = { "PATH" => "#{dir}:#{ENV.fetch("PATH")}", "RUNNER_TEMP" => dir, "SHELL_SERIES" => "1", "GITHUB_OUTPUT" => output_path }
+      _out, _err, status = Open3.capture3(env, "bash", "-e", "-c", step.fetch("run"), chdir: dir)
+      scratch = File.join(dir, "ai-flow-build")
+      {
+        ok: status.success?, scratch: scratch, dev_log: File.read(dev_log), output: File.read(output_path),
+        manifest: File.read(File.join(scratch, "dependencies.rb")), project: File.read(File.join(scratch, "dev.yml"))
+      }
+    end
   end
 
   test "#{workflow}'s #{job} job runs dev/up, the series check, the posture check, then `#{entry}` — in that order, in the adopter's checkout" do

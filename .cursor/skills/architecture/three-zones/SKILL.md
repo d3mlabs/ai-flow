@@ -32,15 +32,17 @@ it is uniquely cheap or authoritative at:
    head, is wrong once the dependency rewrote itself (ai-flow#242). Never
    a file on the runner, never an env var.
 3. **Self-hosted runners — execution.** `exe/ai-flow dispatch` plus
-   `lib/ai_flow` drive the headless Cursor agent CLI. ai-flow reaches a
-   job as the released tree the adopter's lock pins (`gh
-   "d3mlabs/ai-flow", "^1"`), installed into the adopter's checkout by the
-   job's own `dev up` — nothing of ai-flow's is read from the runner's
-   environment and a host records no version of it — and the host's shape
-   — the `agent` and `orchestrator` roles, labels, groups, the agent
-   role's `confined: true` (the host names the identity, `ai-agent`),
-   `cursor-cli` — is declared in this repo's `dev.yml` and
-   `dependencies.rb`, not in dev; the roles also ship as data in every
+   `lib/ai_flow` drive dev's agent (`dev agent run`) and dev's plan
+   build (`dev plan build`). ai-flow reaches a job as the released tree
+   the adopter's lock pins (`gh "d3mlabs/ai-flow", "^1"`), installed into
+   the adopter's checkout by the job's own `dev up` — nothing of
+   ai-flow's is read from the runner's environment and a host records no
+   version of it — except on `/build` of an issue, whose thin job checks
+   nothing out and installs dev and ai-flow from their releases. The
+   host's shape — the `agent` and `orchestrator` roles, labels, groups,
+   the agent role's `confined: true` (the host names the identity,
+   `ai-agent`) — is declared in this repo's `dev.yml`, not in dev; the
+   agent CLI is dev's, named nowhere here; the roles also ship as data in every
    release (`ai-flow-roles-<version>.zip`, one file per role: labels,
    workflows, `confined`, no placement) for a fleet repo to pin at a
    version. Jobs route by per-command runner labels

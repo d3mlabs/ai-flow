@@ -25,6 +25,68 @@ class FakeInvariantsExecutor < AiFlow::Executor
   end
 end
 
+# Cans what dev prints for the verbs ai-flow shells to — `dev plan graph`
+# on capture, `dev plan build` / `dev plan split` / `dev agent run` on
+# stream — and records every spawn with its chdir and env. git calls
+# succeed silently (an `origin` is always present). Subclasses the real
+# class so sorbet-runtime's sig checks accept it at the injection seam.
+class FakeDevExecutor < AiFlow::Executor
+  Spawn = Struct.new(:argv, :chdir, :env, :isolate, keyword_init: true)
+
+  attr_reader :captures, :streams
+
+  # @param graph [String] `dev plan graph --json` stdout
+  # @param graph_ok [Boolean] its exit status (false with check failures)
+  # @param stream_lines [Array<String>] what the streamed verb prints, a line each
+  # @param stream_ok [Boolean] its exit status
+  # @param stream_err [String] its stderr
+  # @param on_stream [Proc, nil] called with the Spawn before the lines
+  #   replay — tests placing a side effect on the verb's timeline
+  def initialize(graph: "", graph_ok: true, graph_err: "", stream_lines: [], stream_ok: true, stream_err: "",
+                 &on_stream)
+    @graph = graph
+    @graph_ok = graph_ok
+    @graph_err = graph_err
+    @stream_lines = stream_lines
+    @stream_ok = stream_ok
+    @stream_err = stream_err
+    @on_stream = on_stream
+    @captures = []
+    @streams = []
+  end
+
+  def refresh_auth!; end
+
+  def agent_auth_env
+    { "GH_TOKEN" => "ghs_agent" }
+  end
+
+  def capture(*argv, stdin: nil, chdir: nil, env: {})
+    @captures << Spawn.new(argv: argv, chdir: chdir, env: env, isolate: false)
+    return [@graph, @graph_err, @graph_ok] if argv.take(3) == %w[dev plan graph]
+
+    ["", "", true]
+  end
+
+  def stream(*argv, stdin: nil, chdir: nil, env: {}, isolate: false)
+    spawn = Spawn.new(argv: argv, chdir: chdir, env: env, isolate: isolate)
+    @streams << spawn
+    @on_stream&.call(spawn)
+    @stream_lines.each { |line| yield "#{line}\n" }
+    [@stream_err, @stream_ok]
+  end
+
+  # The argv of every streamed spawn, each joined as one line.
+  def streamed_commands
+    @streams.map { |spawn| spawn.argv.join(" ") }
+  end
+
+  # The argv of every captured spawn, each joined as one line.
+  def captured_commands
+    @captures.map { |spawn| spawn.argv.join(" ") }
+  end
+end unless defined?(FakeDevExecutor)
+
 # Records every GitHub call; issues are seeded and mutated in memory.
 # Subclasses the real class so sorbet-runtime's sig checks accept it at the
 # injection seams; every method the tests reach is overridden here.
@@ -33,15 +95,10 @@ class FakeGitHub < AiFlow::GitHub
 
   def initialize
     @issues = {}
-    @sub_issues = {}
     @calls = []
     @comments = []
     @comment_edits = {}
     @comment_edit_history = []
-    @next_number = 100
-    # Declared non-nil in the real class's initializer (never called here),
-    # so the fake owns the same invariant.
-    @owner_repos = {}
   end
 
   def seed_issue(owner_repo, number, title:, body:, state: "open", author: "jpduchesne", assignees: [])
@@ -49,71 +106,6 @@ class FakeGitHub < AiFlow::GitHub
       number: number, title: title, body: body, author: author, assignees: assignees,
       html_url: "https://github.com/#{owner_repo}/issues/#{number}", state: state, repo: owner_repo,
     )
-  end
-
-  def seed_sub_issues(owner_repo, number, subs)
-    @sub_issues[[owner_repo, number]] = subs
-  end
-
-  # Native dependency edges: `blockers` are Issues (seeded or not) that
-  # block `owner_repo#number`.
-  def seed_blocked_by(owner_repo, number, blockers)
-    blocked_by_edges[[owner_repo, number]] = blockers
-  end
-
-  def blocked_by(owner_repo, number)
-    @calls << [:blocked_by, owner_repo, number]
-    blocked_by_edges.fetch([owner_repo, number], []).map(&:dup)
-  end
-
-  # The blocking issue must exist in the fake (seeded, created through it,
-  # or listed as someone's sub-issue) — the real endpoint resolves it by
-  # id the same way.
-  def add_blocked_by(owner_repo, number, blocking_repo:, blocking_number:)
-    @calls << [:add_blocked_by, owner_repo, number, "#{blocking_repo}##{blocking_number}"]
-    blocking = @issues[[blocking_repo, blocking_number]] ||
-      @sub_issues.values.flatten.find { |sub| sub.repo == blocking_repo && sub.number == blocking_number }
-    raise AiFlow::GitHub::Error, "gh api repos/#{blocking_repo}/issues/#{blocking_number} failed: HTTP 404" unless blocking
-    if (@unlinkable_blockers || []).include?("#{blocking_repo}##{blocking_number}")
-      raise AiFlow::GitHub::Error, "gh api repos/#{owner_repo}/issues/#{number}/dependencies/blocked_by failed: HTTP 422"
-    end
-
-    (blocked_by_edges[[owner_repo, number]] ||= []) << blocking
-  end
-
-  # Blockers GitHub refuses to link (another owner's issue, one the App
-  # cannot read); tests opt specific refs into that.
-  def refuse_blocked_by(ref)
-    @unlinkable_blockers ||= []
-    @unlinkable_blockers << ref
-  end
-
-  # @return [Hash{Array(String, Integer) => Array<AiFlow::GitHub::Issue>}]
-  def blocked_by_edges
-    @blocked_by_edges ||= {}
-  end
-
-  # Logins the repo refuses to assign (an App bot, a user without access);
-  # the real API answers 422 for those.
-  def refuse_assignee(login)
-    @unassignable ||= []
-    @unassignable << login
-  end
-
-  def assign_issue(owner_repo, number, assignees:)
-    @calls << [:assign_issue, owner_repo, number, assignees]
-    refused = assignees & (@unassignable || [])
-    unless refused.empty?
-      raise AiFlow::GitHub::Error,
-        "gh api repos/#{owner_repo}/issues/#{number}/assignees failed: Validation Failed (HTTP 422)"
-    end
-
-    issue = @issues.fetch([owner_repo, number])
-    issue.assignees = (issue.assignees + assignees).uniq
-    # Sub-issue listings carry their own objects; keep them in step.
-    @sub_issues.each_value do |subs|
-      subs.each { |sub| sub.assignees = issue.assignees if sub.repo == owner_repo && sub.number == number }
-    end
   end
 
   def issue(owner_repo, number)
@@ -127,19 +119,7 @@ class FakeGitHub < AiFlow::GitHub
     issue.dup
   end
 
-  def create_issue(owner_repo, title:, body:)
-    number = (@next_number += 1)
-    @calls << [:create_issue, owner_repo, title]
-    seed_issue(owner_repo, number, title: title, body: body)
-  end
-
-  def close_issue(owner_repo, number, comment: nil)
-    @calls << [:close_issue, owner_repo, number, comment]
-    @issues.fetch([owner_repo, number]).state = "closed"
-  end
-
-  # Posted comments get ids from 1001 up and are readable back through
-  # issue_comment — the --split orchestrator's child commands (ai-flow#115).
+  # Posted comments get ids from 1001 up.
   def post_issue_comment(owner_repo, number, body)
     @calls << [:post_issue_comment, owner_repo, number]
     @comments << body
@@ -165,36 +145,6 @@ class FakeGitHub < AiFlow::GitHub
   #   issue number, body as posted
   def posted_comments
     @posted_comments ||= {}
-  end
-
-  # Plays the children: the block gets (repo, number, posted body, how
-  # many times this comment has been read) and returns the Trailer the
-  # child's panel carries by now, or nil while it is still running.
-  def script_children(&block)
-    @child_script = block
-  end
-
-  def issue_comment(owner_repo, comment_id)
-    @calls << [:issue_comment, owner_repo, comment_id]
-    repo, number, body = posted_comments.fetch(comment_id)
-    @comment_reads ||= Hash.new(0)
-    reads = (@comment_reads[comment_id] += 1)
-    trailer = @child_script&.call(repo, number, body, reads)
-    # Once read, the child's dispatcher has written in place: the ⏳
-    # running line (announce) while it runs, the ✅ panel with the run
-    # footer once it reports.
-    footer = "⚙️ [workflow run](#{child_run_url(repo, number)})"
-    panel = trailer ? "> ✅ **/build**\n>\n> #{trailer}\n>\n> #{footer}" : "> #{AiFlow::ResultWriter.running_line(child_run_url(repo, number))}"
-    AiFlow::GitHub::Comment.new(
-      id: comment_id, author: "ai-flow", body: "#{body}\n\n#{panel}",
-      html_url: "https://github.com/#{repo}/issues/#{number}#issuecomment-#{comment_id}",
-      created_at: Time.now,
-    )
-  end
-
-  # The Actions run a child's dispatcher reports in its panel footer.
-  def child_run_url(repo, number)
-    "https://github.com/#{repo}/actions/runs/#{9000 + number}"
   end
 
   def seed_issue_comment(owner_repo, number, id:, body:, login: "jpduchesne")
@@ -226,28 +176,6 @@ class FakeGitHub < AiFlow::GitHub
   def reply_to_review_comment(owner_repo, pull_number, comment_id, body)
     @calls << [:reply_to_review_comment, owner_repo, pull_number, comment_id]
     @comments << body
-  end
-
-  def seed_owner_repos(owner, names)
-    @owner_repos[owner] = names
-  end
-
-  def owner_repos(owner)
-    @calls << [:owner_repos, owner]
-    @owner_repos[owner] || []
-  end
-
-  def seed_app_installed_repos(names)
-    @app_installed = names
-  end
-
-  def app_installed_repos
-    @app_installed || []
-  end
-
-  def open_issues(owner_repo, limit: 50)
-    @calls << [:open_issues, owner_repo]
-    @issues.values.select { |issue| issue.repo == owner_repo && issue.open? }.first(limit)
   end
 
   def seed_permission(login, permission)
@@ -292,46 +220,6 @@ class FakeGitHub < AiFlow::GitHub
 
   def react_to_comment(owner_repo, comment_id, reaction, review_comment: false)
     @calls << [:react_to_comment, comment_id, reaction]
-  end
-
-  def sub_issues(owner_repo, number)
-    (@sub_issues[[owner_repo, number]] || []).map(&:dup)
-  end
-
-  def seed_parent(owner_repo, number, parent)
-    @parents ||= {}
-    @parents[[owner_repo, number]] = parent
-  end
-
-  # The child's parent is unreadable when the App is not installed on the
-  # child's repo; tests opt specific issues into that.
-  def fail_parent_issue_for(owner_repo, number)
-    @unreadable_parents ||= []
-    @unreadable_parents << [owner_repo, number]
-  end
-
-  def parent_issue(owner_repo, number)
-    @calls << [:parent_issue, owner_repo, number]
-    if (@unreadable_parents || []).include?([owner_repo, number])
-      raise AiFlow::GitHub::Error, "Resource not accessible by integration"
-    end
-
-    (@parents || {})[[owner_repo, number]]&.dup
-  end
-
-  # Adoption of an issue already owned by another parent fails on the real
-  # API (one parent per issue); tests opt specific rest ids into that.
-  def fail_add_sub_issue_for(sub_issue_id)
-    @unadoptable ||= []
-    @unadoptable << sub_issue_id
-  end
-
-  def add_sub_issue(owner_repo, parent_number, sub_issue_id)
-    if (@unadoptable || []).include?(sub_issue_id)
-      raise AiFlow::GitHub::Error, "issue already has a parent"
-    end
-
-    @calls << [:add_sub_issue, owner_repo, parent_number, sub_issue_id]
   end
 
   def create_pull_request(owner_repo, title:, body:, head:, base:, draft: false)
@@ -397,22 +285,8 @@ class FakeGitHub < AiFlow::GitHub
     end
   end
 
-  def seed_user(login, id)
-    @users ||= {}
-    @users[login] = id
-  end
-
-  def user_id(login)
-    @calls << [:user_id, login]
-    (@users || {}).fetch(login) { raise AiFlow::GitHub::Error, "no such user #{login}" }
-  end
-
   def close_pull_request(owner_repo, number)
     @calls << [:close_pull_request, owner_repo, number]
-  end
-
-  def add_assignees(owner_repo, number, logins)
-    @calls << [:add_assignees, owner_repo, number, logins]
   end
 
   def default_branch(owner_repo)

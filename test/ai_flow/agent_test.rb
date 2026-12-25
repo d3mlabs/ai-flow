@@ -1,71 +1,50 @@
-# typed: true
+# typed: false — rspock Where tables are load-time rewritten and have no static typing.
 # frozen_string_literal: true
 
 require "test_helper"
-require "support/acp"
+require "support/fakes"
+require "json"
 require "tmpdir"
 require "fileutils"
 require "stringio"
 
-# Reports an isolation posture without real sudo or env, so the launch's
-# spawn-user log line and the prompt contract are observable.
-class IsolationReportingAcpExecutor < AcpFakeExecutor
-  def isolation
-    AiFlow::AgentIsolation::HostUser.new(user: "ai-agent", group: "ai")
-  end
-end unless defined?(IsolationReportingAcpExecutor)
+# Plays a `dev agent run --json` stream for the launch: the canned lines,
+# the exit status and stderr. The spawn's prompt file is read while it
+# exists (the block runs before the lines replay), so the test can see
+# what the agent would have been handed. `git rev-parse --git-path
+# info/exclude` answers as git would for a checkout that has a .git dir.
+class DevAgentExecutor < FakeDevExecutor
+  attr_reader :prompt_seen
 
-# Reports the container strategy the same way (plans#61).
-class ContainerReportingAcpExecutor < AcpFakeExecutor
-  def isolation
-    AiFlow::AgentIsolation::Container.new
-  end
-end unless defined?(ContainerReportingAcpExecutor)
-
-# A spawn under the container strategy that dies before it speaks.
-class DyingContainerAcpExecutor < DyingAcpExecutor
-  def isolation
-    AiFlow::AgentIsolation::Container.new
-  end
-end unless defined?(DyingContainerAcpExecutor)
-
-# Overrides the agent's auth overlay with a recognizable marker, so the
-# launch's env plumbing is observable without real minting.
-class ReadOnlyAcpExecutor < AcpFakeExecutor
-  def agent_auth_env
-    { "GH_TOKEN" => "read-only-marker" }
-  end
-end unless defined?(ReadOnlyAcpExecutor)
-
-# The transport-failure double: duplex fails before the conversation ever
-# starts (the popen3 ENOENT path), so the block never runs.
-class EnoentAcpExecutor < AcpFakeExecutor
-  def duplex(*argv, chdir: nil, env: {}, isolate: false, reap_timeout: 10)
-    ["No such file or directory - agent", false]
-  end
-end unless defined?(EnoentAcpExecutor)
-
-# Scripts the `agent mcp` CLI surface for the policy pass: `mcp list`
-# yields the seeded "name: status" lines, enable/disable record. `fail_on`
-# substrings make matching stream calls fail — the warn-and-proceed paths.
-class McpAcpExecutor < AcpFakeExecutor
-  attr_reader :stream_calls
-
-  def initialize(list_lines: [], fail_on: [], **kwargs)
-    super(**kwargs)
-    @list_lines = list_lines
-    @fail_on = fail_on
-    @stream_calls = []
+  def capture(*argv, stdin: nil, chdir: nil, env: {})
+    if argv.take(3) == %w[git rev-parse --git-path]
+      git_dir = File.join(chdir.to_s, ".git")
+      return [File.join(git_dir, "info", "exclude"), "", Dir.exist?(git_dir)]
+    end
+    super
   end
 
   def stream(*argv, stdin: nil, chdir: nil, env: {}, isolate: false, &blk)
-    @stream_calls << { argv: argv, chdir: chdir, isolate: isolate }
-    return ["simulated mcp failure", false] if @fail_on.any? { |needle| argv.join(" ").include?(needle) }
-
-    @list_lines.each(&blk) if argv.include?("list")
-    ["", true]
+    prompt_path = argv.fetch(argv.index("run") + 1)
+    @prompt_seen = File.exist?(prompt_path) ? File.read(prompt_path) : nil
+    super
   end
-end unless defined?(McpAcpExecutor)
+end unless defined?(DevAgentExecutor)
+
+# Reports an isolation posture without real sudo or env, so the launch's
+# spawn-user log line and the prompt contract are observable.
+class HostUserDevAgentExecutor < DevAgentExecutor
+  def isolation
+    AiFlow::AgentIsolation::HostUser.new(user: "ai-agent", group: "ai")
+  end
+end unless defined?(HostUserDevAgentExecutor)
+
+# Reports the container strategy the same way (plans#61).
+class ContainerDevAgentExecutor < DevAgentExecutor
+  def isolation
+    AiFlow::AgentIsolation::Container.new
+  end
+end unless defined?(ContainerDevAgentExecutor)
 
 transform!(RSpock::AST::Transformation)
 class AiFlow::AgentTest < Minitest::Test
@@ -85,761 +64,301 @@ class AiFlow::AgentTest < Minitest::Test
     $stdout = original
   end
 
-  test "no repo config: no session/set_model (CLI account default)" do
-    Given "a workdir without .github/ai-flow.yml"
+  # The block's value, its progress lines swallowed.
+  def quietly
+    result = nil
+    capture_agent_stdout { result = yield }
+    result
+  end
+
+  # One line of dev's stream.
+  def ev(kind, **fields)
+    JSON.generate({ "schema" => "dev.agent.stream/1", "event" => kind }.merge(fields.transform_keys(&:to_s)))
+  end
+
+  # A `session/update` notification's params, as dev relays them.
+  def update(payload)
+    ev("update", update: { "sessionId" => "s1", "update" => payload })
+  end
+
+  # A complete turn: dev starts, the agent reaches for one tool, dev ends.
+  def turn(text: "done", model: "claude-fable-5-1", tools: [{ "sessionUpdate" => "tool_call", "toolCallId" => "t1", "title" => "Read a.rb", "kind" => "read" }])
+    [ev("start", provider: "cursor", model: model, model_source: "checkout", resume: nil)] +
+      tools.map { |tool| update(tool) } +
+      [ev("end", session: "s1", stop_reason: "end_turn", model: model, resumes: 0, text: text)]
+  end
+
+  def launch(executor, dir, command: AiFlow::Command::Ask.new, prompt: "p", force: false, policy_root: dir, agent: nil)
+    agent ||= AiFlow::Agent.new(executor: executor, path: "")
+    agent.launch(prompt: prompt, workdir: dir, command: command, force: force, policy_root: policy_root)
+  end
+
+  test "a launch is `dev agent run <prompt file> --cwd <checkout> --json` under the read-only auth overlay, isolated, in the checkout" do
+    Given "a checkout and a dev that completes a turn"
     dir = Dir.mktmpdir("ai-flow-agent-test-")
-    executor = AcpFakeExecutor.new
+    executor = DevAgentExecutor.new(stream_lines: turn(text: "the answer"))
 
     When "launching"
-    AiFlow::Agent.new(executor: executor).launch(prompt: "p", workdir: dir, command: AiFlow::Command::Ask.new)
+    text = quietly { launch(executor, dir) }
 
-    Then "the session rides the account default"
-    !executor.server.requests.include?("session/set_model")
-
-    Cleanup
-    FileUtils.rm_rf(dir)
-  end
-
-  test "a per-command model applies to that command only" do
-    Given "a config with a build model and nothing else"
-    dir = Dir.mktmpdir("ai-flow-agent-test-")
-    write_config(dir, "models:\n  build: opus\n")
-    build_executor = AcpFakeExecutor.new
-    ask_executor = AcpFakeExecutor.new
-
-    When "launching /build and /ask"
-    AiFlow::Agent.new(executor: build_executor).launch(prompt: "p", workdir: dir, command: AiFlow::Command::Build.new)
-    AiFlow::Agent.new(executor: ask_executor).launch(prompt: "p", workdir: dir, command: AiFlow::Command::Ask.new)
-
-    Then "/build selects the model through the catalog and /ask stays on the CLI default"
-    build_executor.server.set_model_ids == ["opus[test]"]
-    ask_executor.server.set_model_ids.empty?
+    Then "dev's argv, the spawn's posture, and the end event's text as the result"
+    executor.streamed_commands == ["dev agent run #{File.join(dir, ".ai-flow-prompt.md")} --cwd #{dir} --json"]
+    executor.streams.first.chdir == dir
+    executor.streams.first.env == { "GH_TOKEN" => "ghs_agent" }
+    executor.streams.first.isolate == true
+    text == "the answer"
 
     Cleanup
     FileUtils.rm_rf(dir)
   end
 
-  test "the command key wins over the default blanket" do
-    Given "a config with default and build models"
+  test "the prompt is written into the checkout for the spawn's duration, excluded from git, and removed after" do
+    Given "a git checkout"
     dir = Dir.mktmpdir("ai-flow-agent-test-")
-    write_config(dir, "models:\n  default: gpt-5\n  build: opus\n")
-    build_executor = AcpFakeExecutor.new
-    ask_executor = AcpFakeExecutor.new
+    FileUtils.mkdir_p(File.join(dir, ".git", "info"))
+    executor = DevAgentExecutor.new(stream_lines: turn)
 
-    When "launching /build and /ask"
-    AiFlow::Agent.new(executor: build_executor).launch(prompt: "p", workdir: dir, command: AiFlow::Command::Build.new)
-    AiFlow::Agent.new(executor: ask_executor).launch(prompt: "p", workdir: dir, command: AiFlow::Command::Ask.new)
+    When "launching twice"
+    capture_agent_stdout do
+      launch(executor, dir, prompt: "first task")
+      launch(executor, dir, prompt: "second task")
+    end
+
+    Then "the agent saw the prompt; the file is gone; info/exclude names it once"
+    executor.prompt_seen == "second task"
+    !File.exist?(File.join(dir, ".ai-flow-prompt.md"))
+    File.read(File.join(dir, ".git", "info", "exclude")) == "/.ai-flow-prompt.md\n"
+
+    Cleanup
+    FileUtils.rm_rf(dir)
+  end
+
+  test "a workdir that is no git checkout gets the prompt file and no exclude entry" do
+    Given "a bare directory"
+    dir = Dir.mktmpdir("ai-flow-agent-test-")
+    executor = DevAgentExecutor.new(stream_lines: turn)
+
+    When "launching"
+    capture_agent_stdout { launch(executor, dir, prompt: "task") }
 
     Then
-    build_executor.server.set_model_ids == ["opus[test]"]
-    ask_executor.server.set_model_ids == ["gpt-5[test]"]
+    executor.prompt_seen == "task"
+    !Dir.exist?(File.join(dir, ".git"))
+    !File.exist?(File.join(dir, ".ai-flow-prompt.md"))
 
     Cleanup
     FileUtils.rm_rf(dir)
   end
 
-  test "blank links fall through and never select a blank model" do
-    Given "a config where the command model is blank and default is set"
+  test "a force pass passes --force; a non-force pass does not" do
+    Given "a dev that completes a turn"
     dir = Dir.mktmpdir("ai-flow-agent-test-")
-    write_config(dir, "models:\n  default: gpt-5\n  build: \"\"\n")
-    executor = AcpFakeExecutor.new
+    executor = DevAgentExecutor.new(stream_lines: turn)
 
-    When "launching /build"
-    AiFlow::Agent.new(executor: executor).launch(prompt: "p", workdir: dir, command: AiFlow::Command::Build.new)
-
-    Then "the blank command link falls through to the default"
-    executor.server.set_model_ids == ["gpt-5[test]"]
-
-    Cleanup
-    FileUtils.rm_rf(dir)
-  end
-
-  test "a blank default falls through to the CLI account default" do
-    Given "a config whose only value is a blank default"
-    dir = Dir.mktmpdir("ai-flow-agent-test-")
-    write_config(dir, "models:\n  default: \"\"\n")
-    executor = AcpFakeExecutor.new
-
-    When "launching /ask"
-    AiFlow::Agent.new(executor: executor).launch(prompt: "p", workdir: dir, command: AiFlow::Command::Ask.new)
+    When "launching both ways"
+    capture_agent_stdout do
+      launch(executor, dir, command: AiFlow::Command::Build.new, force: true)
+      launch(executor, dir, command: AiFlow::Command::Ask.new)
+    end
 
     Then
-    executor.server.set_model_ids.empty?
+    executor.streamed_commands.fetch(0).end_with?("--json --force")
+    executor.streamed_commands.fetch(1).end_with?("--json")
 
     Cleanup
     FileUtils.rm_rf(dir)
   end
 
-  test "AI_FLOW_MODEL env is the ops escape hatch and wins over the file" do
-    Given "a config with models and a runner-level env override"
+  test "the repo policy names the model, passed as --model: #{name}" do
+    Given "a config and a command"
     dir = Dir.mktmpdir("ai-flow-agent-test-")
-    write_config(dir, "models:\n  default: gpt-5\n  build: opus\n")
-    ENV["AI_FLOW_MODEL"] = "env-model"
-    executor = AcpFakeExecutor.new
+    write_config(dir, config) if config
+    executor = DevAgentExecutor.new(stream_lines: turn)
 
-    When "launching /build"
-    AiFlow::Agent.new(executor: executor).launch(prompt: "p", workdir: dir, command: AiFlow::Command::Build.new)
+    When "launching"
+    capture_agent_stdout { launch(executor, dir, command: command) }
 
     Then
-    executor.server.set_model_ids == ["env-model[test]"]
+    executor.streamed_commands.fetch(0).end_with?(tail)
 
     Cleanup
+    FileUtils.rm_rf(dir)
+
+    Where
+    name                    | config                                       | command                     | tail
+    "no config"             | nil                                          | AiFlow::Command::Ask.new    | "--json"
+    "a per-command model"   | "models:\n  build: opus\n"                   | AiFlow::Command::Build.new  | "--json --model opus"
+    "another command"       | "models:\n  build: opus\n"                   | AiFlow::Command::Ask.new    | "--json"
+    "the command key wins"  | "models:\n  default: gpt-5\n  build: opus\n" | AiFlow::Command::Build.new  | "--json --model opus"
+    "the default blanket"   | "models:\n  default: gpt-5\n  build: opus\n" | AiFlow::Command::Ask.new    | "--json --model gpt-5"
+    "blank links fall through" | "models:\n  default: gpt-5\n  ask: \"\"\n" | AiFlow::Command::Ask.new   | "--json --model gpt-5"
+    "a blank default" | "models:\n  default: \"\"\n" | AiFlow::Command::Ask.new | "--json"
+  end
+
+  test "DEV_AGENT_MODEL wins over the file; AI_FLOW_MODEL still selects, with one deprecation notice per run" do
+    Given "a config and both overrides in turn"
+    dir = Dir.mktmpdir("ai-flow-agent-test-")
+    write_config(dir, "models:\n  default: gpt-5\n")
+    executor = DevAgentExecutor.new(stream_lines: turn)
+    agent = AiFlow::Agent.new(executor: executor, path: "")
+
+    When "launching under DEV_AGENT_MODEL, then twice under AI_FLOW_MODEL alone"
+    ENV["DEV_AGENT_MODEL"] = "dev-model"
+    dev_output = capture_agent_stdout { launch(executor, dir, agent: agent) }
+    ENV.delete("DEV_AGENT_MODEL")
+    ENV["AI_FLOW_MODEL"] = "legacy-model"
+    legacy_output = capture_agent_stdout do
+      launch(executor, dir, agent: agent)
+      launch(executor, dir, agent: agent)
+    end
+
+    Then
+    executor.streamed_commands.fetch(0).end_with?("--model dev-model")
+    executor.streamed_commands.fetch(1).end_with?("--model legacy-model")
+    executor.streamed_commands.fetch(2).end_with?("--model legacy-model")
+    !dev_output.include?("deprecated")
+    legacy_output.scan("::notice::ai-flow: AI_FLOW_MODEL is deprecated — set DEV_AGENT_MODEL instead").size == 1
+
+    Cleanup
+    ENV.delete("DEV_AGENT_MODEL")
     ENV.delete("AI_FLOW_MODEL")
     FileUtils.rm_rf(dir)
   end
 
-  test "invalid YAML in the repo config fails loudly, naming the file" do
-    Given "an unparseable .github/ai-flow.yml"
-    dir = Dir.mktmpdir("ai-flow-agent-test-")
-    write_config(dir, "models: [unclosed\n")
-    executor = AcpFakeExecutor.new
+  test "policy_root resolves the model from the source checkout, not the execution workdir (#49)" do
+    Given "a workdir with one policy and a policy root with another"
+    workdir = Dir.mktmpdir("ai-flow-agent-test-")
+    root = Dir.mktmpdir("ai-flow-agent-test-root-")
+    write_config(workdir, "models:\n  default: workdir-model\n")
+    write_config(root, "models:\n  default: root-model\n")
+    executor = DevAgentExecutor.new(stream_lines: turn)
 
     When "launching"
-    AiFlow::Agent.new(executor: executor).launch(prompt: "p", workdir: dir, command: AiFlow::Command::Ask.new)
+    capture_agent_stdout { launch(executor, workdir, policy_root: root) }
 
     Then
-    raises AiFlow::RepoConfig::Error
+    executor.streamed_commands.fetch(0).end_with?("--cwd #{workdir} --json --model root-model")
 
     Cleanup
-    FileUtils.rm_rf(dir)
+    FileUtils.rm_rf(workdir)
+    FileUtils.rm_rf(root)
   end
 
-  test "a non-mapping config file fails loudly" do
-    Given "a config file that is a YAML list"
+  test "models_used records what dev ran on, per command, every launch — dev's start event corrects the prediction" do
+    Given "a config naming a model dev will not honour (its own override wins there)"
     dir = Dir.mktmpdir("ai-flow-agent-test-")
-    write_config(dir, "- not\n- a\n- mapping\n")
-    executor = AcpFakeExecutor.new
+    write_config(dir, "models:\n  build: opus\n")
+    executor = DevAgentExecutor.new(stream_lines: turn(model: "host-override"))
+    agent = AiFlow::Agent.new(executor: executor, path: "")
 
-    When "launching"
-    AiFlow::Agent.new(executor: executor).launch(prompt: "p", workdir: dir, command: AiFlow::Command::Ask.new)
+    When "launching /build twice and /ask once"
+    capture_agent_stdout do
+      launch(executor, dir, command: AiFlow::Command::Build.new, agent: agent)
+      launch(executor, dir, command: AiFlow::Command::Build.new, agent: agent)
+      launch(executor, dir, command: AiFlow::Command::Ask.new, agent: agent)
+    end
 
-    Then
-    raises AiFlow::RepoConfig::Error
-
-    Cleanup
-    FileUtils.rm_rf(dir)
-  end
-
-  test "models_used records every launch's resolved model, grouped per command" do
-    Given "a config with a default model and two launches of the same command"
-    dir = Dir.mktmpdir("ai-flow-agent-test-")
-    write_config(dir, "models:\n  default: gpt-5\n")
-    executor = AcpFakeExecutor.new
-    agent = AiFlow::Agent.new(executor: executor)
-
-    When "launching /ask twice and /build once"
-    agent.launch(prompt: "p", workdir: dir, command: AiFlow::Command::Ask.new)
-    agent.launch(prompt: "p", workdir: dir, command: AiFlow::Command::Ask.new)
-    agent.launch(prompt: "p", workdir: dir, command: AiFlow::Command::Build.new)
-
-    Then
+    Then "three entries, dev's name on each, the earlier never erased"
     agent.models_used == {
-      AiFlow::Command::Ask.new => [AiFlow::ModelSelection::Named.new("gpt-5")] * 2,
-      AiFlow::Command::Build.new => [AiFlow::ModelSelection::Named.new("gpt-5")],
+      AiFlow::Command::Build.new => [AiFlow::ModelSelection::Named.new("host-override"), AiFlow::ModelSelection::Named.new("host-override")],
+      AiFlow::Command::Ask.new => [AiFlow::ModelSelection::Named.new("host-override")],
     }
 
     Cleanup
     FileUtils.rm_rf(dir)
   end
 
-  test "a later launch under the same command never erases an earlier selection (#49)" do
-    Given "a configured source checkout and a bare clone, both launched under /learn"
-    source = Dir.mktmpdir("ai-flow-agent-test-")
-    write_config(source, "models:\n  default: gpt-5\n")
-    clone = Dir.mktmpdir("ai-flow-agent-test-")
-    agent = AiFlow::Agent.new(executor: AcpFakeExecutor.new)
-
-    When "launching in the source, then in the unconfigured clone"
-    agent.launch(prompt: "p", workdir: source, command: AiFlow::Command::Learn.new)
-    agent.launch(prompt: "p", workdir: clone, command: AiFlow::Command::Learn.new)
-
-    Then "both selections survive, in launch order"
-    agent.models_used == {
-      AiFlow::Command::Learn.new => [
-        AiFlow::ModelSelection::Named.new("gpt-5"),
-        AiFlow::ModelSelection::AccountDefault.new,
-      ],
-    }
-
-    Cleanup
-    FileUtils.rm_rf(source)
-    FileUtils.rm_rf(clone)
-  end
-
-  test "models_used records AccountDefault when no policy resolved" do
-    Given "a workdir without a config file"
+  test "a start event without a model records the provider's default" do
+    Given "dev resolving no model"
     dir = Dir.mktmpdir("ai-flow-agent-test-")
-    executor = AcpFakeExecutor.new
-    agent = AiFlow::Agent.new(executor: executor)
+    executor = DevAgentExecutor.new(stream_lines: turn(model: nil))
+    agent = AiFlow::Agent.new(executor: executor, path: "")
 
-    When "launching /ask"
-    agent.launch(prompt: "p", workdir: dir, command: AiFlow::Command::Ask.new)
+    When "launching"
+    output = capture_agent_stdout { launch(executor, dir, agent: agent) }
 
     Then
     agent.models_used == { AiFlow::Command::Ask.new => [AiFlow::ModelSelection::AccountDefault.new] }
+    output.include?("[/ask] dev agent: provider cursor, model (provider default) (checkout)")
 
     Cleanup
     FileUtils.rm_rf(dir)
   end
 
-  test "policy_root resolves the model from the source checkout, not the execution workdir (#49)" do
-    Given "a configured source checkout and a bare clone to execute in"
-    source = Dir.mktmpdir("ai-flow-agent-test-")
-    write_config(source, "models:\n  default: gpt-5\n")
-    clone = Dir.mktmpdir("ai-flow-agent-test-")
-    executor = AcpFakeExecutor.new
-
-    When "launching in the clone under the source's policy"
-    AiFlow::Agent.new(executor: executor)
-      .launch(prompt: "p", workdir: clone, command: AiFlow::Command::Learn.new, policy_root: source)
-
-    Then "the launch carries the source's model and the session opens in the clone"
-    executor.server.set_model_ids == ["gpt-5[test]"]
-    executor.chdirs == [clone]
-
-    Cleanup
-    FileUtils.rm_rf(source)
-    FileUtils.rm_rf(clone)
-  end
-
-  test "a models section that is not a mapping is treated as empty" do
-    Given "a config where models is a scalar (user's file, unknown shapes ignored)"
+  test "model_for is pure and public: the dispatcher's prediction through the same chain" do
+    Given "a config"
     dir = Dir.mktmpdir("ai-flow-agent-test-")
-    write_config(dir, "models: everything-on-default\n")
-    executor = AcpFakeExecutor.new
+    write_config(dir, "models:\n  default: gpt-5\n  edit: opus\n")
+    agent = AiFlow::Agent.new(executor: DevAgentExecutor.new, path: "")
 
-    When "launching /ask"
-    AiFlow::Agent.new(executor: executor).launch(prompt: "p", workdir: dir, command: AiFlow::Command::Ask.new)
-
-    Then
-    executor.server.set_model_ids.empty?
+    Expect
+    agent.model_for(AiFlow::Command::Edit.new, dir) == AiFlow::ModelSelection::Named.new("opus")
+    agent.model_for(AiFlow::Command::Ask.new, dir) == AiFlow::ModelSelection::Named.new("gpt-5")
+    agent.model_for(AiFlow::Command::Ask.new, Dir.tmpdir) == AiFlow::ModelSelection::AccountDefault.new
 
     Cleanup
     FileUtils.rm_rf(dir)
   end
 
-  test "the launch speaks ACP and the message chunks are the answer" do
-    Given "a server scripted with an answer, and a PATH holding no agent CLI"
+  test "invalid repo config fails loudly, naming the file: #{name}" do
+    Given "a broken .github/ai-flow.yml"
     dir = Dir.mktmpdir("ai-flow-agent-test-")
-    executor = AcpFakeExecutor.new(server: FakeAcpServer.new(result_text: "THE ANSWER"))
+    write_config(dir, content)
 
     When "launching"
-    answer = AiFlow::Agent.new(executor: executor, path: dir).launch(prompt: "p", workdir: dir, command: AiFlow::Command::Ask.new)
-
-    Then "the accumulated chunks are the answer and the argv is the ACP subcommand of the binary the cask ships"
-    answer == "THE ANSWER"
-    executor.captures == [["cursor-agent", "acp"]]
-    executor.server.prompt_texts == ["p"]
-
-    Cleanup
-    FileUtils.rm_rf(dir)
-  end
-
-  # The Linux box (plans#63): sudo resolves the command it is given
-  # through sudoers' secure_path, which has no Linuxbrew bin, so a bare
-  # `cursor-agent` died as `sudo: 'cursor-agent': command not found` while
-  # the dispatcher's own PATH had it all along (#138). The dispatcher resolves
-  # the name through its PATH before sudo sees it — a path, never a
-  # lookup sudo performs.
-  test "a bare binary name is resolved through the dispatcher's PATH into the path sudo will run" do
-    Given "a PATH whose second entry holds an executable cursor-agent"
-    dir = Dir.mktmpdir("ai-flow-agent-test-")
-    empty = File.join(dir, "empty")
-    bin = File.join(dir, "linuxbrew-bin")
-    FileUtils.mkdir_p([empty, bin])
-    cli = File.join(bin, "cursor-agent")
-    File.write(cli, "#!/bin/sh\n")
-    File.chmod(0o755, cli)
-    executor = AcpFakeExecutor.new
-
-    When "launching with that PATH"
-    AiFlow::Agent.new(executor: executor, path: [empty, bin].join(File::PATH_SEPARATOR))
-      .launch(prompt: "p", workdir: dir, command: AiFlow::Command::Ask.new)
-
-    Then "the argv names the resolved path"
-    executor.captures == [[cli, "acp"]]
-
-    Cleanup
-    FileUtils.rm_rf(dir)
-  end
-
-  # plans#61 D4: the host-PATH lookup exists only because sudo uses
-  # secure_path. Under the container strategy docker exec resolves the
-  # name in the container's PATH — the Linuxbrew prefix volume the lock
-  # populated — and a path resolved on the host would name the
-  # dispatcher's tree, which the container may not hold at that spelling.
-  test "under the container strategy a bare binary name stays bare even when the dispatcher's PATH holds it" do
-    Given "a PATH holding an executable cursor-agent, and an executor under the container strategy"
-    dir = Dir.mktmpdir("ai-flow-agent-test-")
-    bin = File.join(dir, "linuxbrew-bin")
-    FileUtils.mkdir_p(bin)
-    cli = File.join(bin, "cursor-agent")
-    File.write(cli, "#!/bin/sh\n")
-    File.chmod(0o755, cli)
-    executor = ContainerReportingAcpExecutor.new
-
-    When "launching with that PATH"
-    AiFlow::Agent.new(executor: executor, path: bin).launch(prompt: "p", workdir: dir, command: AiFlow::Command::Ask.new)
-
-    Then "the argv names the bare CLI — the container's PATH resolves it"
-    executor.captures == [["cursor-agent", "acp"]]
-
-    Cleanup
-    FileUtils.rm_rf(dir)
-  end
-
-  test "under the host-user strategy the same PATH resolves the name — sudo would not" do
-    Given "a PATH holding an executable cursor-agent, and an executor under the host-user strategy"
-    dir = Dir.mktmpdir("ai-flow-agent-test-")
-    bin = File.join(dir, "linuxbrew-bin")
-    FileUtils.mkdir_p(bin)
-    cli = File.join(bin, "cursor-agent")
-    File.write(cli, "#!/bin/sh\n")
-    File.chmod(0o755, cli)
-    executor = IsolationReportingAcpExecutor.new
-
-    When "launching with that PATH"
-    AiFlow::Agent.new(executor: executor, path: bin).launch(prompt: "p", workdir: dir, command: AiFlow::Command::Ask.new)
+    launch(DevAgentExecutor.new(stream_lines: turn), dir)
 
     Then
-    executor.captures == [[cli, "acp"]]
+    e = raises AiFlow::RepoConfig::Error
+    e.message.include?(".github/ai-flow.yml")
 
     Cleanup
     FileUtils.rm_rf(dir)
+
+    Where
+    name              | content
+    "invalid YAML"    | "models: [unclosed\n"
+    "a non-mapping"   | "- just\n- a list\n"
   end
 
-  test "a name no PATH entry resolves stays bare — the spawn's own error says what is missing" do
-    Given "a PATH with no cursor-agent on it"
+  test "a retired config key prints one notice naming where it lives now" do
+    Given "a config still setting mcp.allow"
     dir = Dir.mktmpdir("ai-flow-agent-test-")
-    executor = AcpFakeExecutor.new
-
-    When "launching with that PATH"
-    AiFlow::Agent.new(executor: executor, path: dir).launch(prompt: "p", workdir: dir, command: AiFlow::Command::Ask.new)
-
-    Then "the bare name is what spawns"
-    executor.captures == [["cursor-agent", "acp"]]
-
-    Cleanup
-    FileUtils.rm_rf(dir)
-  end
-
-  # The cursor-cli cask installs exactly one binary, `cursor-agent`; a
-  # fresh runner slot has nothing else on its PATH (#118). The env key
-  # stays as the override for a host that keeps the CLI elsewhere, and a
-  # path is taken as given.
-  test "AI_FLOW_AGENT_BIN overrides the binary; unset, it is cursor-agent" do
-    Given "a server, and the override set"
-    dir = Dir.mktmpdir("ai-flow-agent-test-")
-    executor = AcpFakeExecutor.new
-    ENV["AI_FLOW_AGENT_BIN"] = "/opt/elsewhere/agent"
+    write_config(dir, "mcp:\n  allow: [unreal-mcp]\n")
 
     When "launching"
-    AiFlow::Agent.new(executor: executor).launch(prompt: "p", workdir: dir, command: AiFlow::Command::Ask.new)
+    output = capture_agent_stdout { launch(DevAgentExecutor.new(stream_lines: turn), dir) }
 
-    Then "the override is what spawns"
-    executor.captures == [["/opt/elsewhere/agent", "acp"]]
+    Then
+    output.include?("::notice::ai-flow: .github/ai-flow.yml sets `mcp.allow`, which ai-flow no longer reads — the MCP allowlist is `agent: mcp: allow:` in the repo's dev.yml, read by dev")
 
     Cleanup
-    ENV.delete("AI_FLOW_AGENT_BIN")
     FileUtils.rm_rf(dir)
   end
 
-  test "message chunks concatenate in stream order" do
-    Given "a server streaming the answer in two chunks"
+  test "the run log names the model, the posture and the transport before the stream, then groups prompt and result" do
+    Given "a dev that completes a turn"
     dir = Dir.mktmpdir("ai-flow-agent-test-")
-    server = FakeAcpServer.new(updates: [
-      { "sessionUpdate" => "agent_message_chunk", "content" => { "type" => "text", "text" => "First. " } },
-      { "sessionUpdate" => "agent_message_chunk", "content" => { "type" => "text", "text" => "Second." } },
-    ])
-    executor = AcpFakeExecutor.new(server: server)
+    executor = DevAgentExecutor.new(stream_lines: turn(text: "the answer"))
 
     When "launching"
-    answer = AiFlow::Agent.new(executor: executor).launch(prompt: "p", workdir: dir, command: AiFlow::Command::Ask.new)
+    output = capture_agent_stdout { launch(executor, dir, prompt: "do it") }
 
     Then
-    answer == "First. Second."
+    output.include?("ai-flow model (/ask): (dev's resolution: the checkout's, the deployment's, the provider's)\n")
+    output.include?("ai-flow agent spawn (/ask): user=(dispatcher) transport=dev agent run\n")
+    output.include?("::group::ai-flow agent prompt (/ask)\ndo it\n::endgroup::\n")
+    output.include?("[/ask] dev agent: provider cursor, model claude-fable-5-1 (checkout)\n")
+    output.include?("::group::ai-flow agent final result (/ask)\nthe answer\n::endgroup::\n")
 
     Cleanup
     FileUtils.rm_rf(dir)
   end
 
-  test "unknown update kinds degrade to nothing, never a crash" do
-    Given "a stream with an unrecognized update kind"
-    dir = Dir.mktmpdir("ai-flow-agent-test-")
-    server = FakeAcpServer.new(updates: [
-      { "sessionUpdate" => "something_new", "payload" => { "x" => 1 } },
-      { "sessionUpdate" => "agent_message_chunk", "content" => { "type" => "text", "text" => "ok" } },
-    ])
-    executor = AcpFakeExecutor.new(server: server)
-
-    When "launching"
-    answer = AiFlow::Agent.new(executor: executor).launch(prompt: "p", workdir: dir, command: AiFlow::Command::Ask.new)
-
-    Then
-    answer == "ok"
-
-    Cleanup
-    FileUtils.rm_rf(dir)
-  end
-
-  test "skill and rule reads render as knowledge lines and accumulate deduped" do
-    Given "a stream reading a skill twice, a rules file, and a plain file"
-    dir = Dir.mktmpdir("ai-flow-agent-test-")
-    skill_read = {
-      "sessionUpdate" => "tool_call", "kind" => "read", "title" => "Read SKILL.md",
-      "locations" => [{ "path" => "/Users/ci/.cursor/skills/typed-errors/SKILL.md" }],
-    }
-    server = FakeAcpServer.new(updates: [
-      skill_read,
-      skill_read,
-      { "sessionUpdate" => "tool_call", "kind" => "read", "title" => "Read learnings-index.mdc",
-        "locations" => [{ "path" => ".cursor/rules/learnings-index.mdc" }] },
-      { "sessionUpdate" => "tool_call", "kind" => "read", "title" => "Read thing.rb",
-        "locations" => [{ "path" => "lib/thing.rb" }] },
-    ])
-    executor = AcpFakeExecutor.new(server: server)
-    agent = AiFlow::Agent.new(executor: executor)
-
-    When "launching and capturing the progress lines"
-    output = capture_agent_stdout { agent.launch(prompt: "p", workdir: dir, command: AiFlow::Command::Build.new) }
-
-    Then "knowledge reads get their own line, plain reads stay generic, and the accumulator dedupes"
-    output.include?("[/build] knowledge: typed-errors")
-    output.include?("[/build] knowledge: learnings-index")
-    output.include?("[/build] → Read thing.rb")
-    agent.knowledge_applied == ["typed-errors", "learnings-index"]
-
-    Cleanup
-    FileUtils.rm_rf(dir)
-  end
-
-  test "non-read tool calls under knowledge-looking paths stay generic" do
-    Given "a shell command that merely mentions a skill path"
-    dir = Dir.mktmpdir("ai-flow-agent-test-")
-    server = FakeAcpServer.new(updates: [
-      { "sessionUpdate" => "tool_call", "kind" => "execute",
-        "title" => "$ ls ~/.cursor/skills/typed-errors/",
-        "rawInput" => { "path" => "~/.cursor/skills/typed-errors/" } },
-    ])
-    executor = AcpFakeExecutor.new(server: server)
-    agent = AiFlow::Agent.new(executor: executor)
-
-    When "launching"
-    output = capture_agent_stdout { agent.launch(prompt: "p", workdir: dir, command: AiFlow::Command::Build.new) }
-
-    Then "no knowledge line, nothing accumulated"
-    output.include?("[/build] → $ ls ~/.cursor/skills/typed-errors/")
-    agent.knowledge_applied.empty?
-
-    Cleanup
-    FileUtils.rm_rf(dir)
-  end
-
-  # The agent's spawn-env hygiene (ai-flow#38) is Executor's job now (#46):
-  # every spawn gets HarnessEnv.scrub at the seam, asserted with real
-  # subprocesses in executor_test.
-
-  test "the launch spawns the agent under the read-only auth overlay (plans#25)" do
-    Given "an executor whose agent overlay is a recognizable marker"
-    dir = Dir.mktmpdir("ai-flow-agent-test-")
-    executor = ReadOnlyAcpExecutor.new
-
-    When "launching"
-    AiFlow::Agent.new(executor: executor).launch(prompt: "p", workdir: dir, command: AiFlow::Command::Ask.new)
-
-    Then "the spawn env carries the agent overlay, not the dispatcher's default"
-    executor.envs.fetch(0) == { "GH_TOKEN" => "read-only-marker" }
-
-    Cleanup
-    FileUtils.rm_rf(dir)
-  end
-
-  test "a turn that stops on anything but end_turn raises" do
-    Given "a server whose turn ends in refusal"
-    dir = Dir.mktmpdir("ai-flow-agent-test-")
-    executor = AcpFakeExecutor.new(server: FakeAcpServer.new(stop_reason: "refusal"))
-
-    When "launching"
-    AiFlow::Agent.new(executor: executor).launch(prompt: "p", workdir: dir, command: AiFlow::Command::Ask.new)
-
-    Then
-    raises AiFlow::Agent::Error
-
-    Cleanup
-    FileUtils.rm_rf(dir)
-  end
-
-  # dev#860: the agent's key was refused ("Upgrade your plan to continue"),
-  # the turn ended normally with that one sentence and no tool call, and
-  # the pass went on to commit a rebase nobody had resolved. A pass
-  # permitted to change the checkout that never reached for a tool changed
-  # nothing; whatever the text says, that is a failed launch.
-  test "a mutating pass whose turn made no tool call raises, carrying the agent's text" do
-    Given "a server that answers a force launch with one sentence and no tool call"
-    dir = Dir.mktmpdir("ai-flow-agent-test-")
-    executor = AcpFakeExecutor.new(server: FakeAcpServer.new(result_text: "Upgrade your plan to continue"))
-
-    When "launching with force and capturing the failure"
-    error = begin
-      AiFlow::Agent.new(executor: executor).launch(prompt: "p", workdir: dir, command: AiFlow::Command::Build.new, force: true)
-      nil
-    rescue AiFlow::Agent::Error => e
-      e
-    end
-
-    Then "the error names the missing work and quotes what the agent said instead"
-    T.must(error).message.include?("no tool call")
-    T.must(error).message.include?("Upgrade your plan to continue")
-
-    Cleanup
-    FileUtils.rm_rf(dir)
-  end
-
-  test "a mutating pass that reached for a tool is a completed turn" do
-    Given "a server whose force turn carries one tool call before its text"
-    dir = Dir.mktmpdir("ai-flow-agent-test-")
-    server = FakeAcpServer.new(updates: [
-      { "sessionUpdate" => "tool_call", "toolCallId" => "t1", "title" => "Edit `docs/DECISIONS.md`", "kind" => "edit" },
-      { "sessionUpdate" => "agent_message_chunk", "content" => { "type" => "text", "text" => "resolved" } },
-    ])
-    executor = AcpFakeExecutor.new(server: server)
-
-    When "launching with force"
-    answer = AiFlow::Agent.new(executor: executor).launch(prompt: "p", workdir: dir, command: AiFlow::Command::Build.new, force: true)
-
-    Then
-    answer == "resolved"
-
-    Cleanup
-    FileUtils.rm_rf(dir)
-  end
-
-  # ai-flow#219: the CLI lost its backend mid-turn, said so as one last
-  # message chunk, and closed the turn normally; tools had been reached
-  # for, so the pass went on and /build read the empty diff as nothing to
-  # build. A turn the CLI ends on its own error line is a failed launch.
-  # (#219's line was a RetriableError; that name is resumed in-session
-  # now — #225, #227 — so this scripts one the CLI does not call
-  # retriable.)
-  test "a turn the agent CLI ends on its error line raises, carrying the error" do
-    Given "a server whose every turn reads files, then ends on the CLI's error line"
-    dir = Dir.mktmpdir("ai-flow-agent-test-")
-    server = FakeAcpServer.new(updates: [
-      { "sessionUpdate" => "tool_call", "toolCallId" => "t1", "title" => "Read lib/dev/runner_role.rb", "kind" => "read" },
-      { "sessionUpdate" => "agent_message_chunk", "content" => { "type" => "text", "text" => "I'll start by reading the files." } },
-      { "sessionUpdate" => "agent_message_chunk",
-        "content" => { "type" => "text", "text" => "\n\nError: ConnectError: [unavailable] PING timed out" } },
-    ])
-    executor = AcpFakeExecutor.new(server: server)
-
-    When "launching with force and capturing the failure"
-    error = begin
-      AiFlow::Agent.new(executor: executor, sleeper: ->(_seconds) { nil })
-        .launch(prompt: "p", workdir: dir, command: AiFlow::Command::Build.new, force: true)
-      nil
-    rescue AiFlow::Agent::Error => e
-      e
-    end
-
-    Then "the error names the CLI's own failure"
-    T.must(error).message.include?("agent CLI reported an error")
-    T.must(error).message.include?("ConnectError: [unavailable] PING timed out")
-
-    Cleanup
-    FileUtils.rm_rf(dir)
-  end
-
-  # ai-flow#225: the CLI's transport dropped sixteen minutes into a
-  # snappy /build (`http/2 stream closed with error code CANCEL`); the
-  # process and the session were still alive and the edits on disk, and
-  # the failed run threw them away. A turn ended on the CLI's retriable
-  # error is prompted again in the same session.
-  test "a turn the agent CLI ends on a retriable error is resumed in the same session" do
-    Given "a server whose first turn edits, then ends on the CLI's transport error, and whose second turn finishes"
-    dir = Dir.mktmpdir("ai-flow-agent-test-")
-    cancel = "Error: RetriableError: [canceled] http/2 stream closed with error code CANCEL (0x8)"
-    server = FakeAcpServer.new(turns: [
-      { updates: [
-        { "sessionUpdate" => "tool_call", "toolCallId" => "t1", "title" => "Edit `lib/a.rb`", "kind" => "edit" },
-        { "sessionUpdate" => "agent_message_chunk", "content" => { "type" => "text", "text" => "Now the resolver.\n\n#{cancel}" } },
-      ] },
-      { result_text: "Done: the resolver and its tests." },
-    ])
-    executor = AcpFakeExecutor.new(server: server)
-    waits = []
-    agent = AiFlow::Agent.new(executor: executor, sleeper: ->(seconds) { waits << seconds })
-
-    When "launching with force and capturing the log"
-    answer = T.let(nil, T.nilable(String))
-    out = capture_agent_stdout do
-      answer = agent.launch(prompt: "p", workdir: dir, command: AiFlow::Command::Build.new, force: true)
-    end
-
-    Then "the second prompt went into the open session after one wait, quoting the error and asking to continue; " \
-         "the answer carries both turns as paragraphs; the resume is logged and counted"
-    server.requests.count("session/new") == 1
-    server.prompt_texts.length == 2
-    server.prompt_texts.fetch(1).include?(cancel)
-    server.prompt_texts.fetch(1).include?("Continue the task from where you stopped")
-    waits == [AiFlow::Agent::RESUME_BACKOFF_SECONDS]
-    answer == "Now the resolver.\n\n#{cancel}\n\nDone: the resolver and its tests."
-    out.include?("[/build] transport error (#{cancel}) — resuming the turn in-session (resume 1) in #{waits.fetch(0)}s")
-    agent.transport_resumes == [cancel]
-
-    Cleanup
-    FileUtils.rm_rf(dir)
-  end
-
-  # The job's timeout-minutes is the bound on a launch, not a count of
-  # resumes (#227): a host that drops the stream every hour would spend
-  # a two-resume budget inside a long turn and lose the session for it.
-  test "every retriable ending is resumed, however many, until the turn ends some other way" do
-    Given "a server whose first three turns end on retriable errors and whose fourth finishes"
-    dir = Dir.mktmpdir("ai-flow-agent-test-")
-    ping = "Error: RetriableError: [unavailable] PING timed out"
-    server = FakeAcpServer.new(turns: [
-      { result_text: ping },
-      { result_text: ping },
-      { result_text: ping },
-      { result_text: "Done." },
-    ])
-    executor = AcpFakeExecutor.new(server: server)
-    waits = []
-    agent = AiFlow::Agent.new(executor: executor, sleeper: ->(seconds) { waits << seconds })
-
-    When "launching and capturing the log"
-    answer = T.let(nil, T.nilable(String))
-    out = capture_agent_stdout do
-      answer = agent.launch(prompt: "p", workdir: dir, command: AiFlow::Command::Ask.new)
-    end
-
-    Then "three resumes went into the one session, each after the same wait and each counted in the log; the answer is the fourth turn's"
-    server.requests.count("session/new") == 1
-    server.prompt_texts.length == 4
-    waits == [AiFlow::Agent::RESUME_BACKOFF_SECONDS] * 3
-    agent.transport_resumes == [ping, ping, ping]
-    out.include?("resuming the turn in-session (resume 1) in")
-    out.include?("resuming the turn in-session (resume 3) in")
-    T.must(answer).end_with?("Done.")
-
-    Cleanup
-    FileUtils.rm_rf(dir)
-  end
-
-  test "a CLI error line the CLI does not call retriable is not resumed" do
-    Given "a server whose turn ends on an authentication error"
-    dir = Dir.mktmpdir("ai-flow-agent-test-")
-    server = FakeAcpServer.new(result_text: "Error: AuthenticationError: [unauthenticated] invalid API key")
-    executor = AcpFakeExecutor.new(server: server)
-    waits = []
-    agent = AiFlow::Agent.new(executor: executor, sleeper: ->(seconds) { waits << seconds })
-
-    When "launching and capturing the failure"
-    error = begin
-      agent.launch(prompt: "p", workdir: dir, command: AiFlow::Command::Ask.new)
-      nil
-    rescue AiFlow::Agent::Error => e
-      e
-    end
-
-    Then "one prompt, no wait, the CLI's error"
-    server.prompt_texts.length == 1
-    waits.empty?
-    agent.transport_resumes.empty?
-    T.must(error).message.include?("AuthenticationError: [unauthenticated] invalid API key")
-
-    Cleanup
-    FileUtils.rm_rf(dir)
-  end
-
-  test "a resumed turn that ends on a stop other than end_turn fails as that stop" do
-    Given "a server whose first turn ends on the transport error and whose second is refused"
-    dir = Dir.mktmpdir("ai-flow-agent-test-")
-    server = FakeAcpServer.new(turns: [
-      { result_text: "Error: RetriableError: [unavailable] PING timed out" },
-      { result_text: "", stop_reason: "refusal" },
-    ])
-    executor = AcpFakeExecutor.new(server: server)
-    agent = AiFlow::Agent.new(executor: executor, sleeper: ->(_seconds) { nil })
-
-    When "launching and capturing the failure"
-    error = begin
-      agent.launch(prompt: "p", workdir: dir, command: AiFlow::Command::Ask.new)
-      nil
-    rescue AiFlow::Agent::Error => e
-      e
-    end
-
-    Then
-    server.prompt_texts.length == 2
-    T.must(error).message.include?("(stop: refusal)")
-
-    Cleanup
-    FileUtils.rm_rf(dir)
-  end
-
-  test "an agent whose answer quotes an error earlier in its text is a completed turn" do
-    Given "a turn whose text mentions an error line and goes on to a summary"
-    dir = Dir.mktmpdir("ai-flow-agent-test-")
-    text = "The log ended with:\n\nError: RetriableError: [unavailable] PING timed out\n\nI re-ran it and it passed."
-    executor = AcpFakeExecutor.new(server: FakeAcpServer.new(result_text: text))
-
-    When "launching"
-    answer = AiFlow::Agent.new(executor: executor).launch(prompt: "p", workdir: dir, command: AiFlow::Command::Ask.new)
-
-    Then
-    answer == text
-
-    Cleanup
-    FileUtils.rm_rf(dir)
-  end
-
-  test "a mutating pass whose only silence is empty text still names the streamed log" do
-    Given "a force turn with no text and no tool call"
-    dir = Dir.mktmpdir("ai-flow-agent-test-")
-    executor = AcpFakeExecutor.new(server: FakeAcpServer.new(result_text: ""))
-
-    When "launching with force and capturing the failure"
-    error = begin
-      AiFlow::Agent.new(executor: executor).launch(prompt: "p", workdir: dir, command: AiFlow::Command::Edit.new, force: true)
-      nil
-    rescue AiFlow::Agent::Error => e
-      e
-    end
-
-    Then
-    T.must(error).message.include?("see the streamed agent log above")
-
-    Cleanup
-    FileUtils.rm_rf(dir)
-  end
-
-  test "a protocol failure surfaces as an Agent::Error naming the broken method" do
-    Given "a server that errors the prompt request"
-    dir = Dir.mktmpdir("ai-flow-agent-test-")
-    server = FakeAcpServer.new(error_on: { "session/prompt" => "session exploded" })
-    executor = AcpFakeExecutor.new(server: server)
-
-    When "launching and capturing the failure"
-    error = begin
-      AiFlow::Agent.new(executor: executor).launch(prompt: "p", workdir: dir, command: AiFlow::Command::Ask.new)
-      nil
-    rescue AiFlow::Agent::Error => e
-      e
-    end
-
-    Then
-    T.must(error).message.include?("session/prompt")
-    T.must(error).message.include?("session exploded")
-
-    Cleanup
-    FileUtils.rm_rf(dir)
-  end
-
-  # cursor-agent 2026.10.22 sends Edit/grep/Find tool_calls before their
-  # arguments have streamed (bare title, empty rawInput) and the composed
-  # title on a later tool_call_update; completions carry rawOutput counts
-  # and exit codes (ai-flow#109 — captured via AcpClient, paths shortened).
+  # The live stream's tool shape (ai-flow#109, captured over ACP): Edit/grep/
+  # Find tool_calls arrive before their arguments have streamed (bare
+  # title, empty rawInput) and the composed title on a later
+  # tool_call_update; completions carry rawOutput counts and exit codes.
   PROBED_TOOL_STREAM = [
     { "sessionUpdate" => "tool_call", "toolCallId" => "tc_AoWw", "title" => "Read <dir>/greeting.rb", "kind" => "read",
       "status" => "pending", "rawInput" => { "path" => "<dir>/greeting.rb" }, "locations" => [{ "path" => "<dir>/greeting.rb" }] },
@@ -880,14 +399,12 @@ class AiFlow::AgentTest < Minitest::Test
   ].freeze
 
   test "late-titled tool calls get an enriched line and completions an outcome line (ai-flow#109)" do
-    Given "the probed cursor-agent stream: two interleaved edits, a grep, a find, a shell command"
+    Given "the probed stream relayed by dev: two interleaved edits, a grep, a find, a shell command"
     dir = Dir.mktmpdir("ai-flow-agent-test-")
-    executor = AcpFakeExecutor.new(server: FakeAcpServer.new(updates: PROBED_TOOL_STREAM))
+    executor = DevAgentExecutor.new(stream_lines: turn(tools: PROBED_TOOL_STREAM))
 
     When "launching"
-    output = capture_agent_stdout do
-      AiFlow::Agent.new(executor: executor).launch(prompt: "p", workdir: dir, command: AiFlow::Command::Build.new)
-    end
+    output = capture_agent_stdout { launch(executor, dir, command: AiFlow::Command::Build.new, force: true) }
     tool_lines = output.lines.map(&:chomp).select { |line| line.start_with?("[/build] → ", "[/build] ✓ ") }
 
     Then "one line per tool call as it arrives, the composed title when it lands, counts and exit codes on completion"
@@ -913,581 +430,303 @@ class AiFlow::AgentTest < Minitest::Test
     FileUtils.rm_rf(dir)
   end
 
-  test "a tool_call_update repeating the printed title adds no line" do
-    Given "an update whose title matches what tool_call already rendered"
+  test "a tool_call_update repeating the printed title adds no line; a titleless tool call renders its kind; unknown kinds render nothing" do
+    Given "three such updates"
     dir = Dir.mktmpdir("ai-flow-agent-test-")
-    server = FakeAcpServer.new(updates: [
+    executor = DevAgentExecutor.new(stream_lines: turn(tools: [
       { "sessionUpdate" => "tool_call", "toolCallId" => "tc_1", "title" => "Read a.rb", "kind" => "read", "rawInput" => { "path" => "a.rb" } },
       { "sessionUpdate" => "tool_call_update", "toolCallId" => "tc_1", "title" => "Read a.rb", "status" => "in_progress" },
       { "sessionUpdate" => "tool_call_update", "toolCallId" => "tc_1", "status" => "completed", "rawOutput" => { "content" => "x" } },
-    ])
-    executor = AcpFakeExecutor.new(server: server)
+      { "sessionUpdate" => "tool_call", "kind" => "search", "title" => "" },
+      { "sessionUpdate" => "some_future_kind", "payload" => 1 },
+      { "sessionUpdate" => "agent_message_chunk", "content" => { "type" => "text", "text" => "partial" } },
+    ]))
 
     When "launching"
-    output = capture_agent_stdout do
-      AiFlow::Agent.new(executor: executor).launch(prompt: "p", workdir: dir, command: AiFlow::Command::Ask.new)
-    end
+    output = capture_agent_stdout { launch(executor, dir) }
 
-    Then "one arrow line, no outcome line for a read"
+    Then
     output.scan("[/ask] → Read a.rb").size == 1
     !output.include?("[/ask] ✓")
-
-    Cleanup
-    FileUtils.rm_rf(dir)
-  end
-
-  test "a titleless tool call renders its kind" do
-    Given "a tool_call update with no title"
-    dir = Dir.mktmpdir("ai-flow-agent-test-")
-    server = FakeAcpServer.new(updates: [
-      { "sessionUpdate" => "tool_call", "kind" => "search", "title" => "" },
-    ])
-    executor = AcpFakeExecutor.new(server: server)
-
-    When "launching"
-    output = capture_agent_stdout do
-      AiFlow::Agent.new(executor: executor).launch(prompt: "p", workdir: dir, command: AiFlow::Command::Ask.new)
-    end
-
-    Then
     output.include?("[/ask] → search")
+    !output.include?("some_future_kind")
+    !output.include?("partial")
 
     Cleanup
     FileUtils.rm_rf(dir)
   end
 
-  test "a missing agent CLI raises the install pointer" do
-    Given "an executor that fails the spawn with ENOENT"
+  test "skill and rule reads render as knowledge lines and accumulate deduped; non-read calls under those paths stay generic" do
+    Given "reads of a skill and a rule, a repeat, and a grep under the skills dir"
     dir = Dir.mktmpdir("ai-flow-agent-test-")
-    executor = EnoentAcpExecutor.new
-
-    When "launching and capturing the failure"
-    error = begin
-      AiFlow::Agent.new(executor: executor).launch(prompt: "p", workdir: dir, command: AiFlow::Command::Ask.new)
-      nil
-    rescue AiFlow::Agent::Error => e
-      e
-    end
-
-    Then
-    T.must(error).message.include?("agent CLI not found")
-
-    Cleanup
-    FileUtils.rm_rf(dir)
-  end
-
-  test "a spawn that dies before initialize is told by what it printed and its exit status" do
-    Given "a container whose docker exec failed to start, said on stdout, exit 1"
-    dir = Dir.mktmpdir("ai-flow-agent-test-")
-    executor = DyingContainerAcpExecutor.new(lines: ["Error response from daemon: container abc is not running"], status: 1)
-
-    When "launching and capturing the failure"
-    error = begin
-      AiFlow::Agent.new(executor: executor).launch(prompt: "p", workdir: dir, command: AiFlow::Command::Ask.new)
-      nil
-    rescue AiFlow::Agent::Error => e
-      e
-    end
-
-    Then
-    T.must(error).message ==
-      "agent run failed: agent ended the stream during initialize; it printed: Error response from daemon: container abc is not running; exit 1"
-
-    Cleanup
-    FileUtils.rm_rf(dir)
-  end
-
-  test "docker's own not-found — on stdout, exit 127 — is the install pointer too, naming the container as where the CLI was looked for" do
-    Given "a container whose PATH has no cursor-agent"
-    dir = Dir.mktmpdir("ai-flow-agent-test-")
-    executor = DyingContainerAcpExecutor.new(
-      lines: ["OCI runtime exec failed: exec failed: unable to start container process: exec: \"cursor-agent\": executable file not found in $PATH\r"],
-      status: 127,
-    )
-
-    When "launching and capturing the failure"
-    error = begin
-      AiFlow::Agent.new(executor: executor).launch(prompt: "p", workdir: dir, command: AiFlow::Command::Ask.new)
-      nil
-    rescue AiFlow::Agent::Error => e
-      e
-    end
-
-    Then
-    T.must(error).message.include?("agent CLI not found in the project's container")
-    T.must(error).message.include?("cursor-cli")
-
-    Cleanup
-    FileUtils.rm_rf(dir)
-  end
-
-  test "launch runs the agent through the isolation seam" do
-    Given "an agent over the fake ACP executor"
-    dir = Dir.mktmpdir("ai-flow-agent-test-")
-    executor = AcpFakeExecutor.new
+    executor = DevAgentExecutor.new(stream_lines: turn(tools: [
+      { "sessionUpdate" => "tool_call", "toolCallId" => "t1", "kind" => "read", "title" => "Read SKILL.md",
+        "locations" => [{ "path" => "/home/u/.cursor/skills/test-hygiene/SKILL.md" }] },
+      { "sessionUpdate" => "tool_call", "toolCallId" => "t2", "kind" => "read", "title" => "Read rule",
+        "rawInput" => { "path" => "#{dir}/.cursor/rules/learnings-index.mdc" } },
+      { "sessionUpdate" => "tool_call", "toolCallId" => "t3", "kind" => "read", "title" => "Read SKILL.md",
+        "locations" => [{ "path" => "/home/u/.cursor/skills/test-hygiene/SKILL.md" }] },
+      { "sessionUpdate" => "tool_call", "toolCallId" => "t4", "kind" => "search", "title" => "grep skills",
+        "locations" => [{ "path" => "/home/u/.cursor/skills/test-hygiene/" }] },
+    ]))
+    agent = AiFlow::Agent.new(executor: executor, path: "")
 
     When "launching"
-    AiFlow::Agent.new(executor: executor).launch(prompt: "p", workdir: dir, command: AiFlow::Command::Ask.new)
-
-    Then "the one duplex call asked for isolation (a no-op when it is off)"
-    executor.isolates == [true]
-
-    Cleanup
-    FileUtils.rm_rf(dir)
-  end
-
-  test "the spawn posture line names the agent user when isolated, the dispatcher otherwise" do
-    Given "one executor reporting an isolation and one bare"
-    dir = Dir.mktmpdir("ai-flow-agent-test-")
-    isolated = IsolationReportingAcpExecutor.new
-    bare = AcpFakeExecutor.new
-
-    When "launching under both"
-    isolated_out = capture_agent_stdout do
-      AiFlow::Agent.new(executor: isolated).launch(prompt: "p", workdir: dir, command: AiFlow::Command::Ask.new)
-    end
-    bare_out = capture_agent_stdout do
-      AiFlow::Agent.new(executor: bare).launch(prompt: "p", workdir: dir, command: AiFlow::Command::Ask.new)
-    end
-
-    Then "the run log states who executed the pass"
-    isolated_out.include?("ai-flow agent spawn (/ask): user=ai-agent (plans#26) transport=acp")
-    bare_out.include?("ai-flow agent spawn (/ask): user=(dispatcher) transport=acp")
-
-    Cleanup
-    FileUtils.rm_rf(dir)
-  end
-
-  test "the spawn posture line names the container under the container strategy (plans#61)" do
-    Given "an executor reporting the container strategy"
-    dir = Dir.mktmpdir("ai-flow-agent-test-")
-    executor = ContainerReportingAcpExecutor.new
-
-    When "launching"
-    out = capture_agent_stdout do
-      AiFlow::Agent.new(executor: executor).launch(prompt: "p", workdir: dir, command: AiFlow::Command::Ask.new)
-    end
-
-    Then "the run log says where the pass ran, with no OS user to name"
-    out.include?("ai-flow agent spawn (/ask): container (plans#61) transport=acp")
-
-    Cleanup
-    FileUtils.rm_rf(dir)
-  end
-
-  test "a silent failure points at the streamed log" do
-    Given "a cancelled turn with no text and no stderr"
-    dir = Dir.mktmpdir("ai-flow-agent-test-")
-    executor = AcpFakeExecutor.new(server: FakeAcpServer.new(result_text: "", stop_reason: "cancelled"))
-
-    When "launching and capturing the failure"
-    error = begin
-      AiFlow::Agent.new(executor: executor).launch(prompt: "p", workdir: dir, command: AiFlow::Command::Ask.new)
-      nil
-    rescue AiFlow::Agent::Error => e
-      e
-    end
+    output = capture_agent_stdout { launch(executor, dir, agent: agent) }
 
     Then
-    T.must(error).message.include?("see the streamed agent log above")
+    agent.knowledge_applied == ["test-hygiene", "learnings-index"]
+    output.scan("[/ask] knowledge: test-hygiene").size == 2
+    output.include?("[/ask] → grep skills")
 
     Cleanup
     FileUtils.rm_rf(dir)
   end
 
-  # ---- permission policy (plans#33, decision 2) ----
-
-  test "a force launch answers allow to a mutating permission request" do
-    Given "a server that asks permission for an execute tool"
+  test "WANTED lines in the result collect as declared wants and are stripped from the returned text; wants dedupe across launches" do
+    Given "two turns ending on the same want"
     dir = Dir.mktmpdir("ai-flow-agent-test-")
-    server = FakeAcpServer.new(permission_requests: [
-      { "toolCall" => { "title" => "$ rake test", "kind" => "execute" },
-        "options" => FakeAcpServer::DEFAULT_PERMISSION_OPTIONS },
-    ])
-    executor = AcpFakeExecutor.new(server: server)
-
-    When "launching with force"
-    AiFlow::Agent.new(executor: executor)
-      .launch(prompt: "p", workdir: dir, command: AiFlow::Command::Edit.new, force: true)
-
-    Then "the boundary is the OS user, not the tool gate"
-    server.permission_answers == ["allow-once"]
-
-    Cleanup
-    FileUtils.rm_rf(dir)
-  end
-
-  test "a non-force launch rejects mutating kinds and allows reads" do
-    Given "a server asking for an execute and a read"
-    dir = Dir.mktmpdir("ai-flow-agent-test-")
-    server = FakeAcpServer.new(permission_requests: [
-      { "toolCall" => { "title" => "$ rm -rf build", "kind" => "execute" },
-        "options" => FakeAcpServer::DEFAULT_PERMISSION_OPTIONS },
-      { "toolCall" => { "title" => "Read secrets.yml", "kind" => "read" },
-        "options" => FakeAcpServer::DEFAULT_PERMISSION_OPTIONS },
-    ])
-    executor = AcpFakeExecutor.new(server: server)
-
-    When "launching without force"
-    AiFlow::Agent.new(executor: executor).launch(prompt: "p", workdir: dir, command: AiFlow::Command::Ask.new)
-
-    Then
-    server.permission_answers == ["reject-once", "allow-once"]
-
-    Cleanup
-    FileUtils.rm_rf(dir)
-  end
-
-  test "a non-force launch fails closed on unknown tool kinds" do
-    Given "a permission request whose kind the allowlist has never seen"
-    dir = Dir.mktmpdir("ai-flow-agent-test-")
-    server = FakeAcpServer.new(permission_requests: [
-      { "toolCall" => { "title" => "Mystery operation", "kind" => "quantum_entangle" },
-        "options" => FakeAcpServer::DEFAULT_PERMISSION_OPTIONS },
-    ])
-    executor = AcpFakeExecutor.new(server: server)
-    agent = AiFlow::Agent.new(executor: executor)
-
-    When "launching without force"
-    agent.launch(prompt: "p", workdir: dir, command: AiFlow::Command::Ask.new)
-
-    Then "unknown means rejected — and surfaced, not silent"
-    server.permission_answers == ["reject-once"]
-    agent.wants.map(&:subject) == ["Mystery operation"]
-
-    Cleanup
-    FileUtils.rm_rf(dir)
-  end
-
-  # ---- denial surfacing (plans#33) ----
-
-  test "an isolated launch appends the WANTED contract to the prompt" do
-    Given "an isolation-reporting executor"
-    dir = Dir.mktmpdir("ai-flow-agent-test-")
-    executor = IsolationReportingAcpExecutor.new
-
-    When "launching"
-    AiFlow::Agent.new(executor: executor).launch(prompt: "do the task", workdir: dir, command: AiFlow::Command::Ask.new)
-
-    Then "the session prompt carries the task and the contract"
-    T.must(executor.server.prompt_texts.fetch(0)).start_with?("do the task")
-    T.must(executor.server.prompt_texts.fetch(0)).include?("WANTED: <path or capability>")
-
-    Cleanup
-    FileUtils.rm_rf(dir)
-  end
-
-  test "a non-isolated launch sends the prompt untouched" do
-    Given "a plain executor (no isolation)"
-    dir = Dir.mktmpdir("ai-flow-agent-test-")
-    executor = AcpFakeExecutor.new
-
-    When "launching"
-    AiFlow::Agent.new(executor: executor).launch(prompt: "do the task", workdir: dir, command: AiFlow::Command::Ask.new)
-
-    Then "the prompt is exactly the caller's"
-    executor.server.prompt_texts == ["do the task"]
-
-    Cleanup
-    FileUtils.rm_rf(dir)
-  end
-
-  test "WANTED lines in the result collect as wants and are stripped from the returned text" do
-    Given "a result carrying a want between answer lines"
-    dir = Dir.mktmpdir("ai-flow-agent-test-")
-    server = FakeAcpServer.new(
-      result_text: "done the work\nWANTED: /etc/hosts — needed to inspect DNS overrides\nall tests pass",
-    )
-    executor = AcpFakeExecutor.new(server: server)
-    agent = AiFlow::Agent.new(executor: executor)
-
-    When "launching"
-    text = agent.launch(prompt: "p", workdir: dir, command: AiFlow::Command::Ask.new)
-
-    Then "the want is collected and the returned text no longer carries it"
-    agent.wants.map(&:subject) == ["/etc/hosts"]
-    agent.wants.map(&:reason) == ["needed to inspect DNS overrides"]
-    agent.wants.map(&:channel) == [:declared]
-    text == "done the work\nall tests pass"
-
-    Cleanup
-    FileUtils.rm_rf(dir)
-  end
-
-  test "wants accumulate deduped across launches" do
-    Given "two launches declaring the same want"
-    dir = Dir.mktmpdir("ai-flow-agent-test-")
-    executor = AcpFakeExecutor.new(server: FakeAcpServer.new(result_text: "WANTED: jq — parse"))
-    agent = AiFlow::Agent.new(executor: executor)
+    text = "Did what I could.\nWANTED: /opt/secret — to read the config"
+    executor = DevAgentExecutor.new(stream_lines: turn(text: text))
+    agent = AiFlow::Agent.new(executor: executor, path: "")
 
     When "launching twice"
-    agent.launch(prompt: "p", workdir: dir, command: AiFlow::Command::Ask.new)
-    agent.launch(prompt: "p", workdir: dir, command: AiFlow::Command::Ask.new)
-
-    Then "one want survives"
-    agent.wants.length == 1
-
-    Cleanup
-    FileUtils.rm_rf(dir)
-  end
-
-  test "denial signatures in tool output collect as observed wants" do
-    Given "a tool_call_update whose output hit a permission wall"
-    dir = Dir.mktmpdir("ai-flow-agent-test-")
-    server = FakeAcpServer.new(updates: [
-      { "sessionUpdate" => "tool_call_update", "toolCallId" => "t1", "status" => "completed",
-        "content" => [{ "type" => "content",
-                        "content" => { "type" => "text", "text" => "ls: /Users/Shared/dev/ddc: Permission denied" } }] },
-      { "sessionUpdate" => "agent_message_chunk", "content" => { "type" => "text", "text" => "done" } },
-    ])
-    executor = AcpFakeExecutor.new(server: server)
-    agent = AiFlow::Agent.new(executor: executor)
-
-    When "launching"
-    text = agent.launch(prompt: "p", workdir: dir, command: AiFlow::Command::Ask.new)
-
-    Then "the denial is an observed want and the answer is untouched"
-    agent.wants.map(&:subject) == ["/Users/Shared/dev/ddc"]
-    agent.wants.map(&:channel) == [:observed]
-    text == "done"
-
-    Cleanup
-    FileUtils.rm_rf(dir)
-  end
-
-  test "denials in rawOutput stderr collect too — the live CLI's actual shape (probed 2026-09-12)" do
-    Given "a tool_call_update carrying the denial in rawOutput, not content blocks"
-    dir = Dir.mktmpdir("ai-flow-agent-test-")
-    server = FakeAcpServer.new(updates: [
-      { "sessionUpdate" => "tool_call_update", "toolCallId" => "t1", "status" => "completed",
-        "rawOutput" => { "exitCode" => 1, "stdout" => "",
-                         "stderr" => "cat: /opt/blocked/file.txt: Permission denied\n" } },
-      { "sessionUpdate" => "agent_message_chunk", "content" => { "type" => "text", "text" => "done" } },
-    ])
-    executor = AcpFakeExecutor.new(server: server)
-    agent = AiFlow::Agent.new(executor: executor)
-
-    When "launching"
-    agent.launch(prompt: "p", workdir: dir, command: AiFlow::Command::Ask.new)
+    results = quietly { [launch(executor, dir, agent: agent), launch(executor, dir, agent: agent)] }
 
     Then
-    agent.wants.map(&:subject) == ["/opt/blocked/file.txt"]
-    agent.wants.map(&:channel) == [:observed]
-
-    Cleanup
-    FileUtils.rm_rf(dir)
-  end
-
-  test "an observed denial never duplicates a declared want on the same subject" do
-    Given "the same path denied in tool output and declared WANTED"
-    dir = Dir.mktmpdir("ai-flow-agent-test-")
-    server = FakeAcpServer.new(
-      updates: [
-        { "sessionUpdate" => "tool_call_update", "toolCallId" => "t1", "status" => "completed",
-          "content" => [{ "type" => "content",
-                          "content" => { "type" => "text", "text" => "cat: /etc/hosts: Permission denied" } }] },
-        { "sessionUpdate" => "agent_message_chunk",
-          "content" => { "type" => "text", "text" => "WANTED: /etc/hosts — DNS overrides\ndone" } },
-      ],
-    )
-    executor = AcpFakeExecutor.new(server: server)
-    agent = AiFlow::Agent.new(executor: executor)
-
-    When "launching"
-    agent.launch(prompt: "p", workdir: dir, command: AiFlow::Command::Ask.new)
-
-    Then "one want per subject; the declared channel wins the slot"
-    agent.wants.map(&:subject) == ["/etc/hosts"]
+    results == ["Did what I could.", "Did what I could."]
+    agent.wants.map(&:subject) == ["/opt/secret"]
     agent.wants.map(&:channel) == [:declared]
 
     Cleanup
     FileUtils.rm_rf(dir)
   end
 
-  test "stdout of a command that exited 0 is never a denial" do
-    Given "a grep that succeeded and printed a source comment mentioning EPERM " \
-          "(snappy's bin/test-integration.sh, caught live on snappy#189's /build)"
+  test "denial signatures in tool output collect as observed wants: #{name}" do
+    Given "a tool_call_update carrying a denial where the live CLI puts it"
     dir = Dir.mktmpdir("ai-flow-agent-test-")
-    server = FakeAcpServer.new(updates: [
-      { "sessionUpdate" => "tool_call_update", "toolCallId" => "t1", "status" => "completed",
-        "rawOutput" => { "exitCode" => 0, "stderr" => "",
-                         "stdout" => "bin/test-integration.sh:28:# or the next lane's rm -rf /x fails with EPERM.\n" } },
-      { "sessionUpdate" => "agent_message_chunk", "content" => { "type" => "text", "text" => "done" } },
-    ])
-    executor = AcpFakeExecutor.new(server: server)
-    agent = AiFlow::Agent.new(executor: executor)
+    executor = DevAgentExecutor.new(stream_lines: turn(tools: [payload]))
+    agent = AiFlow::Agent.new(executor: executor, path: "")
 
     When "launching"
-    agent.launch(prompt: "p", workdir: dir, command: AiFlow::Command::Ask.new)
-
-    Then "the command hit no wall, so nothing it printed is a want"
-    agent.wants.empty?
-
-    Cleanup
-    FileUtils.rm_rf(dir)
-  end
-
-  test "stderr of a command that exited 0 still collects — a denial upstream of a pipe" do
-    Given "`cat /denied | head`: the pipeline's exit is head's, the denial is on stderr"
-    dir = Dir.mktmpdir("ai-flow-agent-test-")
-    server = FakeAcpServer.new(updates: [
-      { "sessionUpdate" => "tool_call_update", "toolCallId" => "t1", "status" => "completed",
-        "rawOutput" => { "exitCode" => 0, "stdout" => "",
-                         "stderr" => "cat: /opt/blocked/file.txt: Permission denied\n" } },
-      { "sessionUpdate" => "agent_message_chunk", "content" => { "type" => "text", "text" => "done" } },
-    ])
-    executor = AcpFakeExecutor.new(server: server)
-    agent = AiFlow::Agent.new(executor: executor)
-
-    When "launching"
-    agent.launch(prompt: "p", workdir: dir, command: AiFlow::Command::Ask.new)
+    capture_agent_stdout { launch(executor, dir, agent: agent) }
 
     Then
-    agent.wants.map(&:subject) == ["/opt/blocked/file.txt"]
+    agent.wants.map(&:subject) == subjects
+    agent.wants.map(&:channel) == subjects.map { :observed }
+
+    Cleanup
+    FileUtils.rm_rf(dir)
+
+    Where
+    name                  | payload | subjects
+    "a content block"     | { "sessionUpdate" => "tool_call_update", "toolCallId" => "t1", "status" => "completed", "content" => [{ "type" => "content", "content" => { "type" => "text", "text" => "ls: /Users/Shared/dev/ddc: Permission denied" } }] } | ["/Users/Shared/dev/ddc"]
+    "rawOutput stderr"    | { "sessionUpdate" => "tool_call_update", "toolCallId" => "t1", "status" => "completed", "rawOutput" => { "exitCode" => 1, "stdout" => "", "stderr" => "ls: /Users/Shared/dev/ddc: Permission denied" } } | ["/Users/Shared/dev/ddc"]
+    "stdout of exit 0"    | { "sessionUpdate" => "tool_call_update", "toolCallId" => "t1", "status" => "completed", "rawOutput" => { "exitCode" => 0, "stdout" => "ls: /Users/Shared/dev/ddc: Permission denied", "stderr" => "" } } | []
+    "stderr of exit 0"    | { "sessionUpdate" => "tool_call_update", "toolCallId" => "t1", "status" => "completed", "rawOutput" => { "exitCode" => 0, "stdout" => "", "stderr" => "ls: /Users/Shared/dev/ddc: Permission denied" } } | ["/Users/Shared/dev/ddc"]
+  end
+
+  test "an observed denial never duplicates a declared want on the same subject — the declared reason wins" do
+    Given "a denial in tool output and a WANTED line for the same path"
+    dir = Dir.mktmpdir("ai-flow-agent-test-")
+    executor = DevAgentExecutor.new(stream_lines: turn(
+      tools: [{ "sessionUpdate" => "tool_call_update", "toolCallId" => "t1", "status" => "completed",
+                "rawOutput" => { "exitCode" => 1, "stderr" => "cat: /opt/secret: Permission denied" } }],
+      text: "WANTED: /opt/secret — the config lives there",
+    ))
+    agent = AiFlow::Agent.new(executor: executor, path: "")
+
+    When "launching"
+    capture_agent_stdout { launch(executor, dir, agent: agent) }
+
+    Then
+    agent.wants.size == 1
+    agent.wants.first&.channel == :declared
+    agent.wants.first&.reason == "the config lives there"
 
     Cleanup
     FileUtils.rm_rf(dir)
   end
 
-  test "a rejected permission request records as an observed want with the request's context" do
-    Given "a non-force launch that gets asked for a mutating tool"
+  test "dev's decision events: an allow counts the tool; a rejection records an observed want with the request's context" do
+    Given "a turn where dev allowed one request and rejected another"
     dir = Dir.mktmpdir("ai-flow-agent-test-")
-    server = FakeAcpServer.new(permission_requests: [
-      { "toolCall" => { "title" => "$ chmod 777 /etc", "kind" => "execute" },
-        "options" => FakeAcpServer::DEFAULT_PERMISSION_OPTIONS },
+    executor = DevAgentExecutor.new(stream_lines: [
+      ev("start", provider: "cursor", model: "m", model_source: "default", resume: nil),
+      ev("decision", kind: "read", title: "Read a.rb", decision: "allow"),
+      ev("decision", kind: "execute", title: "`rm -rf build`", decision: "reject"),
+      ev("end", session: "s1", stop_reason: "end_turn", model: "m", resumes: 0, text: "done"),
     ])
-    executor = AcpFakeExecutor.new(server: server)
-    agent = AiFlow::Agent.new(executor: executor)
+    agent = AiFlow::Agent.new(executor: executor, path: "")
 
-    When "launching without force"
-    agent.launch(prompt: "p", workdir: dir, command: AiFlow::Command::Ask.new)
+    When "launching"
+    output = capture_agent_stdout { launch(executor, dir, agent: agent) }
 
-    Then "the deny-with-context is a WANTED carrier"
-    server.permission_answers == ["reject-once"]
-    agent.wants.map(&:subject) == ["$ chmod 777 /etc"]
-    agent.wants.map(&:channel) == [:observed]
-    agent.wants.map(&:reason) == ["permission request rejected (non-force pass)"]
+    Then
+    output.include?("[/ask] permission: allow read (Read a.rb)")
+    output.include?("[/ask] permission: reject execute (`rm -rf build`)")
+    agent.wants.map(&:subject) == ["`rm -rf build`"]
+    agent.wants.first&.reason == "permission request rejected (non-force pass)"
 
     Cleanup
     FileUtils.rm_rf(dir)
   end
 
-  test "no mcp: section: no policy commands at all" do
-    Given "a workdir whose config never mentions mcp"
+  test "dev's resume events count as transport resumes; notices and raw lines print as they come" do
+    Given "a turn dev resumed twice, picking up an earlier session, with a notice and a stray line"
     dir = Dir.mktmpdir("ai-flow-agent-test-")
-    executor = McpAcpExecutor.new(list_lines: ["unreal-mcp: not loaded (needs approval)\n"])
+    executor = DevAgentExecutor.new(stream_lines: [
+      ev("start", provider: "cursor", model: "m", model_source: "default", resume: "s0"),
+      ev("resume", attempt: 1, error: "ConnectError: [unavailable] read ECONNRESET", backoff_seconds: 2),
+      "a line of another shape",
+      ev("notice", text: "MCP server unreal-mcp disabled by dev.yml"),
+      ev("resume", attempt: 2, error: "ConnectError: [unavailable] read ECONNRESET", backoff_seconds: 4),
+      ev("end", session: "s1", stop_reason: "end_turn", model: "m", resumes: 2, text: "done"),
+    ])
+    agent = AiFlow::Agent.new(executor: executor, path: "")
 
     When "launching"
-    AiFlow::Agent.new(executor: executor).launch(prompt: "p", workdir: dir, command: AiFlow::Command::Build.new)
+    output = capture_agent_stdout { launch(executor, dir, agent: agent) }
 
-    Then "the launch never shells to the mcp CLI — approval already defaults closed"
-    executor.stream_calls.empty?
+    Then
+    agent.transport_resumes == ["ConnectError: [unavailable] read ECONNRESET"] * 2
+    output.include?("[/ask] dev agent: provider cursor, model m (default), resuming session s0\n")
+    output.include?("[/ask] transport error (ConnectError: [unavailable] read ECONNRESET) — dev resumes the turn in-session (resume 1) in 2s")
+    output.include?("[/ask] dev agent: MCP server unreal-mcp disabled by dev.yml")
+    output.include?("a line of another shape\n")
 
     Cleanup
     FileUtils.rm_rf(dir)
   end
 
-  test "an explicit empty allowlist actively disables every visible server (deny-all)" do
-    Given "mcp: {allow: []} and two visible servers"
+  test "a failed run raises with dev's stderr and the stop reason; silent failures point at the log" do
+    Given "three failing devs"
     dir = Dir.mktmpdir("ai-flow-agent-test-")
-    write_config(dir, "mcp:\n  allow: []\n")
-    executor = McpAcpExecutor.new(
-      list_lines: ["unreal-mcp: not loaded (needs approval)\n", "other: Error: Connection failed\n"],
-    )
+    told = DevAgentExecutor.new(stream_lines: [
+      ev("end", session: "s1", stop_reason: "refusal", model: "m", resumes: 0, text: "I cannot"),
+    ], stream_ok: false, stream_err: "dev: agent stopped: refusal\n")
+    textual = DevAgentExecutor.new(stream_lines: [
+      ev("end", session: "s1", stop_reason: "max_tokens", model: "m", resumes: 0, text: "Error: Upgrade your plan to continue"),
+    ], stream_ok: false)
+    silent = DevAgentExecutor.new(stream_ok: false)
 
-    When "launching"
-    AiFlow::Agent.new(executor: executor).launch(prompt: "p", workdir: dir, command: AiFlow::Command::Build.new)
-    actions = executor.stream_calls.map { |call| call[:argv][1..] }
+    When "launching each"
+    told_error = assert_raises(AiFlow::Agent::Error) { capture_agent_stdout { launch(told, dir) } }
+    textual_error = assert_raises(AiFlow::Agent::Error) { capture_agent_stdout { launch(textual, dir) } }
+    silent_error = assert_raises(AiFlow::Agent::Error) { capture_agent_stdout { launch(silent, dir) } }
 
-    Then "every server is disabled — status colons never confuse the name parse"
-    actions == [%w[mcp list], %w[mcp disable unreal-mcp], %w[mcp disable other]]
+    Then
+    told_error.message == "agent run failed: (stop: refusal) dev: agent stopped: refusal"
+    textual_error.message == "agent run failed: (stop: max_tokens) Error: Upgrade your plan to continue"
+    silent_error.message == "agent run failed: see the streamed agent log above"
 
     Cleanup
     FileUtils.rm_rf(dir)
   end
 
-  test "allowlisted servers are enabled (= approved), the rest disabled, under the agent's own seam" do
-    Given "an allowlist naming one of two servers"
+  test "a dev without the verb is refused with the install line: #{name}" do
+    Given "what the spawn said"
     dir = Dir.mktmpdir("ai-flow-agent-test-")
-    write_config(dir, "mcp:\n  allow: [unreal-mcp]\n")
-    executor = McpAcpExecutor.new(
-      list_lines: ["unreal-mcp: not loaded (needs approval)\n", "other: ready\n"],
-    )
+    executor = DevAgentExecutor.new(stream_ok: ok, stream_err: stderr)
 
     When "launching"
-    AiFlow::Agent.new(executor: executor).launch(prompt: "p", workdir: dir, command: AiFlow::Command::Build.new)
-    actions = executor.stream_calls.map { |call| call[:argv][1..] }
+    capture_agent_stdout { launch(executor, dir) }
 
-    Then "enable for the allowed, disable for the rest — all isolated, all in the workdir"
-    actions == [%w[mcp list], %w[mcp enable unreal-mcp], %w[mcp disable other]]
-    executor.stream_calls.all? { |call| call[:isolate] == true }
-    executor.stream_calls.all? { |call| call[:chdir] == dir }
+    Then
+    e = raises AiFlow::Agent::DevVerbMissingError
+    e.message.include?("which this runner's dev lacks (#{stderr.lines.first&.strip})")
+    e.message.include?("`brew install d3mlabs/d3mlabs/dev`")
+
+    Cleanup
+    FileUtils.rm_rf(dir)
+
+    Where
+    name                 | stderr                                                  | ok
+    "an older dev"       | "dev: Command 'agent run' not found\n"                  | true
+    "an older dev, bare" | "dev: Command 'agent' not found\nrun `dev help`\n"      | false
+    "no dev at all"      | "No such file or directory - dev\n"                     | false
+  end
+
+  test "a mutating pass whose turn made no tool call raises, carrying the agent's text — an answer, not work (dev#860)" do
+    Given "a force pass whose turn only spoke"
+    dir = Dir.mktmpdir("ai-flow-agent-test-")
+    spoke = DevAgentExecutor.new(stream_lines: turn(text: "Upgrade your plan to continue", tools: []))
+    mute = DevAgentExecutor.new(stream_lines: turn(text: "", tools: []))
+    worked = DevAgentExecutor.new(stream_lines: turn(text: "edited", tools: [
+      { "sessionUpdate" => "tool_call", "toolCallId" => "t1", "title" => "Edit a.rb", "kind" => "edit" },
+    ]))
+
+    When "launching each as /build --force, and the first as a non-force /ask"
+    spoke_error = assert_raises(AiFlow::Agent::Error) do
+      capture_agent_stdout { launch(spoke, dir, command: AiFlow::Command::Build.new, force: true) }
+    end
+    mute_error = assert_raises(AiFlow::Agent::Error) do
+      capture_agent_stdout { launch(mute, dir, command: AiFlow::Command::Build.new, force: true) }
+    end
+    worked_text = quietly { launch(worked, dir, command: AiFlow::Command::Build.new, force: true) }
+    asked_text = quietly { launch(spoke, dir) }
+
+    Then
+    spoke_error.message == "agent run made no tool call on a pass meant to change the checkout — an answer, not work: Upgrade your plan to continue"
+    mute_error.message.end_with?("an answer, not work: see the streamed agent log above")
+    worked_text == "edited"
+    asked_text == "Upgrade your plan to continue"
 
     Cleanup
     FileUtils.rm_rf(dir)
   end
 
-  test "a failed mcp list warns and proceeds — the pass still runs, tool-less" do
-    Given "an mcp-configured repo whose list call fails"
+  test "an isolated launch appends the WANTED contract to the prompt and names the posture; a plain one sends it untouched" do
+    Given "a host-user executor, a container one, and a plain one"
     dir = Dir.mktmpdir("ai-flow-agent-test-")
-    write_config(dir, "mcp:\n  allow: [unreal-mcp]\n")
-    executor = McpAcpExecutor.new(fail_on: ["mcp list"])
-    agent = AiFlow::Agent.new(executor: executor)
+    host_user = HostUserDevAgentExecutor.new(stream_lines: turn)
+    container = ContainerDevAgentExecutor.new(stream_lines: turn)
+    plain = DevAgentExecutor.new(stream_lines: turn)
 
-    When "launching"
-    output = capture_agent_stdout do
-      agent.launch(prompt: "p", workdir: dir, command: AiFlow::Command::Build.new)
+    When "launching on each"
+    host_output = capture_agent_stdout { launch(host_user, dir, prompt: "do the task") }
+    container_output = capture_agent_stdout { launch(container, dir, prompt: "do the task") }
+    capture_agent_stdout { launch(plain, dir, prompt: "do the task") }
+
+    Then
+    host_user.prompt_seen&.start_with?("do the task\n\nPERMISSION BOUNDARIES: you run as the unprivileged user `ai-agent`")
+    host_user.prompt_seen&.include?("WANTED: <path or capability>")
+    host_output.include?("ai-flow agent spawn (/ask): user=ai-agent (plans#26) transport=dev agent run")
+    container.prompt_seen&.include?("you run inside the project's container")
+    container_output.include?("ai-flow agent spawn (/ask): container (plans#61) transport=dev agent run")
+    plain.prompt_seen == "do the task"
+
+    Cleanup
+    FileUtils.rm_rf(dir)
+  end
+
+  test "a bare `dev` is resolved through the dispatcher's PATH for the spawn sudo runs; the container keeps it bare; an unresolvable name stays bare" do
+    Given "a PATH dir holding an executable dev"
+    dir = Dir.mktmpdir("ai-flow-agent-test-")
+    bin = Dir.mktmpdir("ai-flow-agent-test-bin-")
+    dev = File.join(bin, "dev")
+    File.write(dev, "#!/bin/sh\n")
+    File.chmod(0o755, dev)
+    host_user = HostUserDevAgentExecutor.new(stream_lines: turn)
+    container = ContainerDevAgentExecutor.new(stream_lines: turn)
+    unresolved = HostUserDevAgentExecutor.new(stream_lines: turn)
+
+    When "launching through each"
+    capture_agent_stdout do
+      AiFlow::Agent.new(executor: host_user, path: bin).launch(prompt: "p", workdir: dir, command: AiFlow::Command::Ask.new)
+      AiFlow::Agent.new(executor: container, path: bin).launch(prompt: "p", workdir: dir, command: AiFlow::Command::Ask.new)
+      AiFlow::Agent.new(executor: unresolved, path: Dir.mktmpdir("ai-flow-agent-test-empty-")).launch(
+        prompt: "p", workdir: dir, command: AiFlow::Command::Ask.new,
+      )
     end
 
-    Then "no enable/disable is attempted, the warn line lands, the launch completes"
-    executor.stream_calls.size == 1
-    output.include?("mcp list failed")
-    output.include?("proceeding without policy")
+    Then
+    host_user.streams.first.argv.first == dev
+    container.streams.first.argv.first == "dev"
+    unresolved.streams.first.argv.first == "dev"
 
     Cleanup
     FileUtils.rm_rf(dir)
-  end
-
-  test "a failed enable warns and the remaining servers still converge" do
-    Given "two servers where the first one's enable fails"
-    dir = Dir.mktmpdir("ai-flow-agent-test-")
-    write_config(dir, "mcp:\n  allow: [unreal-mcp]\n")
-    executor = McpAcpExecutor.new(
-      list_lines: ["unreal-mcp: not loaded\n", "other: ready\n"],
-      fail_on: ["mcp enable"],
-    )
-    agent = AiFlow::Agent.new(executor: executor)
-
-    When "launching"
-    output = capture_agent_stdout do
-      agent.launch(prompt: "p", workdir: dir, command: AiFlow::Command::Build.new)
-    end
-
-    Then "the failure is named and the disable still happens"
-    output.include?("enable unreal-mcp failed — proceeding without it")
-    executor.stream_calls.map { |call| call[:argv][1..] }.include?(%w[mcp disable other])
-
-    Cleanup
-    FileUtils.rm_rf(dir)
-  end
-
-  test "policy memoizes per workdir: a second launch issues no mcp commands" do
-    Given "one agent, two launches in the same workdir"
-    dir = Dir.mktmpdir("ai-flow-agent-test-")
-    write_config(dir, "mcp:\n  allow: [unreal-mcp]\n")
-    executor = McpAcpExecutor.new(list_lines: ["unreal-mcp: not loaded\n"])
-    agent = AiFlow::Agent.new(executor: executor)
-
-    When "launching twice"
-    agent.launch(prompt: "p", workdir: dir, command: AiFlow::Command::Build.new)
-    first_pass = executor.stream_calls.size
-    agent.launch(prompt: "q", workdir: dir, command: AiFlow::Command::Build.new)
-
-    Then "the converge ran once"
-    first_pass == 2
-    executor.stream_calls.size == 2
-
-    Cleanup
-    FileUtils.rm_rf(dir)
+    FileUtils.rm_rf(bin)
   end
 end

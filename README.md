@@ -75,10 +75,9 @@ on memory (learning proposal PRs), never the surface's code.
 | --------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `/ask <question>`           | Read-only Q&A against the document + repo; standalone gets a reply, in a batch it lands in place.                                                                                                                    |
 | `/edit <instruction>`       | Edits the document as a file through one agent pass and one guarded PATCH, with interleaved results and a collapsed diff.                                                                                            |
-| `/split [--dry|--apply]`    | Two-phase plan/apply over sub-issues: `--dry` stages an editable `## Subtasks` yaml spec in the plan body, `--apply` executes it deterministically (per-subtask repo routing, `existing:` adoption); bare does both. |
-| `/build` (issue)            | Builds the plan into a PR on branch `ai/<n>-<slug>` — state-aware: refuses on a staged split spec, notes open sub-issues.                                                                                            |
+| `/split [--dry]`            | `dev plan split`: the agent proposes the plan's nodes from its body, dev stages and applies them as sub-issues with their edges; `--dry` stages only. Ends on the plan checks.                                       |
+| `/build` (issue)            | `dev plan build`: builds the plan's subtree — every node under it — and renders dev's stream as a panel edited in place; one comment to the requester when the tally lands. A leaf gets a one-row panel.              |
 | `/build [instruction]` (PR) | Iterates on the head branch, sweeping unresolved threads + fresh comments; replies per thread with disposition + commit link.                                                                                        |
-| `/build --split` (issue)    | Orchestrates `/build` across sub-issues in dependency waves — each wave fans out as one `/build` run per sub-issue, concurrent on the repo's runner slots — with a live checklist; skips undrivable nodes with warnings. |
 | `/learn [statement]`        | Captures durable learnings into a proposal PR — dictated, or a bare sweep of the surface's threads; never touches the surface's code.                                                                                |
 | `/learn --scan [context…]`  | Surveys the codebase + docs instead of a discussion: seeds/refreshes architecture digests and distills visible practices.                                                                                            |
 | `/learn --promote <slug>`   | Promotes a repo-local learning to the org knowledge repo — paired drafts: the org addition plus the repo-local removal.                                                                                              |
@@ -208,12 +207,12 @@ tool rather than a checkout: the version every consumer follows by its
 major, the `ai-flow` build target with its `release:` and `deploy: gh`
 channel, the two runner roles (`agent`, `orchestrator`) a host enrolls
 in and the `ai-flow-roles` target that publishes them as data
-(`bin/build_roles.rb` is its builder), and the agent CLI (`cursor-cli`,
-group `agent`, which the `ai-flow` target exports to every adopter's pin)
-beside the Ruby toolchain and gems. See *Releasing and deploying* under
+(`bin/build_roles.rb` is its builder), beside the Ruby toolchain and
+gems. No agent CLI: every agent pass is `dev agent run`, so the provider
+is dev's and ai-flow names no vendor. See *Releasing and deploying* under
 Development.
 - `lib/ai_flow/` — comment parsing, anchor resolution, the `Agent#launch`
-seam (the one place that invokes the `agent` CLI — swap the backend here),
+seam (the one place that runs `dev agent run --json` and renders its stream),
 GitHub API access via `gh`, the five command implementations, `Cli` (the
 executable's four commands), and `Adoption` (what `ai-flow adopt`
 converges and reports).
@@ -385,7 +384,7 @@ never overwritten — rotate with `gh secret set`). The by-hand equivalents:
    `ai-edit`, `ai-split`, `ai-build`, `ai-learn` (the reusable workflow's
    authorize job routes each command to `ai-<command>`), plus
    `ai-orchestrator`, the one label that names a host capability rather
-   than a command — `/build --split` routes to it (below). The defining
+   than a command — `/build` on an issue routes to it (below). The defining
    source of the vocabulary is this repo's `dev.yml`, under
    `runner_roles:`: the `agent` role carries the five command labels, the
    `ai-flow` runner group pinned to the two reusable workflows and
@@ -419,41 +418,33 @@ never overwritten — rotate with `gh secret set`). The by-hand equivalents:
    Unset means slot 1. The agent's gems need no per-slot state: they
    install into dev's per-project, per-Ruby gem home under the data root,
    which the agent user writes through the shared group, and the spawn
-   exports no gem or bundler key of its own. A `/build` that finds its persistent workspace held
-   anyway reports busy and exits clean (re-run when free); under
-   `/build --split` such a sub-issue is marked 🔒 for a human to look at
-   and its dependents wait.
-   `/build --split` fans each wave out as one `/build` run per sub-issue
-   (comments the App posts, dispatched like a human's, routed to
-   `ai-build` in the sub-issue's own repo — so every build slot a host
-   has goes to children, on whatever `ai-build` runners that repo can see:
-   its own repo-scoped ones, or an org group it was granted). The
-   orchestrator itself is API calls and sleep
-   for the plan's whole critical path, so it routes to **`ai-orchestrator`**
+   exports no gem or bundler key of its own. A `/learn` that finds its
+   persistent workspace held anyway reports busy and exits clean (re-run
+   when free).
+   `/build` on an issue is `dev plan build`: dev dispatches one job per
+   node of the plan, each in the node's own repo on whatever runners that
+   repo can see, and the command job itself is API calls and sleep for
+   the plan's whole critical path, so it routes to **`ai-orchestrator`**
    — a pool for an always-on thin box, many slots per host, no agent, no
-   agent user, no workspace; what it needs is what every dev runner host
-   has (dev, shadowenv, `gh`, brew on the runner user's PATH) — and gets a
-   six-hour job timeout where an agent run gets two. Without such a runner
-   a `/build --split` queues until one appears: GitHub shows only
-   `Requested labels: self-hosted, ai-orchestrator` and *Waiting for a
-   runner to pick up this job…* — the same lines whether the runners are
-   busy, offline, in a group that does not select the repo, or never
-   enrolled — and cancels after 24 hours. Check the org's Runners page for
-   an Idle runner carrying the label in the `ai-orchestrator` group the
-   first time ([plans#53](https://github.com/d3mlabs/plans/issues/53)).
-   That group is the pool's own, open to every repo in the org (dev
-   creates it at `register`) — unlike the `ai-flow` group of the agent
-   slots, which admits a repo only through `dev runner grant`.
+   agent user, no adopter checkout; what it needs is what every dev
+   runner host has (dev, shadowenv, `gh`, brew on the runner user's PATH)
+   — and gets a six-hour job timeout where an agent run gets two. Without
+   such a runner a `/build` on an issue queues until one appears: GitHub
+   shows only `Requested labels: self-hosted, ai-orchestrator` and
+   *Waiting for a runner to pick up this job…* — the same lines whether
+   the runners are busy, offline, in a group that does not select the
+   repo, or never enrolled — and cancels after 24 hours. Check the org's
+   Runners page for an Idle runner carrying the label in the
+   `ai-orchestrator` group the first time
+   ([plans#53](https://github.com/d3mlabs/plans/issues/53)). That group
+   is the pool's own, open to every repo in the org (dev creates it at
+   `register`) — unlike the `ai-flow` group of the agent slots, which
+   admits a repo only through `dev runner grant`.
 4. Make sure `dev` and shadowenv are on the runner service's PATH. The
-   Cursor `agent` CLI comes with the adopter's ai-flow pin: this repo's
-   `dependencies.rb` declares the `cursor-cli` cask in a group the
-   `ai-flow` target exports, so a release records it and the job's `dev
-   up` in the adopter's checkout locks and installs it wherever the
-   adopter's `gh "d3mlabs/ai-flow"` row is placed — the host, and the
-   project's container when the agent runs inside it (the upstream cask
-   carries Linux builds, so the binary lands in the Linuxbrew prefix like
-   any other). A `dev up` in an ai-flow checkout installs it on the host
-   too; off dev, `curl https://cursor.com/install -fsS | bash`. Ruby
+   agent is dev's: every agent pass runs through `dev agent run`, whose
+   provider and install are dev's own (`brew install d3mlabs/d3mlabs/dev`
+   brings a dev that has the verb; a dev without it is refused with that
+   line on the result comment). ai-flow declares no agent CLI. Ruby
    itself and the dispatcher's gems are not prerequisites, and nothing of
    ai-flow's is read from the runner's environment: the job runs `dev up`
    in the adopter's checkout, which installs what the adopter declared —
@@ -488,7 +479,7 @@ never overwritten — rotate with `gh secret set`). The by-hand equivalents:
    - **On the host, as its own OS user** — every Mac slot, every slot
      registered by address (`--role d3mlabs/ai-flow:agent`), and a Linux
      lane for a repo whose commands run on the host (dev, plans,
-     knowledge, the gems). The dispatcher re-executes the agent CLI
+     knowledge, the gems). The dispatcher re-executes `dev agent run`
      through a non-interactive sudo as `ai-agent`. The host needs that
      user, a group spanning both users (`AI_FLOW_AGENT_GROUP` — the data
      root's group, `dev`), and one sudoers rule with the `SETENV` tag from
@@ -509,9 +500,9 @@ never overwritten — rotate with `gh secret set`). The by-hand equivalents:
      `AI_FLOW_RUNNER_SLOT`. Such a slot is a lane registered from the
      repo's own checkout (`dev runner register --role agent --slots N`,
      with `runner_roles: agent: { from: d3mlabs/ai-flow }` in its
-     `dev.yml`), since the image is the checkout's fact; its workspace is
-     a persistent clone whether or not the repo opted in, a `/build` on
-     it targets that repo alone, and `/learn --promote` is refused there.
+     `dev.yml`), since the image is the checkout's fact; `/learn`'s
+     capture workspace is a persistent clone there, and `/learn --promote`
+     is refused.
 
    The two are the same for the dispatcher — token minting, git, the PR
    and the panel stay on the host — and the agent is told which wall it
@@ -524,18 +515,16 @@ never overwritten — rotate with `gh secret set`). The by-hand equivalents:
    `--knowledge-repo`) to set
    model policy (`models.default`, per-command overrides — see
    [docs/architecture.md](docs/architecture.md#per-repo-config-githubai-flowyml));
-   valid names come from the ACP session catalog, not `agent --list-models`
-   (a different naming domain — ai-flow#84); a handle that fails to resolve
-   dumps the catalog (names + modelIds) in the run's error. Without the
-   file, the agent CLI's account default applies.
-   The same file carries the learning-loop keys: `knowledge_repo:` (the org
-   knowledge repo `--promote` targets) and `learn: { on_build: false }` (opt
-   out of `/build`'s capture pass) — plus the agent-lane opt-ins:
-   `workspace: persistent` (one durable warm checkout for /build instead of
-   a disposable tmpdir; implied, as a clone of its own, on a slot whose
-   agent runs inside the project's container) and `mcp:` (server allowlist
-   + session start/stop hooks); see
-   [docs/architecture.md](docs/architecture.md#mcp-policy-per-identity-per-workdir).
+   the name is passed to `dev agent run --model`, so valid names are
+   whatever dev's agent accepts, and a name it cannot resolve fails the
+   pass with dev's error in the run. Without the file, the provider's
+   default applies. The same file carries the learning-loop keys:
+   `knowledge_repo:` (the org knowledge repo `--promote` targets) and
+   `learn: { on_build: false }` (opt out of `/build`'s capture pass). The
+   MCP allowlist is not here: it is `agent: mcp: allow:` in the repo's
+   `dev.yml`, read by dev (an `mcp.allow` key left in this file is
+   ignored with a notice naming the new key); see
+   [docs/architecture.md](docs/architecture.md#mcp-policy-devs-from-the-checkouts-devyml).
 7. Optional: copy `templates/hooks.json` to `.cursor/hooks.json` for plan
   auto-push via `dev plan`.
 
@@ -557,13 +546,13 @@ CLI stay resident, where ephemeral hosted runners start cold every command;
 too small for build workloads (2-core/7GB/14GB SSD), and larger runners bill
 even on public repos (Linux 8-core $0.032/min, 16-core $0.064/min — a 30-min
 /build on 16-core is ~$1.92/run, ~$288/mo at 150 runs, vs $0 marginal on
-boxes we already own); (c) model control — the CLI exposes the full
-`--list-models` menu including parameterized bracket overrides, where Cursor
-Cloud Agents run a curated model subset at API pricing. Hosted-runner mode
-(a CLI install step plus a routing escape hatch) is a possible future
-feature ([ai-flow#142](https://github.com/d3mlabs/ai-flow/issues/142)),
-not a current one — today a job on a runner without the agent CLI fails
-at the first agent invocation.
+boxes we already own); (c) model control — dev's agent exposes the
+provider's full model menu, where hosted agent products run a curated
+subset at API pricing. Hosted-runner mode (a dev install step plus a
+routing escape hatch) is a possible future feature
+([ai-flow#142](https://github.com/d3mlabs/ai-flow/issues/142)), not a
+current one — today a job on a runner whose dev lacks `dev agent run`
+is refused at the first agent invocation, with the install line.
 
 Shareability: if this repo is public, any org can reference
 `d3mlabs/ai-flow/.github/workflows/ai-commands.yml@v1` with its own secret

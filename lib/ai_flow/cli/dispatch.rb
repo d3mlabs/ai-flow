@@ -78,6 +78,7 @@ module AiFlow
             github: @github,
             agent: @agent,
             host_posture: host_posture,
+            summary_path: @job.step_summary_path,
           ).run
         end
         results.all? ? EXIT_OK : EXIT_REPORTED

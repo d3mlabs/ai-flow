@@ -1,19 +1,18 @@
 # ai-flow per-repo configuration — copy to .github/ai-flow.yml in each
 # participating repo. The whole file is optional: without it, ai-flow ships
-# no model opinion and the agent CLI's account default applies.
+# no model opinion and dev's own resolution applies (the checkout's
+# `agent: models:` in dev.yml, the deployment's default, the provider's).
 #
 # models: command name => agent model, plus an optional `default` blanket
-# covering unlisted commands. Valid names come from the ACP session
-# catalog, NOT from `agent --list-models` — that is a different naming
-# domain (ai-flow#84). A handle that fails to resolve dumps the catalog
-# (names + modelIds) in the run's error.
-# Precedence per command: models.<command> > models.default > CLI default.
+# covering unlisted commands. Every agent pass is `dev agent run`, and the
+# selection is passed to it as `--model`; valid names are the provider's
+# (dev reports one that fails to resolve).
+# Precedence per command: DEV_AGENT_MODEL (the host's override) >
+# models.<command> > models.default > dev's resolution.
 models:
   default: claude-fable-5-1
-  # Per-command overrides, e.g. a heavier model for the code-writing pass.
-  # An exact catalog modelId also matches — that is how a thinking-effort
-  # variant is pinned:
-  # build: claude-fable-5[thinking=true,effort=high]
+  # Per-command overrides, e.g. a heavier model for the code-writing pass:
+  # build: claude-fable-5-1-high
 
 # The org knowledge repo /learn --promote moves learnings into. Unset means
 # promotion refuses with a pointer here.
@@ -25,35 +24,14 @@ models:
 # app: ai-flow-<owner>
 
 # Learning capture (optional):
-# - on_build: /build's opportunistic learning capture — the build pass may
-#   split learning files into a separate proposal PR. Default on; set false
-#   for quiet repos.
+# - on_build: /build on a PR may split learning files into a separate
+#   proposal PR after its iteration. Default on; set false for quiet repos.
 # learn:
 #   on_build: true
 
-# Workspace mode (optional): `persistent` gives /build one durable reused
-# checkout instead of a disposable tmpdir worktree — gitignored build state
-# (Unreal Intermediate/, Binaries/, …) stays warm across runs. Git state
-# still resyncs cold on every entry, and a flock serializes writers. Only
-# for repos whose builds are too expensive to start cold; leave unset
-# otherwise. A slot whose agent runs inside the project's container (an
-# image-built repo on a Linux agent host) uses it regardless, as a clone
-# of its own — the key then changes nothing. The checkout is per runner
-# slot and warm only for the builds that land on it, so a repo that relies
-# on it keeps one visible agent slot per host (`dev runner register
-# --slots 1`) and lets its jobs queue.
-# workspace: persistent
-
-# MCP policy (optional; deny-all when the section is absent — unapproved
-# servers never load). `allow` names servers from the repo's .cursor/mcp.json
-# the agent pass may use; everything else visible to the CLI is actively
-# disabled. `session.start`/`session.stop` are opaque repo-owned commands
-# the dispatcher runs around the agent pass (e.g. boot/quit the editor that
-# serves the MCP port) — stop runs in an ensure and must be idempotent.
-# A repo retiring MCP should keep `allow: []` one release to actively
-# revoke previously approved servers.
-# mcp:
-#   allow: [unreal-mcp]
-#   session:
-#     start: bin/agent-editor start
-#     stop: bin/agent-editor stop
+# Retired keys — set one and the run prints a notice naming where the
+# setting lives now; ai-flow reads none of them:
+# - mcp.allow: the MCP allowlist is `agent: mcp: allow:` in the repo's
+#   dev.yml, read by dev for every agent pass.
+# - mcp.session, workspace: the issue build's session hooks and workspace
+#   mode went with it to `dev plan build`.

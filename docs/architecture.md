@@ -32,7 +32,7 @@ flowchart LR
 
     subgraph runnerZone [Self-hosted runners]
         dispatcher["ai-flow dispatch (exe/ai-flow + lib/ai_flow)<br/>(Ruby; the release the adopter declared,<br/>installed by the job's own dev up)"]
-        agentCli["headless Cursor agent CLI<br/>(CURSOR_API_KEY)"]
+        agentCli["dev agent run / dev plan build<br/>(dev's agent; CURSOR_API_KEY is dev's to read)"]
     end
 
     planFile <--> devPlan
@@ -108,7 +108,7 @@ sequenceDiagram
     participant GitHub
     participant Workflow as ai-commands.yml (runner)
     participant Dispatcher as ai-flow dispatch
-    participant Agent as agent CLI
+    participant Agent as dev agent run --json
 
     Human->>GitHub: comment "/edit tighten this section"
     GitHub->>Workflow: issue_comment event (job-level if filter passed)
@@ -122,11 +122,23 @@ sequenceDiagram
     Dispatcher->>Dispatcher: re-parse grammar + permission gate
     Dispatcher->>GitHub: react with eyes (deduped backstop of the ack job)
     Dispatcher->>GitHub: append "⏳ follow the run" status line<br/>+ predicted model to the comment
-    Dispatcher->>Agent: prompt (workdir = checkout or worktree)
-    Agent-->>Dispatcher: result text
-    Dispatcher->>GitHub: guarded writes (body PATCH, push, PR, sub-issues)
+    Dispatcher->>Agent: prompt file, --cwd the checkout, --model
+    Agent-->>Dispatcher: NDJSON stream (session/update events, the end event)
+    Dispatcher->>GitHub: guarded writes (body PATCH, push, PR)
     Dispatcher->>GitHub: edit the command comment with interleaved results + diff<br/>(replaces the ⏳ line; run link stays as a ⚙️ footer)
 ```
+
+`/build` on an issue takes the one other route. The authorize scan labels
+it `plan` and the `build` job runs it: no adopter checkout, no project
+`dev up` — the job installs dev from its action and ai-flow from its
+release at this shell's series (`gh "ai-flow", "^<SHELL_SERIES>"` in a
+scratch `dependencies.rb`, the release install standing in for the
+series check the `dispatch` route makes after `dev up`), mints the App
+token and runs the dispatcher, which runs `dev plan build`. Only the node
+jobs dev dispatches converge the project. The job's concurrency group is
+`plan-<owner/repo>#<issue>` — the name of the plan stub dev's own
+dispatch uses — so a `/build` serialises with a parent plan's build of
+the same issue; every other command keeps `ai-flow-<repo>-<issue>`.
 
 Three deliberate layers of filtering: the workflow-level `if` is a coarse
 `contains()` check (plus a Bot-type guard, so the bot's own replies never
@@ -163,7 +175,7 @@ Everything under `lib/ai_flow/`. The runtime gem surface is exactly
 `sorbet-runtime` (typed with Sorbet; the released tree ships its lock and
 dev installs it self-contained, a checkout gets it from `dev up`). The two
 injectable boundaries are `Executor`
-(every subprocess: `gh`, `git`, `agent`) and the classes built on it — tests
+(every subprocess: `gh`, `git`, `dev`) and the classes built on it — tests
 fake exactly those and run everything else for real.
 
 ```mermaid
@@ -178,31 +190,37 @@ flowchart TD
     entry --> disp["Dispatcher<br/>(gate, ack, route)"]
     disp --> parser["CommentParser<br/>(line-start grammar, quote+command<br/>segments, batch validation)"]
     disp --> batchCmd["Commands::Batch<br/>(/ask + /edit)"]
-    disp --> splitCmd["Commands::Split"]
-    disp --> buildCmd["Commands::Build"]
-    disp --> buildSplitCmd["Commands::BuildSplit<br/>(fans each wave out as child /build comments)"]
+    disp --> splitCmd["Commands::Split<br/>(dev plan split)"]
+    disp --> buildCmd["Commands::Build<br/>(/build on a PR)"]
+    disp --> planBuildCmd["Commands::PlanBuild<br/>(/build on an issue: dev plan build --json)"]
 
-    splitCmd --> subtasksSection["SubtasksSection<br/>(## Subtasks staged spec<br/>parser + writer)"]
-    buildCmd --> subtasksSection
     batchCmd --> planBody["PlanBody<br/>(body normalization, quote anchors)"]
     batchCmd --> richDiff["RichDiff<br/>(collapsed Word diff + Source diff,<br/>text-fragment backlink)"]
     batchCmd --> resultWriter["ResultWriter<br/>(per-segment panels interleave<br/>under their quotes; batch diff<br/>appends under a --- rule)"]
     splitCmd --> resultWriter
     buildCmd --> resultWriter
-    buildSplitCmd --> resultWriter
+    planBuildCmd --> resultWriter
+    batchCmd --> planChecks["PlanChecks<br/>(dev plan graph --check --json,<br/>rendered for the comment + job summary)"]
+    splitCmd --> planChecks
+    planChecks --> graphReader["PlanGraphReader<br/>(dev plan graph --json [--deep] [--check]<br/>→ PlanGraph)"]
+    planBuildCmd --> graphReader
+    planBuildCmd --> planPanel["PlanPanel<br/>(PlanGraph → the panel's markdown)"]
+    graphReader --> planGraph["PlanGraph<br/>(the snapshot; applies each<br/>build stream event)"]
+    planPanel --> planGraph
     buildCmd --> commitIdentity["CommitIdentity<br/>(bot author, human co-author<br/>trailer — attribution.md)"]
     batchCmd --> provisioner["WorkspaceProvisioner<br/>(dev deps install — dev up under the<br/>container strategy — in any dev.yml<br/>checkout before the agent spawns)"]
     buildCmd --> provisioner
     resultWriter --> hostPosture["HostPosture<br/>(dev runner status --check verdict,<br/>one drift line in the reply)"]
 
-    batchCmd --> agent["Agent#launch<br/>(the one seam invoking the CLI;<br/>swap the backend here)"]
-    splitCmd --> agent
+    batchCmd --> agent["Agent#launch<br/>(dev agent run --json: the one seam;<br/>renders the session/update stream)"]
     buildCmd --> agent
     batchCmd --> gh["GitHub<br/>(REST + GraphQL via gh)"]
-    splitCmd --> gh
     buildCmd --> gh
-    buildSplitCmd --> gh
+    planBuildCmd --> gh
     agent --> exec["Executor<br/>(subprocess boundary;<br/>injects fresh auth per spawn)"]
+    splitCmd --> exec
+    graphReader --> exec
+    planBuildCmd --> exec
     gh --> exec
     provisioner --> exec
     exec --> tokenProvider["TokenProvider<br/>(lazy App-token mint,<br/>50-min age check per call)"]
@@ -211,20 +229,21 @@ flowchart TD
 Routing rules (in `Dispatcher#route`): a comment whose segments are all
 `/ask`//`/edit` runs as one `Batch` — the review work unit. `/split` and
 `/build` are lifecycle operations and must be a comment's only command
-(enforced by `CommentParser#validate!`); `/build --split` goes to the
-orchestrator (and is refused on PRs). `/split`'s `--dry`/`--apply` flags
-are resolved inside `Commands::Split`; the staged proposal lives in the
-plan body as the `## Subtasks` section (`SubtasksSection` owns its
-format — see [commands.md](commands.md)).
+(enforced by `CommentParser#validate!`). `/build` on an issue routes to
+`Commands::PlanBuild` (`--split` is accepted as an alias and ignored); on
+a PR to `Commands::Build`. `/split`'s `--dry` and `--model` are resolved
+inside `Commands::Split`; `--apply` is refused (dev's stage is applied by
+the bare verb). Both plan commands take no instruction: the body is the
+spec.
 
 The command-surface consistency rule: `/ask` and `/edit` always operate on
 the document — the issue body or the PR description (the issues API covers
 both, so `Batch` has one flow). `/build` always operates on code: on an
-issue it opens a PR; on a PR (top-level comments only) it iterates on the
-head branch, sweeping unresolved review threads and fresh conversation
-comments as its scope and replying in each swept thread with a disposition
-and the commit link. A `/build` posted inside a review thread is refused
-with a pointer to the conversation.
+issue it is `dev plan build` over the plan's subtree; on a PR (top-level
+comments only) it iterates on the head branch, sweeping unresolved review
+threads and fresh conversation comments as its scope and replying in each
+swept thread with a disposition and the commit link. A `/build` posted
+inside a review thread is refused with a pointer to the conversation.
 
 ## The batch two-phase flow
 
@@ -249,94 +268,72 @@ flowchart TD
 
 ## The /build flow
 
-On an issue, `/build` runs the agent in a disposable worktree so concurrent
-builds never share a workspace (repos with `workspace: persistent` reuse a
-durable flock-guarded checkout instead — see
-[Persistent workspaces](#persistent-workspaces-workspace-persistent)), then
-authors the PR itself — deterministic back-references, not agent-written
-ones:
-
-```mermaid
-flowchart TD
-    issueRead["Read the issue<br/>(org-wide plans: Target repos: line<br/>declares the code repos — one checkout each)"] --> wt["git worktree prune + add<br/>(same repo: branch off the warm checkout;<br/>cross-repo: gh clone; one PR per changed target)"]
-    wt --> branch["checkout -B ai/n-slug"]
-    branch --> agentRun["agent implements the issue<br/>(code, tests, docs; no git)"]
-    agentRun -->|no changes| noPr["Report: no PR opened"]
-    agentRun --> commit["Commit as ai-flow[bot]<br/>+ Co-authored-by: requester"]
-    commit --> push["push -u --force-with-lease<br/>(as the App, so CI triggers)"]
-    push --> openPr["Open PR: Closes owner/repo#n,<br/>Requested by, assignee = requester,<br/>ai-flow:build marker"]
-```
-
-On an issue, `/build` first reads the split state: a staged (unapplied)
-`## Subtasks` spec is a refusal, open sub-issues are a note on the result
-panel (decision table in [commands.md](commands.md)).
-
-Sub-issues carry thin bodies (the parent plan is the spec), so on a
-sub-issue the prompt reconstructs the subtask's scope: `GitHub#parent_issue`
-resolves the native parent relationship via GraphQL, the parent's body
-rides along as `<<<PARENT PLAN>>>`, and the sibling subtask titles are
-listed as explicitly out of scope.
-
-`/build --split` wraps this: it reads the parent's native sub-issues,
-topologically sorts them by their native *blocked by* edges into waves,
-fans each wave out, ensures a final integration sub-issue exists, and
-reports a live checklist edited in place. It reads no prose for
-the decomposition: the sub-issue relationship, the edge and the assignee
-are the record (ai-flow#200). Nodes it does not drive — intended-repo
-fallbacks and human-held steps (a sub-issue with an assignee) — are listed
-with their reason, and their dependents (including anything blocked by an
-open issue outside the set) are reported blocked.
-
-The fan-out (ai-flow#115) is comment-driven, so it reuses the whole
-dispatch path and needs nothing from adopters beyond a runner for the
-orchestrator: the authorize scan routes `/build --split` to the
-`ai-orchestrator` label (plans#53) — a thin, always-on pool, since the
-orchestrator is API calls and sleep for the plan's critical path — with a
-six-hour job timeout, while every `ai-build` slot goes to children. For
-each member of a ready
-wave the orchestrator posts `/build --base=<pr urls> --for=<login>` on the
-sub-issue as the App; the workflow dispatches it like a human's command
-(the authorize gate admits comments performed via this App — the payload's
-`performed_via_github_app.id` against `AI_FLOW_APP_ID` — and
-`Context#authorized?` applies the same rule). The children run
-concurrently on the slots their repos see while the orchestrator polls
-their comments: every issue-mode `/build` panel ends in
-`Build::Outcome::Trailer`, the outcome's wire form (`pr_opened` + PR urls,
-`nothing_to_build`, `busy`, `failed` — the dispatcher stamps the last on
-its ⚠️ panel — and `held`, an issue with a human assignee, which the
-orchestrator treats as that human's step), and no trailer means still
-running. `Progress::Running` and
-`Progress::Failed` join the orchestration states; the next wave's `--base`
-comes from the children's actual PRs, fetched by url. One writer edits the
-checklist, re-reading the children on each poll rather than trusting
-memory. `--for` re-points the requesting human (`Context#on_behalf_of!`)
-and is honored only on an App-authored comment. Without the App there is
-no identity to post as and the orchestrator refuses rather than keeping an
-in-process serial path alive.
+On an issue, `/build` is a delegation: the build is dev's (`dev plan
+build`, the plan stub workflow it dispatches, the node job that runs the
+agent and opens the PR), and ai-flow is the GitHub surface over its
+stream. `Commands::PlanBuild` runs in the thin `build` job, in a scratch
+directory it makes a git repository with the issue's repo as `origin`
+(dev resolves `owner/repo#n` through the checkout it runs in):
 
 ```mermaid
 sequenceDiagram
     participant H as human
-    participant O as /build --split (orchestrator job, ai-orchestrator pool)
+    participant S as /build (build job, ai-orchestrator pool)
+    participant D as dev plan build --json [--watch]
     participant GH as GitHub
-    participant C1 as child /build (ai-build slot 1)
-    participant C2 as child /build (ai-build slot 2)
-    H->>GH: /build --split on the plan
-    GH->>O: dispatch
-    O->>GH: post "/build --for=h" on sub-issue A
-    O->>GH: post "/build --for=h" on sub-issue B
-    GH->>C1: dispatch A
-    GH->>C2: dispatch B
-    loop every 30 s
-        O->>GH: read A's and B's comments
-        O->>GH: edit the checklist
+    H->>GH: /build on the plan
+    GH->>S: dispatch (route: plan)
+    S->>S: dev plan graph <ref> --json --deep --check → PlanGraph
+    alt a check failed
+        S->>GH: ⚠️ panel quoting the failures; nothing dispatched
+    else
+        S->>GH: edit the command comment: PlanPanel of the snapshot
+        S->>D: spawn (DEV_PLAN_REQUESTER = the commenter)
+        loop each NDJSON event
+            D-->>S: check / state / dispatch / tally
+            S->>S: PlanGraph#apply; PlanPanel#render
+            S->>GH: edit the command comment in place (and the job summary)
+        end
+        D-->>S: tally
+        S->>GH: one new comment: "@h build of <plan> finished: N built, M failed (refs)"
     end
-    C1->>GH: panel + <!-- ai-flow:outcome kind=pr_opened prs=… -->
-    C2->>GH: panel + <!-- ai-flow:outcome kind=pr_opened prs=… -->
-    O->>GH: post "/build --base=A's PR,B's PR --for=h" on the integration sub-issue
 ```
 
-On a PR, `/build` iterates on the head branch in the job checkout instead:
+The first render is `dev plan graph <ref> --json --deep --check`: one
+call yields the snapshot (the whole subtree, sub-plan descendants carrying
+their sub-plan as `plan`) and the checks; a failure refuses the build
+quoted (`PlanBuild::CheckFailureError`), a notice renders at the panel's
+top. `PlanGraph` holds that snapshot and applies each event of `dev plan
+build --json` — `check`, `state` (a node's glyph, state, reason, PR, run),
+`dispatch` (the node turns ⏳ with its run), `tally` — answering whether
+the graph changed; `PlanPanel` renders the graph, keeping nothing across
+events but the graph itself. Every ref is the full `owner/repo#n` dev
+derived; the renderer shortens nothing, because GitHub autolinks
+`owner/repo#n` but not `repo#n`. A blocker outside the plan is a row dev
+marks `external` with its own `plan`, and the panel names that plan after
+the ref (`blocked by d3mlabs/ai-flow#252 (d3mlabs/plans#105)`); a held
+blocker reads `held by …`. The panel is always an in-place edit of the
+command comment and pings nobody; dev is not told where it is. The one
+notification is the comment posted on the `tally` event, addressed to the
+requester, whose login rides to dev as `DEV_PLAN_REQUESTER` (the job's
+token is the App's and cannot ask GitHub who asked).
+
+On a plan, dev is run with `--watch` and the job lives until the tally
+(six hours' timeout, on the `ai-orchestrator` pool — API calls and sleep
+for the plan's critical path, never an agent slot). On a leaf, dev exits
+after dispatch: the panel is one row, ⏳ with the node's run link, never
+edited afterwards — the node's own terminal mark completes it. `--model`
+rides to `dev plan build --model`; `/build` is the bare verb and never
+passes `--reach`, `--subtree` or `--yes`.
+
+The node jobs dev dispatches are where the agent runs, the PR is cut and
+stacked on its dependencies' heads, and the `held` label is lifted; what
+`manual`, `held`, `busy` and `placeholder` mean is dev's derivation,
+rendered here from the glyph and state it sends. None of the build's
+GitHub writes are ai-flow's: the sub-issue relationship, the *blocked by*
+edge, the labels and the assignee are read and written by dev.
+
+On a PR, `/build` iterates on the head branch in the job checkout:
 
 ```mermaid
 flowchart TD
@@ -349,34 +346,42 @@ flowchart TD
     threadReplies --> panel["✅ panel: commit link + summary"]
 ```
 
-## The agent launch: one session, one or more turns
+## The agent launch: `dev agent run`, rendered
 
-`Agent#launch` runs the agent CLI as an ACP server over its stdio, opens
-one session in the checkout, sets the configured model, and prompts. The
-turn's updates print as progress lines as they arrive; its message text
-is the launch's answer. A launch succeeds when the turn ends with
-`end_turn`, its text does not end on the CLI's own error line, and — on a
-pass meant to change the checkout — the agent reached for at least one
-tool. Anything else is a failed launch, reported with what the CLI said.
+Every command that runs an agent — `/build` on a PR, `/ask`, `/edit`,
+`/review`, `/learn`, `/split`'s drafting (inside `dev plan split`) — does
+so through dev. `Agent#launch` writes the prompt to a file in the
+checkout (`.ai-flow-prompt.md`, excluded from git through
+`info/exclude`), spawns `dev agent run <prompt-file> --cwd <checkout>
+--json [--model <id>] [--force]` under the slot's isolation posture, and
+reads the NDJSON stream dev emits (`dev.agent.stream/1`: `start`,
+`update`, `decision`, `resume`, `notice`, `end`). Nothing of the launch
+itself is ai-flow's: the agent CLI, the provider and its install line,
+the permission policy, the MCP allowlist (`agent: mcp: allow:` in the
+checkout's `dev.yml`) and the transport-error resume are dev's,
+configured by the deployment and the checkout. ai-flow names no vendor
+and reads no vendor config.
 
-The CLI reports a failure of its own as one last line of message text,
-`Error: <Name>Error: <message>`, and closes the turn normally. When the
-name is `RetriableError` — the CLI's channel to its backend dropped — the
-launch prompts the same session again after a 20 s wait, as many times as
-the turn ends that way: the session still holds the conversation and the
-checkout the edits, so the agent continues where the transport cut it
-off. The workflow job's `timeout-minutes` is the bound on a launch, not a
-count of resumes. Each resume prints one run line (`[/build] transport
-error (…) — resuming the turn in-session (resume 1) in 20s`) and the
-reply footer counts them (`resumed after 1 transport error`). A resumed
-turn that ends on any other error name fails the launch. A spawn that
-dies before it speaks the protocol is not a turn and is not resumed.
+What `Agent` keeps is the view over that stream: `model_for` (the
+`models.<command>` policy, passed as `--model`; `DEV_AGENT_MODEL` in the
+environment is dev's own override and is predicted as such, `AI_FLOW_MODEL`
+still selects for one release with a notice naming its replacement) and
+the `render_*` methods that turn each `session/update` into the run
+page's progress lines (`[/build] → shell: rake test`, `[/build]
+assistant: …`), collect the knowledge reads and boundary wants the pass
+declared, and count the resumes for the reply footer. A launch succeeds
+when dev's `end` event reports the turn ended and — on a pass meant to
+change the checkout — the agent reached for at least one tool; anything
+else is a failed launch, reported with what dev said. A dev that lacks
+the verb (`dev: Command 'agent run' not found`, or no `dev` at all) is
+`Agent::DevVerbMissingError`, whose message carries the install line.
 
 ## Extension points
 
-- **Agent backend**: `Agent#launch` is the single seam that invokes the
-  `agent` CLI — an alternative backend (cloud REST API, another vendor's
-  CLI) is a change here, not in the command scripts.
+- **Agent backend**: none here. The agent is dev's (`dev agent run`);
+  `Agent#launch` is the one place that spawns it and the one that reads
+  its stream, so a change of backend is a change in dev, and ai-flow
+  follows by upgrading its dev pin.
 - **Model policy**: per-repo config, not workflow inputs (see below).
 - **Runner routing**: fixed per-command labels (`ai-<command>`), or
   `per_actor_runners` for per-dev pools. Custom labels per repo are
@@ -468,37 +473,37 @@ Knobs split by consumer: values read by workflow-engine expressions
 inputs, which are scalar-only; values read by the Ruby dispatcher live in
 `.github/ai-flow.yml` in the target repo — real nested YAML, versioned and
 reviewable, read from the checkout by `RepoConfig` (probot-style, like
-`dependabot.yml` / `labeler.yml`). It holds model policy, the learning-loop
-keys, and the agent-lane opt-ins (workspace mode, MCP policy):
+`dependabot.yml` / `labeler.yml`). It holds model policy and the
+learning-loop keys:
 
 ```yaml
 models:
   default: claude-fable-5
   # build: <heavier model>   # optional per-command override
-workspace: persistent        # optional: durable warm checkout for /build
-mcp:                         # optional: agent MCP policy + session hooks
-  allow: [unreal-mcp]
-  session:
-    start: bin/agent-editor start
-    stop: bin/agent-editor stop
 ```
 
 Resolution per command (blank values are unset at every link):
-`AI_FLOW_MODEL` env on the runner (ops escape hatch) > `models.<command>` >
-`models.default` > `Agent::MODELS` (code fallback, all nil) > the CLI's
-account default. The file is optional; a malformed file fails the run
-loudly (failure panel on the command comment) rather than silently falling
-back. Valid model names come from the ACP session catalog — plain names,
-or an exact parameterized modelId to pin a thinking/effort variant. They
-are NOT `agent --list-models` ids, which are a different naming domain
-(ai-flow#84); a handle that fails to resolve dumps the session catalog
-(names + modelIds) in the run's error, so a typo'd model is diagnosable
-from the run page alone. The resolved
-model is also visible per pass — an `ai-flow model (/<command>): ...` line
-in the job log, a pre-launch prediction on the ⏳ status line, and a model
-note on the ⚙️ footer of every result comment. A job launches under one
-command policy (a batch is a single agent pass, run as /edit when any edit
-is present), so the note is one name.
+`DEV_AGENT_MODEL` env on the runner (dev's own override, the highest
+rung) > `models.<command>` > `models.default` > the provider's default,
+as dev applies it. The resolved name is passed to `dev agent run --model`
+(and, for a plan, `dev plan build --model`); valid names are whatever dev's
+agent accepts, and a name dev cannot resolve fails the pass with dev's
+error in the run. `AI_FLOW_MODEL`, the earlier name of the override, still
+selects for one release with a `::notice::` naming `DEV_AGENT_MODEL`. The
+file is optional; a malformed file fails the run loudly (failure panel on
+the command comment) rather than silently falling back. The resolved model
+is visible per pass — an `ai-flow model (/<command>): ...` line in the job
+log, a pre-launch prediction on the ⏳ status line, and a model note on
+the ⚙️ footer of every result comment. A job launches under one command
+policy (a batch is a single agent pass, run as /edit when any edit is
+present), so the note is one name.
+
+Three keys the file used to carry are retired, each read nowhere and
+honoured for one release as a `::notice::` naming where the setting lives
+now: `mcp.allow` — the MCP allowlist is `agent: mcp: allow:` in the
+repo's `dev.yml`, read by dev (plans#120); `mcp.session` — the session
+hooks went with the issue build to `dev plan build`; `workspace` — the
+workspace mode went with it too.
 
 Recommended policy: set `models.default` and leave per-command overrides
 unset unless cost forces the issue. Learning capture phrases index cues
@@ -506,20 +511,20 @@ for the model that will read them, so splitting models across commands
 creates a writer/reader mismatch — and turns a model upgrade into several
 partial transitions instead of one deliberate, verifiable event.
 
-The run page is live, not just post-hoc: the agent CLI runs in stream-json
-mode and every event prints as it happens (`[/build] → shell: rake test`,
+The run page is live, not just post-hoc: `dev agent run --json` streams
+every event and each prints as it happens (`[/build] → shell: rake test`,
 `[/build] assistant: …`), so "follow the run" shows the agent working in
 real time. The prompt and final result stay as collapsed groups.
 
-## Persistent workspaces (workspace: persistent)
+## Persistent workspaces (/learn's capture tree)
 
 Disposable tmpdir worktrees are the default and stay right for code-only
-repos: cold checkouts are cheap and hygiene is free. Repos whose builds
-carry heavy incremental state (a UE game's `Intermediate/`, `Binaries/`,
-saved editor state) opt in to one durable checkout per repo
-(`PersistentWorkspace`), reused across /build runs so gitignored build
-state stays warm — a cold game build per run is counter to the
-warm-machine philosophy the self-hosted contract exists for.
+repos: cold checkouts are cheap and hygiene is free. The one durable
+checkout ai-flow keeps is `/learn`'s capture workspace
+(`PersistentWorkspace`): one tree per repo per host slot, reused across
+runs. (The issue build's warm checkout for heavy incremental state — a UE
+game's `Intermediate/`, `Binaries/` — went with the build to `dev plan
+build`; the `workspace:` key is retired, above.)
 
 Reuse is safe because git state is never trusted across runs: every entry
 resyncs cold (fetch, `reset --hard`, detach on `origin/<default>`,
@@ -530,13 +535,11 @@ embedded-path records (UBT makefiles/action history) valid. A non-blocking
 flock beside the workspace is the "one workspace, one writer" correctness
 mechanism — a caller-workflow `concurrency` group is queueing politeness,
 the lock is what actually prevents interleaving (including a manual
-on-box reset mid-run). A build that finds the lock held does not fail:
-`Build::Outcome::Busy` reports the hold (the lockfile and how to find the
-holder, `lsof`) and exits clean, to be re-run when the workspace is free;
-`/build --split` marks such a sub-issue 🔒 — a human finds the holder,
-then re-runs — and blocks its dependents for that run. Children never
-inherit the lock (FD_CLOEXEC), so its
-lifetime is exactly the dispatcher process's.
+on-box reset mid-run). A pass that finds the lock held does not fail:
+`PersistentWorkspace::BusyError` reports the hold (the lockfile and how to
+find the holder, `lsof`) as a ⏳ panel and exits clean, to be re-run when
+the workspace is free. Children never inherit the lock (FD_CLOEXEC), so
+its lifetime is exactly the dispatcher process's.
 
 One checkout per host slot: a host that offers the repo N runners
 (`AI_FLOW_RUNNER_SLOT` in each slot's service env — `RunnerSlot`) keeps N
@@ -586,20 +589,15 @@ worktree's `.git` is a file, a clone's a directory — so the residue a slot
 re-registered the other way leaves behind is recreated in the right form
 rather than resynced in place.
 
-Three consequences follow in the commands. `/build`'s `Target repos:`
-line may name only the slot's own repo under this strategy (a second
-repo's clone has no container to enter — `Build::UncontainedTargetError`,
-refused before any checkout). `/learn`'s capture pass runs in the same
-slot tree — one container holds one slot's one agent — resynced onto the
-draft's base and the draft branch cut in it, with the lock serializing it
-against `/build`; a held workspace is a ⏳ panel and a clean exit, as for
-`/build`. `/learn --promote` and a pass's `PROMOTE:` routing, whose agent
-pass runs in a clone of the org knowledge repo, are refused with the
-reason on the panel (`Learn::UncontainedRepoError`) — the lesson stays
-repo-local. The landing worktree a `/build`'s capture uses runs no agent,
-so it stays a disposable worktree of the job checkout; the base it pins
-is fetched into the job checkout first, since the build clone's object
-store is its own.
+Two consequences follow in `/learn`. Its capture pass runs in the slot
+tree — one container holds one slot's one agent — resynced onto the
+draft's base and the draft branch cut in it, under the lock; a held
+workspace is a ⏳ panel and a clean exit. `/learn --promote` and a pass's
+`PROMOTE:` routing, whose agent pass runs in a clone of the org knowledge
+repo, are refused with the reason on the panel
+(`Learn::UncontainedRepoError`) — the lesson stays repo-local. The landing
+worktree a `/build`'s capture uses runs no agent, so it stays a disposable
+worktree of the job checkout.
 
 `WorkspaceProvisioner` equips a containerized checkout with `dev up`
 instead of `dev deps install`: the same idempotent verb the job runs in
@@ -627,9 +625,9 @@ serve ai-flow is read from this repo's `dev.yml`, `dependencies.rb` and
 | `release:` `targets: [ai-flow, ai-flow-roles]` | `dev.yml` `commands:` | `dev release <v>` tags, packages both targets at the tag and attaches `ai-flow-<v>.zip` and `ai-flow-roles-<v>.zip` to an immutable GitHub release, listed in its `release.json`; the head does not move |
 | `deploy: gh` | `dev.yml` `commands:` | `dev deploy gh --release <v>` moves the series tag `v<major>` (and the latest designation when the series is the newest) to that release; `--dry-run` reports heads and candidate |
 | role `agent` — five command labels, group `ai-flow`, the two reusable workflows, `confined: true` | `dev.yml` `runner_roles:` | the role's address is `d3mlabs/ai-flow:agent`, read at the series tag from any directory. `dev runner up` converges the host and the confined identity under the name the host gives it (`ai-agent`; the declaration never carries the name); `dev runner register --role d3mlabs/ai-flow:agent --slots N` enrolls N slots at the org, in the group pinned to the workflows at `v<major>`; `dev runner grant <owner/repo> --role d3mlabs/ai-flow:agent` admits a repo to the group. A host records no version of ai-flow |
-| role `orchestrator` — `ai-orchestrator`, its own group open to every repo | `dev.yml` `runner_roles:` | `dev runner register --role d3mlabs/ai-flow:orchestrator --slots N` enrolls the thin `/build --split` pool the same way; its group admits every repo, so nothing is granted |
+| role `orchestrator` — `ai-orchestrator`, its own group open to every repo | `dev.yml` `runner_roles:` | `dev runner register --role d3mlabs/ai-flow:orchestrator --slots N` enrolls the thin pool `/build` on an issue runs on the same way; its group admits every repo, so nothing is granted |
 | `runner_roles: agent: { from: d3mlabs/ai-flow }` | each adopter's `dev.yml`, written by `ai-flow adopt` | the adopter's jobs run on the `agent` role: bare `dev runner grant` from the checkout admits the repo to the pool, `dev runner register --role agent --slots N` from it enrolls a repo-scoped lane in the role's shape, `dev runner status` reports which is in effect |
-| `group(:agent) { brew "cursor-cli", cask: true }`, the `ai-flow` target's `deps: [agent]` and `exports: [agent]` | `dependencies.rb`, `dev.yml` | a release's `release.json` exports the agent CLI, so an adopter's `gh "d3mlabs/ai-flow"` row locks the cask under its own placement and the job's `dev up` installs it on the host and in the project's container alike; `dev up` in the checkout installs it on the host; the Ruby and gem pins beside it are what the released tree ships, so it installs self-contained |
+| the `ai-flow` target's `exports: []` | `dev.yml` `targets:`, `dependencies.rb` | ai-flow names no vendor: the agent provider is dev's (`dev agent run`), so an adopter's `gh "d3mlabs/ai-flow"` row brings the dispatcher alone; the Ruby and gem pins the released tree ships are what it installs self-contained |
 
 The reusable workflows are a shell whose contract holds across a major:
 check out the adopter, `uses: d3mlabs/dev/up@main` (`dev up` in that
@@ -662,8 +660,8 @@ The agent runs with `--force` on the runner host, so every agent host
 puts a wall between it and the dispatcher's identity. `AgentIsolation`
 is that wall's spawn strategy: a sealed role with two implementations,
 which the `Executor` composes a spawn against without asking which it
-holds. Every agent process — the ACP session and the MCP policy commands
-— goes through the same prefix.
+holds. Every agent process — `dev agent run`, and whatever dev spawns
+under it — goes through the same prefix.
 
 - **`HostUser`** — the agent re-executes as a separate, unprivileged OS
   user, `ai-agent`, through one non-interactive sudo rule. It cannot read
@@ -736,7 +734,7 @@ here so a reader can tell which host a log line came from.
 | Service env carrier | LaunchAgent plist | systemd unit drop-in (`UMask=0002` + `Environment=`) |
 | Workspace base (fresh) / persistent root | `/tmp` / `/Users/Shared/ai-flow/workspaces` | `/tmp` / `/var/lib/dev/ai-flow/workspaces` |
 | Shared data root (category-4/5 denials) | `/Users/Shared/dev` | `/var/lib/dev` |
-| Agent CLI | `cursor-cli` cask, the operator's brew prefix | `cursor-cli` cask, the runner user's Linuxbrew prefix (on the host; in the container, the Linuxbrew prefix volume) — in each case locked by the adopter's ai-flow pin, which exports it |
+| Agent CLI | dev's, where dev is installed (`dev agent run` names the install line when the verb is missing) | dev's, on the host or in the project's container — never an ai-flow dependency |
 | Container engine for the agent | its own colima VM, when the repo pins an `image` | none; an image-built repo's agent runs inside the project's container |
 
 ### What each strategy owns
@@ -750,25 +748,23 @@ argv, so tokens stay off process listings.
 
 The `HostUser` spawn is the same on both platforms: `sudo -n -H -u
 <agent> --preserve-env=<allowlist> --` under a NOPASSWD SETENV rule. The
-uid line costs the strategy what surrounds that prefix: the agent CLI's
+uid line costs the strategy what surrounds that prefix: the provider's
 credential store pointed at a file, a `safe.directory` entry for the
 workspace carried as git env config, fresh workspaces under `/tmp` with
-the leaf `chgrp`'d to the shared group and `2770`, and the agent binary
+the leaf `chgrp`'d to the shared group and `2770`, and the `dev` binary
 resolved on the dispatcher's PATH, since sudo looks commands up through
 `secure_path`. The gem env is left as the project's: dev's per-project
 gem home under the data root, group-writable.
 
 Under `Container` nothing surrounds the prefix: one uid on both sides of
 the bind-mounted checkout means no `safe.directory` entry, no group
-share, no overlay env, and a bare `cursor-agent` resolves on the
-container's PATH — the adopter's ai-flow pin exports the `cursor-cli`
-cask, so the checkout's `dev up` inside the container installs it into
-the Linuxbrew prefix volume. A spawn that dies before it speaks the
-protocol is told by what it printed and its exit status: `docker exec`
-reports a command it could not start on stdout, as the OCI runtime's
-error, and exits 127; the dispatcher quotes that line and, recognizing
-it, names the container as where the CLI was looked for. What the wall
-itself costs is the strategy's instead.
+share, no overlay env, and a bare `dev` resolves on the container's
+PATH — dev's own install, which brings its agent with it. A spawn that
+dies before it speaks is told by what it printed and its exit status:
+`docker exec` reports a command it could not start on stdout, as the OCI
+runtime's error, and exits 127; the dispatcher quotes that line and,
+recognizing it, names the container as where dev was looked for. What
+the wall itself costs is the strategy's instead.
 The agent's checkout is the slot's persistent clone, brought up with
 `dev up` ([Under the container
 strategy](#under-the-container-strategy-a-clone-implied-shared-with-learn));
@@ -780,40 +776,14 @@ one container holds one slot's one agent. The prompt contract tells the
 agent it runs inside the project's container, that dev's commands run
 natively there, and that there is no engine to want.
 
-## MCP policy: per-identity, per-workdir
+## MCP policy: dev's, from the checkout's `dev.yml`
 
-`Agent#apply_mcp_policy` converges the servers the CLI sees from the
-workdir (the project's `.cursor/mcp.json` merged with the spawn user's
-global config) onto the repo's `mcp.allow` list before the pass: `agent
-mcp enable` for allowed names — enable IS the approval, "add to the local
-approved list" — and `agent mcp disable` for everything else. Approval
-state lives per OS user and per project slug, which forces two properties:
-the commands must run under the same isolation seam as the agent spawn
-itself (same sudo user, same workdir — approval granted as the dispatcher
-would land on the wrong identity), and the converge must re-run per
-workdir (memoized within a run).
-
-The pass is gated on the repo declaring an `mcp:` section at all:
-approval already defaults closed (an unapproved server reports "not
-loaded (needs approval)" and exposes nothing), so undeclared repos skip
-the enumeration entirely — no added latency or failure surface. The
-active disable matters for the persistent-workspace case: the project
-slug is stable there, so an approval granted under yesterday's policy
-would survive into today's run unless revoked. Failures warn and proceed
-(the pass runs tool-less); policy must never turn a build away.
-
-Session hooks (`mcp.session.start` / `stop`) are the lifecycle half: some
-MCP servers are served by a process that must be running (cb3d's Unreal
-editor serves its toolsets on a localhost port). The dispatcher runs the
-start hook in the primary checkout before the launch — dispatcher-side,
-never sudo, because what it manages (a GUI editor) lives in the
-dispatcher's session — and the stop hook in an `ensure`. A failed start
-refuses the pass (`Build::McpSessionError`) rather than launching
-half-equipped; a failed stop warns without masking the pass's outcome.
-Either message carries the hook's last stderr lines (five; the job log
-has them all), since the hook's name says what failed and its stderr
-says why — `dev: image … was locked by another dev — run: dev deps
-update` is what the issue comment shows, not just `bin/agent-editor
-start`.
-ai-flow never learns what the hooks do — they are opaque repo-owned
-commands, the same posture as every other repo-owned surface.
+The servers an agent pass may reach are `agent: mcp: allow:` in the
+repo's `dev.yml`, read and converged by dev when `dev agent run` spawns
+the agent — under the same identity and in the same workdir as the agent
+itself, which is what makes per-user, per-project approval land on the
+right identity. ai-flow carries no allowlist and runs no MCP command: the
+`mcp.allow` key `.github/ai-flow.yml` used to hold is retired with a
+notice naming the new key, and the session hooks (`mcp.session`) that
+started and stopped a serving process around the issue build went with
+that build to `dev plan build`.

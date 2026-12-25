@@ -85,7 +85,7 @@ module AiFlow
       # Assignee logins. GitHub assigns only user accounts with repository
       # access — never an App's bot identity — so an assignee is a human,
       # and on a sub-issue of a split plan it means the step is theirs
-      # (/build --split holds it). A prop: the fake mutates it on assign.
+      # (`dev plan build` holds it). A prop: the fake mutates it on assign.
       prop :assignees, T::Array[String], default: []
 
       # @return [Boolean] whether the issue is open
@@ -165,7 +165,7 @@ module AiFlow
     # A pull request, as the commands consume it: the number anchors API
     # calls (close, assign), the URL lands in result comments, and the
     # repo/head pair is what a stacked follow-up build cuts its branch from
-    # (--split builds dependents on their dependencies' PR heads).
+    # (`dev plan build` builds dependents on their dependencies' PR heads).
     # `merged_at` is nil until the PR merges; a merged PR's head branch is
     # ordinarily gone (GitHub deletes it on merge), so anything that would
     # fetch or target the head must look at `merged?` first and use
@@ -310,10 +310,6 @@ module AiFlow
     sig { params(executor: Executor).void }
     def initialize(executor: Executor.new)
       @executor = executor
-      # Memoization stores for the routing menus (see owner_repos /
-      # app_installed_repos) — read several times per run.
-      @owner_repos = T.let({}, T::Hash[String, T::Array[String]])
-      @app_installed_repos = T.let(nil, T.nilable(T::Array[String]))
     end
 
     # @param path [String] REST path, e.g. "repos/o/r/issues/1"
@@ -337,27 +333,12 @@ module AiFlow
       out.empty? ? nil : JSON.parse(out)
     end
 
-    # Every element of a list endpoint, across pages. One page is 30 by
-    # default and a plan's sub-issues grow past it (ai-flow#130); gh walks
-    # the Link headers (--paginate) and --slurp wraps the pages in one
-    # array so the output stays one JSON document.
-    #
-    # @param path [String] the endpoint, without a per_page parameter
-    # @return [Array<Hash>] the pages, flattened, in order
-    sig { params(path: String).returns(T::Array[T::Hash[String, T.untyped]]) }
-    def api_list(path)
-      separator = path.include?("?") ? "&" : "?"
-      out, err, ok = @executor.capture("gh", "api", "--paginate", "--slurp", "#{path}#{separator}per_page=100")
-      raise_api_error(path, err) unless ok
-      return [] if out.empty?
-
-      T.cast(JSON.parse(out), T::Array[T::Array[T::Hash[String, T.untyped]]]).flatten(1)
-    end
-
     # Every element of a list endpoint whose pages are objects carrying the
     # list under one key (`{total_count, repositories: [...]}` — the shape
-    # of the secrets and installations listings), across pages. Same
-    # --paginate --slurp walk as api_list; the pages are unwrapped here.
+    # of the secrets and installations listings), across pages: gh walks
+    # the Link headers (--paginate) and --slurp wraps the pages in one
+    # array so the output stays one JSON document; the pages are unwrapped
+    # here.
     #
     # @param path [String] the endpoint, without a per_page parameter
     # @param key [String] the list's key inside each page
@@ -402,41 +383,16 @@ module AiFlow
       to_issue(api("repos/#{owner_repo}/issues/#{number}"))
     end
 
-    # @return [Issue] the created issue
-    sig { params(owner_repo: String, title: String, body: String).returns(Issue) }
-    def create_issue(owner_repo, title:, body:)
-      to_issue(api("repos/#{owner_repo}/issues", method: "POST", payload: { title: title, body: body }))
-    end
-
     # @return [Issue] the updated issue
     sig { params(owner_repo: String, number: Integer, body: String).returns(Issue) }
     def update_issue_body(owner_repo, number, body:)
       to_issue(api("repos/#{owner_repo}/issues/#{number}", method: "PATCH", payload: { body: body }))
     end
 
-    # @param owner_repo [String]
-    # @param number [Integer]
-    # @param comment [String, nil] posted before closing, when given
-    # @return [void]
-    sig { params(owner_repo: String, number: Integer, comment: T.nilable(String)).void }
-    def close_issue(owner_repo, number, comment: nil)
-      post_issue_comment(owner_repo, number, comment) if comment
-      api("repos/#{owner_repo}/issues/#{number}", method: "PATCH", payload: { state: "closed" })
-    end
-
     # @return [Comment] the created comment
     sig { params(owner_repo: String, number: Integer, body: String).returns(Comment) }
     def post_issue_comment(owner_repo, number, body)
       to_comment(api("repos/#{owner_repo}/issues/#{number}/comments", method: "POST", payload: { body: body }))
-    end
-
-    # One comment by id — how the --split orchestrator reads a child
-    # /build's panel back off the comment it posted (ai-flow#115).
-    #
-    # @return [Comment]
-    sig { params(owner_repo: String, comment_id: Integer).returns(Comment) }
-    def issue_comment(owner_repo, comment_id)
-      to_comment(api("repos/#{owner_repo}/issues/comments/#{comment_id}"))
     end
 
     # The issue's conversation, oldest first. One page of 100 covers our
@@ -524,43 +480,6 @@ module AiFlow
       threads.reject { |thread| thread["isResolved"] }.map { |thread| to_review_thread(thread) }
     end
 
-    # The native sub-issue relationship, from the child side (only GraphQL
-    # exposes it).
-    PARENT_ISSUE_QUERY = <<~GRAPHQL
-      query($owner: String!, $name: String!, $number: Int!) {
-        repository(owner: $owner, name: $name) {
-          issue(number: $number) {
-            parent { number title body url state author { login } repository { nameWithOwner } }
-          }
-        }
-      }
-    GRAPHQL
-
-    # The plan a sub-issue belongs to — how /build reconstructs a subtask's
-    # scope (sub-issues carry thin bodies; the parent plan is the spec).
-    # Works for adopted issues too, since adoption creates the same native
-    # relationship.
-    #
-    # @return [Issue, nil] nil when the issue has no parent
-    sig { params(owner_repo: String, number: Integer).returns(T.nilable(Issue)) }
-    def parent_issue(owner_repo, number)
-      owner, name = owner_repo.split("/", 2)
-      data = graphql(PARENT_ISSUE_QUERY, owner: owner, name: name, number: number)
-      parent = data.dig("repository", "issue", "parent")
-      return nil unless parent
-
-      Issue.new(
-        number: parent.fetch("number"),
-        title: parent.fetch("title"),
-        body: parent["body"] || "",
-        html_url: parent.fetch("url"),
-        state: parent.fetch("state").downcase,
-        # dig: ghost/deleted users surface as a null author object.
-        author: parent.dig("author", "login").to_s,
-        repo: parent.fetch("repository").fetch("nameWithOwner"),
-      )
-    end
-
     # Acknowledge a command with a reaction (👀 while running) — never a
     # status comment.
     #
@@ -573,56 +492,6 @@ module AiFlow
       api(
         "repos/#{owner_repo}/#{namespace}/comments/#{comment_id}/reactions",
         method: "POST", payload: { content: reaction },
-      )
-    end
-
-    # @return [Array<Issue>] the issue's native sub-issues
-    sig { params(owner_repo: String, number: Integer).returns(T::Array[Issue]) }
-    def sub_issues(owner_repo, number)
-      api_list("repos/#{owner_repo}/issues/#{number}/sub_issues").map { |data| to_issue(data) }
-    end
-
-    # The issues this one is blocked by — GitHub's native dependency edge,
-    # what /split --apply writes for a `depends_on` and /build --split
-    # orders waves from.
-    #
-    # @return [Array<Issue>] the blocking issues
-    sig { params(owner_repo: String, number: Integer).returns(T::Array[Issue]) }
-    def blocked_by(owner_repo, number)
-      api_list("repos/#{owner_repo}/issues/#{number}/dependencies/blocked_by").map { |data| to_issue(data) }
-    end
-
-    # Record that `owner_repo#number` is blocked by `blocking_repo#blocking_number`.
-    # The endpoint takes the blocking issue's REST id, read here so callers
-    # speak in references.
-    #
-    # @return [void]
-    sig { params(owner_repo: String, number: Integer, blocking_repo: String, blocking_number: Integer).void }
-    def add_blocked_by(owner_repo, number, blocking_repo:, blocking_number:)
-      blocking_id = api("repos/#{blocking_repo}/issues/#{blocking_number}").fetch("id")
-      api(
-        "repos/#{owner_repo}/issues/#{number}/dependencies/blocked_by",
-        method: "POST", payload: { issue_id: blocking_id },
-      )
-    end
-
-    # Add assignees to an issue (additive; existing assignees stay).
-    #
-    # @return [void]
-    sig { params(owner_repo: String, number: Integer, assignees: T::Array[String]).void }
-    def assign_issue(owner_repo, number, assignees:)
-      api("repos/#{owner_repo}/issues/#{number}/assignees", method: "POST", payload: { assignees: assignees })
-    end
-
-    # Attach an existing issue as a sub-issue of the parent (native sub-issue
-    # API; the sub-issue may live in another repo of the same owner).
-    #
-    # @return [void]
-    sig { params(owner_repo: String, parent_number: Integer, sub_issue_id: Integer).void }
-    def add_sub_issue(owner_repo, parent_number, sub_issue_id)
-      api(
-        "repos/#{owner_repo}/issues/#{parent_number}/sub_issues",
-        method: "POST", payload: { sub_issue_id: sub_issue_id },
       )
     end
 
@@ -664,17 +533,6 @@ module AiFlow
     sig { params(owner_repo: String, number: Integer).void }
     def close_pull_request(owner_repo, number)
       api("repos/#{owner_repo}/pulls/#{number}", method: "PATCH", payload: { state: "closed" })
-    end
-
-    # Assign users to an issue or PR (PRs share the issues namespace).
-    #
-    # @return [void]
-    sig { params(owner_repo: String, number: Integer, logins: T::Array[String]).void }
-    def add_assignees(owner_repo, number, logins)
-      api(
-        "repos/#{owner_repo}/issues/#{number}/assignees",
-        method: "POST", payload: { assignees: logins },
-      )
     end
 
     # @return [String] the repo's default branch
@@ -814,61 +672,11 @@ module AiFlow
       to_pull_request(api("repos/#{owner_repo}/pulls/#{number}"))
     end
 
-    # @return [Integer] the user's id (the stable half of the noreply
-    #   credit address)
-    sig { params(login: String).returns(Integer) }
-    def user_id(login)
-      api("users/#{login}").fetch("id")
-    end
-
     # @return [String] the user's effective permission on the repo:
     #   "admin", "write", "read", or "none"
     sig { params(owner_repo: String, login: String).returns(String) }
     def collaborator_permission(owner_repo, login)
       api("repos/#{owner_repo}/collaborators/#{login}/permission").fetch("permission")
-    end
-
-    # The owner's repositories — /split's routing menu. One page of 100
-    # covers the org; personal accounts (ai-flow on JPDuchesne/**) use the
-    # users endpoint instead. Memoized: the menu is read several times per
-    # run.
-    #
-    # @return [Array<String>] "owner/repo" names
-    sig { params(owner: String).returns(T::Array[String]) }
-    def owner_repos(owner)
-      @owner_repos[owner] ||= begin
-        list = begin
-          api("orgs/#{owner}/repos?per_page=100")
-        rescue Error
-          api("users/#{owner}/repos?per_page=100")
-        end
-        (list || []).map { |repo| repo.fetch("full_name") }
-      end
-    end
-
-    # Repos this token's App installation can act on — exactly the repos
-    # /split may create sub-issues in. Empty under a plain token (local
-    # runs), which makes every cross-repo route fall back to the parent's
-    # repo: conservative, never over-permissive.
-    #
-    # @return [Array<String>] "owner/repo" names
-    sig { returns(T::Array[String]) }
-    def app_installed_repos
-      @app_installed_repos ||= (api("installation/repositories?per_page=100") || {})
-                               .fetch("repositories", [])
-                               .map { |repo| repo.fetch("full_name") }
-    rescue Error
-      @app_installed_repos = []
-    end
-
-    # Open issues (never PRs — the shared REST namespace mixes them in) —
-    # /split's discovery pool for existing-issue matching.
-    #
-    # @return [Array<Issue>]
-    sig { params(owner_repo: String, limit: Integer).returns(T::Array[Issue]) }
-    def open_issues(owner_repo, limit: 50)
-      list = api("repos/#{owner_repo}/issues?state=open&per_page=#{limit}") || []
-      list.reject { |data| data.key?("pull_request") }.map { |data| to_issue(data) }
     end
 
     private

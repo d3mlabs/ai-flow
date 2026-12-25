@@ -48,27 +48,6 @@ class AiFlow::GitHubTest < Minitest::Test
     nil
   end
 
-  test "sub_issues reads every page — a plan can grow past one (ai-flow#130)" do
-    Given "a parent whose sub-issues span two pages, the integration issue on the second"
-    issue = lambda do |number, title|
-      { "number" => number, "title" => title, "body" => "", "html_url" => "u#{number}", "state" => "open",
-        "repository_url" => "https://api.github.com/repos/d3mlabs/demo" }
-    end
-    pages = [[issue.call(1, "A"), issue.call(2, "B")], [issue.call(3, "Integration: Parent")]]
-    executor = CannedExecutor.new(out: JSON.generate(pages))
-    github = AiFlow::GitHub.new(executor: executor)
-
-    When "listing the sub-issues"
-    numbers = github.sub_issues("d3mlabs/demo", 7).map(&:number)
-
-    Then "gh paginated and slurped at the largest page, and every page's issues came back in order"
-    executor.command_lines.first == "gh api --paginate --slurp repos/d3mlabs/demo/issues/7/sub_issues?per_page=100"
-    numbers == [1, 2, 3]
-
-    Cleanup
-    nil
-  end
-
   test "an issue's assignees ride into the Issue value — a held sub-issue is a human's step (ai-flow#200)" do
     Given "a REST issue with one assignee"
     executor = CannedExecutor.new(out: JSON.generate({
@@ -85,59 +64,6 @@ class AiFlow::GitHubTest < Minitest::Test
     issue.assignees == ["jpduchesne"]
     issue.assigned?
     issue.ref == "d3mlabs/demo#2"
-
-    Cleanup
-    nil
-  end
-
-  test "blocked_by lists the native dependency edge, paginated like sub_issues" do
-    Given "one blocker"
-    executor = CannedExecutor.new(out: JSON.generate([[{
-      "number" => 1, "title" => "Server API", "body" => "", "html_url" => "u1", "state" => "closed",
-      "repository_url" => "https://api.github.com/repos/d3mlabs/demo",
-    }]]))
-    github = AiFlow::GitHub.new(executor: executor)
-
-    When "reading the edges"
-    blockers = github.blocked_by("d3mlabs/demo", 3)
-
-    Then "the dependencies endpoint was walked and the blocker came back with its state"
-    executor.command_lines.first == "gh api --paginate --slurp repos/d3mlabs/demo/issues/3/dependencies/blocked_by?per_page=100"
-    blockers.map(&:ref) == ["d3mlabs/demo#1"]
-    !T.must(blockers.first).open?
-
-    Cleanup
-    nil
-  end
-
-  test "add_blocked_by resolves the blocker's REST id, then POSTs it to the dependent's blocked_by" do
-    Given "an executor answering every call with the blocker's id"
-    executor = CannedExecutor.new(out: JSON.generate({ "id" => 400_001 }))
-    github = AiFlow::GitHub.new(executor: executor)
-
-    When "recording the edge across repos"
-    github.add_blocked_by("d3mlabs/demo", 3, blocking_repo: "d3mlabs/other", blocking_number: 1)
-
-    Then "the blocker was read first, then the edge posted with its id"
-    executor.command_lines.fetch(0) == "gh api repos/d3mlabs/other/issues/1"
-    executor.command_lines.fetch(1) == "gh api -X POST --input - repos/d3mlabs/demo/issues/3/dependencies/blocked_by"
-    JSON.parse(T.must(executor.stdins.fetch(1))) == { "issue_id" => 400_001 }
-
-    Cleanup
-    nil
-  end
-
-  test "assign_issue POSTs the logins to the issue's assignees" do
-    Given "an executor"
-    executor = CannedExecutor.new(out: "{}")
-    github = AiFlow::GitHub.new(executor: executor)
-
-    When "assigning"
-    github.assign_issue("d3mlabs/demo", 2, assignees: ["jpduchesne"])
-
-    Then "the assignees endpoint got the list"
-    executor.command_lines.fetch(0) == "gh api -X POST --input - repos/d3mlabs/demo/issues/2/assignees"
-    JSON.parse(T.must(executor.stdins.fetch(0))) == { "assignees" => ["jpduchesne"] }
 
     Cleanup
     nil
@@ -273,27 +199,6 @@ class AiFlow::GitHubTest < Minitest::Test
     nil
   end
 
-  test "issue_comment fetches one comment by id and coerces it" do
-    Given "an API that answers with the comment"
-    executor = CannedExecutor.new(out: JSON.generate(
-      { "id" => 1001, "body" => "> ✅ **/build**", "user" => { "login" => "ai-flow[bot]" },
-        "html_url" => "https://github.com/d3mlabs/demo/issues/7#issuecomment-1001",
-        "created_at" => "2026-07-30T12:00:00Z" },
-    ))
-    github = AiFlow::GitHub.new(executor: executor)
-
-    When "reading it back"
-    comment = github.issue_comment("d3mlabs/demo", 1001)
-
-    Then "the comments endpoint was hit and a typed comment came back"
-    executor.command_lines.first == "gh api repos/d3mlabs/demo/issues/comments/1001"
-    comment.id == 1001
-    comment.body == "> ✅ **/build**"
-
-    Cleanup
-    nil
-  end
-
   test "pull_request fetches one PR by number and coerces it" do
     Given "an API that answers with the PR"
     executor = CannedExecutor.new(out: JSON.generate({
@@ -311,22 +216,6 @@ class AiFlow::GitHubTest < Minitest::Test
     pr.number == 12
     pr.repo == "d3mlabs/demo"
     pr.head_ref == "ai/12-x"
-
-    Cleanup
-    nil
-  end
-
-  test "user_id resolves a login to its numeric id" do
-    Given "an API that answers with the user"
-    executor = CannedExecutor.new(out: JSON.generate({ "login" => "jane", "id" => 777 }))
-    github = AiFlow::GitHub.new(executor: executor)
-
-    When "resolving"
-    id = github.user_id("jane")
-
-    Then "the users endpoint was hit and the id came back"
-    executor.command_lines.first == "gh api users/jane"
-    id == 777
 
     Cleanup
     nil

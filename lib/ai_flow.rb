@@ -22,7 +22,6 @@ require "ai_flow/github"
 require "ai_flow/provenance"
 require "ai_flow/repo_config"
 require "ai_flow/persistent_workspace"
-require "ai_flow/acp_client"
 require "ai_flow/agent"
 require "ai_flow/agent_output"
 require "ai_flow/comment_parser"
@@ -30,7 +29,10 @@ require "ai_flow/commit_identity"
 require "ai_flow/rebase"
 require "ai_flow/context"
 require "ai_flow/plan_body"
-require "ai_flow/subtasks_section"
+require "ai_flow/plan_graph"
+require "ai_flow/plan_graph_reader"
+require "ai_flow/plan_checks"
+require "ai_flow/plan_panel"
 require "ai_flow/rich_diff"
 require "ai_flow/result_writer"
 require "ai_flow/org_invariants"
@@ -38,7 +40,7 @@ require "ai_flow/proposal_checks"
 require "ai_flow/commands/batch"
 require "ai_flow/commands/split"
 require "ai_flow/commands/build"
-require "ai_flow/commands/build_split"
+require "ai_flow/commands/plan_build"
 require "ai_flow/commands/learn"
 require "ai_flow/dispatcher"
 require "ai_flow/review_unit"
@@ -65,7 +67,8 @@ require "ai_flow/cli/dispatch"
 require "ai_flow/cli/gate"
 require "ai_flow/cli/adopt"
 
-# ai-flow: GitHub-side slash commands (/ask, /edit, /split, /build) that run
-# the headless Cursor agent on self-hosted runners. See README.md.
+# ai-flow: GitHub-side slash commands (/ask, /edit, /split, /build, /learn)
+# on self-hosted runners — every agent pass through `dev agent run`, every
+# plan build through `dev plan build`. See README.md.
 module AiFlow
 end

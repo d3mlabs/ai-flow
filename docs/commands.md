@@ -22,21 +22,27 @@ anchor — the remote cmd+L.
 ## Flag grammar
 
 Flags select **machine-actionable mode only** — the tokens the dispatcher
-acts on before launching the agent (which evidence to assemble, which run
-cost to expect): `/split --dry`/`--apply` pick a phase, `/build --split`
-picks a shape, `/learn --scan`/`--promote` pick an input mode. Everything
-after the flags — the rest of the line, following lines, the quoted block
-above — is **content the agent judges**: statements, targets, steering. So
-`/learn --scan the backend and its clients, focus on error handling` parses
-one flag (`--scan`) and hands the rest to the agent verbatim.
+acts on before launching anything (which evidence to assemble, which run
+cost to expect): `/split --dry` picks a phase, `/learn --scan`/`--promote`
+pick an input mode, `--model <id>` names the model a pass runs on.
+Everything after the flags — the rest of the line, following lines, the
+quoted block above — is **content the agent judges**: statements, targets,
+steering. So `/learn --scan the backend and its clients, focus on error
+handling` parses one flag (`--scan`) and hands the rest to the agent
+verbatim. A valued flag is spelled either way, `--model=claude-4` or
+`--model claude-4`.
 
-Two flags `/learn` deliberately does *not* get: no `--dry`/`--apply`,
-because every capture form already **is** two-phase — the proposal PR is the
-staged change and merge is the apply (`/split` needs explicit phases only
-because its staging medium is the issue body itself). And no
-`--split`/routing flag, because where learnings land (same repo, another
-repo, the org tier) is target scope — rubric-judged content under this same
-principle, not a mode.
+The two commands that act on an **issue as a plan** — `/split`, and
+`/build` on an issue — take no content at all: the issue's body is the
+spec, and a correction to it is a body edit (`dev plan pull` / `dev plan
+push`), never a comment. An instruction or a quote on either is refused
+(the messages are under each command).
+
+Two flags `/learn` deliberately does *not* get: no `--dry`, because every
+capture form already **is** two-phase — the proposal PR is the staged
+change and merge is the apply. And no routing flag, because where
+learnings land (same repo, another repo, the org tier) is target scope —
+rubric-judged content under this same principle, not a mode.
 
 ## Surfaces at a glance
 
@@ -44,9 +50,8 @@ principle, not a mode.
 |---|---|---|---|---|
 | `/ask` | ✅ answers on the plan | ✅ answers on the description | ✅ answers threaded, line anchor as scope | ✅ answers on the review panel |
 | `/edit` | ✅ edits the plan body | ✅ edits the description | ✅ edits the description, anchor as focus | ✅ edits the description |
-| `/split` | ✅ dry / apply / bare | — | — | — |
-| `/build` | ✅ plan → PR (state-aware) | ✅ iterates the head branch | ℹ️ refused, sweep picks the thread up | ✅ iterates the head branch |
-| `/build --split` | ✅ orchestrates sub-issues | ℹ️ refused | ℹ️ refused | ℹ️ refused |
+| `/split` | ✅ `dev plan split`: dry / bare | — | — | — |
+| `/build` | ✅ `dev plan build`: the plan's subtree, panel in place | ✅ iterates the head branch | ℹ️ refused, sweep picks the thread up | ✅ iterates the head branch |
 | `/learn` | ✅ sweeps body + discussion | ✅ sweeps the PR | ✅ sweeps the PR | ✅ sweeps the PR |
 | `/learn <statement>` | ✅ dictated, any surface | ✅ dictated | ✅ dictated | ✅ dictated |
 | `/learn --scan` | ✅ surveys the repo | ✅ surveys | ✅ surveys | ✅ surveys |
@@ -113,207 +118,162 @@ If the body moved while the batch ran, nothing is written:
 
 ## /split
 
-Plan/apply over sub-issues, like Terraform: the LLM participates only in
-the propose phase; the execute phase is a deterministic parse of the frozen
-artifact.
+`/split` on an issue runs `dev plan split <owner/repo#n>` in the job's
+checkout and renders what it printed. The decomposition is dev's: the
+agent proposes the nodes from the plan's body, dev stages the drafts under
+the checkout's `.cursor/plans/split/`, applies them as sub-issues with
+their `blocked_by` edges (a human's step labelled `manual` and assigned to
+the champion), and checks the result. What a split produces, how the
+stage is edited between the phases and what each node's body carries are
+dev's contract — `dev plan split --help` and the dev-plan skill.
 
 | Invocation | What runs |
 |---|---|
-| `/split --dry` | One agent pass proposes the full subtask set from the plan's implementation table and its Rollout section, then a guarded PATCH stages it as a fenced-yaml `## Subtasks` section in the plan body — human-editable escrow. Nothing is created. The panel lists each entry with its 0-based index (the `depends_on` key), its edges (`→ after [0], [2]`), and for an `existing:` ref what `--apply` will do: `will adopt … (parentless)` — a reparent — `will link … (owned by owner/repo#n)`, `kept … (already a sub-issue of this plan)`, or `will adopt? … (parent unreadable)` when the App cannot see the child's repo. An act the Rollout names that the pass did not stage is listed under *Named in Rollout, not staged*. |
-| `/split --apply` | **No agent call.** Parses the `## Subtasks` section as it exists at apply time and reconciles sub-issues against it: creates, adopts, keeps, closes stale; records each `depends_on` as a native *blocked by* edge; assigns each `manual:` entry to the plan's champion; then deletes the section. Human edits between the phases are honored as intent. Re-running is idempotent. The panel lists each sub-issue by disposition and ends with `edges: N recorded, M already present, K refused` — a warning when the spec declares dependencies and none landed. |
-| `/split` (bare) | Both phases in one run. |
-| `/split <instruction>` | The instruction feeds the propose phase (with `--dry` or bare). |
+| `/split --dry` | `dev plan split <ref> --dry`: proposes and stages, applies nothing. |
+| `/split` (bare) | `dev plan split <ref>`: applies a stage it finds, or proposes and applies in one run. |
+| `/split --model <id>` | The proposal's model, passed as `dev plan split --model`. |
 
-### Per-subtask repo routing
+The result comment carries dev's transcript collapsed under a `<details>`
+block, then the **plan checks** (below). A split that fails quotes the
+last lines of dev's output on the ⚠️ panel; the whole stream is in the
+job log.
 
-Every proposal entry carries a `repo:` — the repository its work lands in.
-The agent sees the full repo menu of the plan's owner (a `Target repos:`
-line in the plan body narrows it — declared scope), each annotated with
-whether the ai-flow App is installed there. The agent is never blindfolded
-into a subset; deterministic Ruby enforces reality at apply time:
+`/split` takes no content. The body is the spec the split reads, so an
+instruction or a quote on the command is refused:
 
-- App installed on the target → the sub-issue is created there (native
-  cross-repo sub-issue of the plan).
-- App **not** installed → the sub-issue is created on the parent's repo
-  instead, with an `Intended repo: <owner/repo>` line in its body, and the
-  result panel warns: install the App there and re-run `/split` to move it.
-  Never a silent reroute.
+> /split takes no instruction — the plan's body is the spec the split reads. Edit the body (`dev plan pull` / `dev plan push`), then `/split` again.
 
-Dependencies are GitHub's native issue dependencies: at apply, each
-`depends_on` becomes a *blocked by* edge on the dependent sub-issue
-(rendered on the issue, searchable with `is:blocked`). An edge GitHub
-refuses — the blocking issue is not readable by the App, or lives under
-another owner — is a panel warning: the dependent exists, `/build --split`
-just will not wait on that blocker. The panel ends with the tally,
-`edges: N recorded, M already present, K refused`. When the spec declares
-at least one `depends_on` and nothing was recorded or already present, that
-last line is a warning instead: `/build --split` orders waves from these
-edges, so a plan without them would dispatch every sub-issue in one wave.
+`--apply` was the second verb of an earlier two-phase grammar; dev's
+stage is applied by the bare verb, and the flag is refused naming it:
 
-### Acts the Rollout names
+> /split --apply is gone: bare /split applies the staged split, or proposes and applies one.
 
-The propose pass reads the Tech design's Rollout section as well as the
-implementation table. An act the Rollout names that no table row covers —
-a release gate, an "every host upgraded" check, a repository setting, an
-adopter's switch that ships as a release — is staged like any other
-subtask: `manual: true` when a human does it, its `depends_on` inferred
-from the Rollout's Order paragraph.
+### Plan checks
 
-An act the pass cannot stage — another plan's step, one too vague to title
-— is listed on the panel with the agent's one-line reason, so the gap is
-visible before `--apply`:
-
-> ⚠️ Named in Rollout, not staged — add each to the `## Subtasks` section before `/split --apply`, or leave it out knowingly:
-> - plans#67's grants — another plan's step; the cleanup's wait on it is not recorded
-
-Bare `/split` carries the same list on its apply panel; the section is
-gone by then, so the remedy reads *file each by hand as a sub-issue of
-this plan*. `--apply` alone has no proposal and lists nothing.
-
-### The `## Subtasks` section (v1)
-
-~~~markdown
-## Subtasks
-<!-- ai-flow:subtasks v1 — edit freely, then comment `/split --apply` -->
-
-```yaml
-- title: "Hosted authorize job gating dispatch"
-  repo: d3mlabs/ai-flow
-
-- title: "Restrict Default runner group"
-  repo: d3mlabs/plans
-  depends_on: [0]
-  existing: d3mlabs/plans#9
-  # possible match: d3mlabs/plans#12 "Runner group hardening"
-```
-~~~
-
-- Entries are **title-only** — the parent plan is the spec, and sub-issues
-  are thin tracking shards of it, so titles must be self-explanatory about
-  their scope. A title is at most 256 characters: `/build` opens the
-  sub-issue's PR under it, and GitHub refuses longer PR titles — both
-  `--dry` and `--apply` refuse a longer one. On `--dry` the agent's
-  proposal gets one repair round first: the refusal goes back to the agent
-  with the request for a full corrected list, and only a second refusal
-  fails the pass. A hand-edited spec on `--apply` is the human's to fix.
-  There is no per-subtask body in the interface; keys outside it are
-  ignored. Bespoke context belongs on the created sub-issue, added after
-  apply.
-- `title` is the reconciliation key — editing a title means "different
-  subtask" (the old one closes as stale, a new one is created). Because
-  matching sub-issues are kept untouched, context added directly to a
-  sub-issue survives later reconciliations.
-- `depends_on` holds 0-based entry indices within the section; recorded as
-  *blocked by* edges only at apply time, once numbers exist.
-- `existing: owner/repo#n` marks a subtask already tracked by an open
-  issue — set by the agent, the human, or promoted from a
-  `# possible match:` comment (Ruby-added suggestions from a per-title
-  search; resolve or delete them, they are never decisions).
-- `manual: true` marks a human step the plan still depends on — a
-  repository ruleset or setting, a permission grant, an App install, a
-  secret. It is a real subtask (dependents wait on it) that no agent is
-  dispatched at. At apply it is **assigned to the plan's champion** (the
-  `Champion:` line under `## Team`): the assignee is what records that a
-  step is a human's — it is the one thing the sub-issues panel renders per
-  row, and `/build --split` holds any sub-issue a human holds until they
-  close it. Agent steps stay unassigned. An entry whose issue already has
-  an assignee is left to them. The agent sets `manual:` when the plan
-  describes the step as a human action, in the implementation table or in
-  the Rollout; the human can add or drop it in the staged yaml. `--dry` labels such entries
-  `— manual (a human step; /build --split will not dispatch it)`; the
-  apply panel says `— manual, assigned to @champion`.
-- The HTML comment carries the format version.
-
-Created sub-issues get a thin templated body: a `Part of owner/repo#n.`
-line (human-facing decoration — `/build` trusts the native parent
-relationship, not prose), plus the `Intended repo:` line for a fallback.
-
-At apply, an `existing:` entry is never created: a **parentless** issue is
-*adopted* as a native sub-issue of the plan; one already owned by another
-parent is *referenced* — it is not reparented, gets no assignee and no
-edge of its own, and gates its dependents only through their *blocked by*
-edges (GitHub allows one parent per issue).
-
-**Canonicity transfers at apply.** Before apply, the yaml spec is
-canonical. At apply, the spec becomes three GitHub facts — the native
-sub-issue relationship, the *blocked by* edge, the assignee of a manual
-step — and the section is **deleted**. Nothing in the plan body records
-the decomposition after that, so nothing in it can go stale when a
-sub-issue is added, closed or re-assigned by hand: the sub-issues panel is
-the record, and `dev plan pull` renders it into the local file. The apply
-panel is the one place the dispositions (created / adopted / referenced /
-kept / closed) are written out. Re-splitting later means a fresh `--dry`.
-
-### /split refusals, verbatim
-
-> /split takes --dry or --apply, not both.
-
-> no staged `## Subtasks` spec found — run `/split --dry` first.
-
-> the `## Subtasks` spec is not valid yaml (…) — fix it or re-run `/split --dry`.
-
-> "Ruleset" is a manual step, and a manual step is assigned to the plan's champion — this plan names none. Add a `Champion:` line under `## Team` and re-run `/split --apply`.
-
-> owner/repo#12 ("Ruleset") is a manual step and @champion cannot be assigned to it (…) — grant @champion access to owner/repo and re-run `/split --apply`; until then /build --split would treat it as an agent's step
-
-(The last one fails after the sub-issue exists: a re-run keeps it by title
-and assigns it once the grant is in place.)
-
-(A malformed hand-edit fails `--apply` loudly by design — the desired
-failure mode for an executable artifact.)
-
-> a subtask title is N characters; a PR title may be at most 256 — shorten it (the plan is the spec, the title only names the scope): …
-
-(On `--dry`, this is what the agent sees in its repair round; it reaches
-the comment only when the agent overruns twice.)
-
-> the plan body changed while /split was running — nothing was written; retry
+`/split` and `/edit` on an issue end by running `dev plan graph <ref>
+--check --json` — a split or a body edit may have broken one of the
+plan's contracts — and render its findings from that one JSON on two
+surfaces: a **Plan checks (`dev plan graph --check`)** section at the
+bottom of the result comment, and the same text in the run's job summary
+(`GITHUB_STEP_SUMMARY`). Each failure is a ❌ line, each notice an ℹ️
+line, the ref then dev's message, the refs as dev writes them
+(`owner/repo#n`). A
+clean graph renders no section. The checks are dev's — what they cover is
+`dev plan graph --help` — and `/build` on a plan refuses on the same
+failures (below). An `/edit` on a pull request description runs none:
+there is no plan to check.
 
 ## /build
 
-### On an issue — state-aware, never state-driven
+### On an issue — the plan's subtree, built by dev
 
-`/build` never implicitly runs `/split --apply`; the simple-plan path stays
-first-class (one issue, one `/build`, one PR, no split required). But it
-reads the split state and reacts:
+`/build` on an issue is `dev plan build <owner/repo#n>`. The issue may be
+a plan, a sub-plan or a single node; dev derives the graph, dispatches
+what is ready — one plan job per node, each on the node's own repo's
+runners — and, on a plan, stays until the subtree is done. ai-flow is the
+GitHub surface over that run: the panel on the command comment, edited in
+place from dev's stream, and one notification when it ends. Nothing of
+the build — which nodes are ready, what each job does, how a PR is cut
+and stacked, what `manual` and `held` mean — is ai-flow's; the contract is
+`dev plan build --help` and the dev-plan skill.
 
-| Plan state | /build's reaction |
-|---|---|
-| No sub-issues, no `## Subtasks` spec | Proceed: agent in isolated checkouts on branch `ai/<n>-<slug>` (one per `Target repos:` entry; no line means the issue's own repo), push, open a PR per changed target. The primary (first) target's PR carries `Closes owner/repo#n`; sibling PRs say `Part of` and every body cross-links the coordinated set. All carry the `ai-flow:build` marker. |
-| Unapplied `## Subtasks` spec staged | **Refuse** — an unapplied proposal makes the plan-of-record ambiguous; building past it would silently discard the human's own staging. |
-| Open sub-issues exist | **Proceed**, with the result panel noting them — `--split` is a scoping choice (blast radius, reviewability), never an obligation. |
-| A PR is open on `ai/<n>-<slug>` | **Refuse** — the PR is the place to iterate (comment `/build` on it); close it to rebuild from scratch. Nothing runs, nothing is pushed. A merged or closed PR on the branch does not count: the branch is rebuilt and a new PR opens. |
-| The issue has an assignee | **Refuse** — a human holds it, so the step is theirs: the champion `/split --apply` assigned to a `manual:` entry, or anyone who took the issue. Nothing runs. Close it when done, or unassign it to let the agent build it. Under `/build --split` the node is ✋ and its dependents ⛔. |
+**The body is the spec, and issue comments are not context.** A node's
+job reads the issue's body and nothing posted under it, so a correction
+is a body edit (`dev plan pull` / `dev plan push`), never a comment, and
+`/build` takes no content: an instruction or a quote on the command is
+refused, verbatim —
 
-The branch is checked again before the push, so a PR that opened on it
-while the agent ran is not overwritten either: the run fails naming the
-PR, and no push happens.
+> /build takes no instruction — the issue's body is the spec, and issue comments are not context. Edit the body (`dev plan pull` / `dev plan push`), then `/build` again.
 
-The asymmetry is principled: an unapplied spec is the human's own staging
-left in limbo (refuse); applied sub-issues are a committed valid state
-(inform and proceed).
+**`/build` builds the subtree** — the issue and every node under it,
+sub-plans included — and nothing above it: it is the bare verb, never
+`--reach`. A blocker outside the subtree is waited on, not built; the
+upstream closure is `dev plan build <ref> --reach` from a laptop, the
+one place a build may cross plans. `/build --split` is accepted as an
+alias of `/build` (the flag the orchestrator once took; a plan is built
+as a plan whatever it is called), and `/build --model <id>` is passed as
+`dev plan build --model`.
 
-**On a sub-issue**, the prompt reconstructs the subtask's scope from the
-plan: the parent's body rides along as `<<<PARENT PLAN>>>` (located via the
-native parent relationship, so it works for adopted issues too) and the
-sibling subtask titles are listed as explicitly out of scope — the
-sub-issue's own thin body never has to duplicate the plan.
+**A plan is held from creation until its first `/build`.** `dev plan
+split` creates a plan's nodes `held`, and `dev plan build <n>` lifts the
+`held` label as it starts — so `/build` on a plan is what releases it,
+and `dev plan hold <n>` pauses it again. The panel renders a held node or
+sub-plan as ⏸️, and a node blocked by one as `⛔ … held by owner/repo#n`.
 
-The refusal, verbatim:
+**The checks gate the build.** The first read is `dev plan graph <ref>
+--json --deep --check` — the snapshot and the checks in one call; a
+failure refuses the build with the failures quoted, one per line, as dev
+wrote them:
 
-> ℹ️ **/build** — this plan has a staged /split proposal. `/split --apply` it or delete the `## Subtasks` section, then re-run /build.
+> `dev plan graph owner/repo#n --check` found 2 failures — the plan does not build until fixed:
+>
+> - owner/repo#12 …
+> - owner/repo#14 …
 
-The open-sub-issues note, verbatim:
+Notices do not refuse; they render at the top of the panel under
+*Notices from `dev plan graph --check`*.
 
-> ℹ️ This plan has N open sub-issue(s) (owner/repo#n, …) — this /build covered the whole plan; close or /build them individually if they were meant to scope the work.
+### The panel
 
-The open-PR refusal, verbatim:
+The first render is `dev plan graph <ref> --json --deep`: the whole
+subtree, a sub-plan's descendants indented under their sub-plan's row
+(from each node's `plan` field). Every event of `dev plan build --json`
+is then applied to that snapshot and the panel re-rendered in place on
+the command comment — an edit, never a new comment, so the panel pings
+nobody. The renderer keeps nothing across events but its last render;
+the same text is the run's job summary.
 
-> ⏹ **/build** — https://github.com/owner/repo/pull/n is open for this issue — comment on the PR to iterate it, or close it to rebuild.
+```markdown
+> 🔄 **/build** — d3mlabs/plans#104 · 6 nodes · built 2 · processing 1 · needs you 1 (d3mlabs/ai-flow#256) · blocked 2
+>
+> - ✅ – d3mlabs/ai-flow#251 – [PR](…)
+> - ⏳ – d3mlabs/ai-flow#255 – ⚙️ [workflow run](…)
+> - ❌ – d3mlabs/ai-flow#256 – ⚙️ [workflow run](…)
+> - ⛔ – d3mlabs/ai-flow#257
+>   - blocked by d3mlabs/ai-flow#252 (d3mlabs/plans#105)
+> - ⏸️ – d3mlabs/dev#1105
+>   - held — `/build` lifts it
+>   - ✅ – d3mlabs/dev#1106 – [PR](…)
+>   - ⛔ – d3mlabs/dev#1107
+>     - held by d3mlabs/dev#1105
+```
 
-The held-issue refusal, verbatim:
+A row is the node's glyph — dev's, carried on the snapshot and every
+`state` event — then the node as a bare `owner/repo#n`, which GitHub
+renders as the issue's title with its live open/closed icon, then its
+links: `[PR](…)` once one is open, `⚙️ [workflow run](…)` once a job is.
+Under the row, one line per thing the reader must know: each open
+blocker — `blocked by owner/repo#n`, with the blocker's **plan in
+parentheses when it lies outside this one**, so the reader knows which
+plan to look at, or `held by owner/repo#n` when the blocker is held — a
+held node's own `held — /build lifts it`, a manual node's `a human's
+step; close it when done`, or the reason dev derived. Every ref the panel
+writes is the full `owner/repo#n` dev derived; the renderer shortens
+nothing (GitHub autolinks `owner/repo#n`; `repo#n` it does not).
 
-> ✋ **/build** — @login holds this issue: a human's step, not the agent's. Nothing ran — close it when done, or unassign it to let the agent build it.
+The headline counts the nodes by what they ask of the reader: *built*
+(done, a PR to review, or nothing to do), *processing* (ready, queued,
+running), *needs you* (a failure, a human's step, a busy workspace, a
+placeholder — each named, since each is an action), *blocked* (downstream
+of one of those, of a held node, or of an open issue outside the plan).
+Zero counts are omitted. The headline is 🔄 while anything is processing,
+⚠️ when the run ended with a *needs you* or *blocked* count, ✅ when
+everything built.
+
+**The one notification.** On the stream's `tally` event the surface
+posts one new comment under the panel, addressed to the requester —
+
+> @jane build of d3mlabs/plans#104 finished: 11 built, 1 failed (d3mlabs/dev#1077)
+
+— and that is the only comment a build adds. dev is not told where the
+panel is; the panel is ai-flow's edit of the command comment.
+
+**`/build` on a leaf** — a node with nothing under it — renders a
+one-row panel, ⏳ with the node's run link, and the command job ends
+when the driver exits after dispatch: dev does not stay for a single
+node. The row is not edited afterwards; the node's terminal mark —
+its PR, its close — completes it, and the job's own run page is where
+its progress shows.
 
 ### On a PR (top-level conversation comment) — iterate
 
@@ -398,217 +358,6 @@ as the thread's feedback, alongside any plain replies. The same holds for
 any command-led thread the bot never answered (a dropped `/ask`): it is
 outstanding feedback until the bot's reply is the thread's last word. A
 human replying after the bot reopens it, like any unresolved thread.
-
-## /build --split
-
-Orchestrates `/build` across the plan's open sub-issues: topological waves
-over their native *blocked by* edges, a final integration sub-issue ensured
-(created if the split didn't, blocked by every other), and a live
-checklist edited in place — one comment for the whole orchestration. It
-reads three GitHub facts and no prose: the sub-issue relationship, the
-*blocked by* edge, and the assignee.
-
-### The checklist
-
-One flat list, every open sub-issue in dependency order, one row each:
-
-```markdown
-> ⚠️ **/build --split** — 6 sub-issues · built 2 · needs you 2 ([d3mlabs/dev#1037](…), [d3mlabs/dev#1041](…)) · blocked 2
->
-> - 🛠️ – d3mlabs/dev#1034 – ⚙️ [comment](…), [workflow run](…)
->   - d3mlabs/dev#1046
-> - ➖ – d3mlabs/dev#1035 – ⚙️ [comment](…), [workflow run](…)
->   - No changes needed
-> - ❌ – d3mlabs/dev#1037 – ⚙️ [comment](…), [workflow run](…)
-> - ✋ – d3mlabs/dev#1041
->   - @jane's step; close it when done
->   - Blocked by:
->     - d3mlabs/dev#1034
-> - ⛔ – d3mlabs/dev#1043
->   - Blocked by:
->     - d3mlabs/dev#1041
-> - ⛔ – d3mlabs/plans#101
->   - Blocked by:
->     - d3mlabs/dev#1037
->     - d3mlabs/dev#1041
-```
-
-A row opens with a glyph for what this run did with the node, then the
-sub-issue as a bare reference. GitHub renders a bare `owner/repo#n` as the
-issue's title with its open/closed icon, so the row carries the issue's
-live state without repeating its title. The same goes for each PR and
-each blocker nested under the row: one per line, each with its own icon.
-Everything else is an explicit link or a sentence.
-
-| Glyph | State | Who moves it |
-|---|---|---|
-| 🛠️ | the child opened a PR (one nested line per PR) | its reviewer |
-| ➖ | the child ran and changed nothing | you: verify, then close or re-scope the sub-issue |
-| ⏳ | the child is running | the run |
-| 🕒 | queued; posted once the siblings it waits on have built | the run |
-| ✋ | a human's step (the sub-issue has an assignee); its open blockers listed | the assignee: close it when done |
-| ⚠️ | a fallback placeholder: the App is not installed where the work lands | install the App there and re-run `/split` |
-| 🔒 | the child found the repo's workspace held by another process | find the holder on the runner box (the comment names the lockfile), then re-run |
-| ❌ | the child failed | read the comment |
-| ⛔ | downstream of one of the four above, or of an open issue outside the plan | follow `Blocked by:`, then re-run |
-
-Rows a child was posted for (🛠️ ➖ ⏳ 🔒 ❌) carry `⚙️ [comment]` to the
-child's command comment and, once the child's dispatcher has posted its
-⏳ panel, `[workflow run]` to its Actions run.
-
-The headline counts the rows by bucket and names every node that needs a
-human: *built* is 🛠️ and ➖; *processing* is ⏳ and 🕒; *needs you* is
-✋ ⚠️ 🔒 ❌; *blocked* is ⛔. Zero counts are omitted. The headline is 🔄
-while anything is processing, ⚠️ when the run ended with a *needs you* or
-*blocked* count, and ✅ when everything built.
-
-A ⛔ row lists every blocker at once — a dependency blocked before the
-run and a sibling that failed during it both appear — and `Blocked by:`
-points at the nearest blocker, not the root: follow the chain. A closed
-sub-issue is not in the open set and has no row; the parent's sub-issues
-block and `dev plan pull` show the whole plan. The run page's step summary
-carries the same text, without GitHub's reference rendering.
-
-### Fan-out: one `/build` run per sub-issue
-
-A wave's members are independent of each other, so they build at once
-(ai-flow#115). For each sub-issue in the ready wave the orchestrator posts
-a child command on that sub-issue, as the ai-flow App:
-
-```
-/build --base=https://github.com/owner/repo/pull/12,https://github.com/owner/repo/pull/14 --for=jane
-```
-
-Each child is an ordinary `/build` run — dispatched by the same workflow,
-in the sub-issue's own repo (cross-repo sub-issues reach their own repo's
-runners — repo-scoped, or an org group that selects it), on whatever
-`ai-build` slots that repo sees. The orchestrator pool's group is its own
-(`ai-orchestrator`, open to every repo), never the agent slots' `ai-flow`
-group, whose selection is each repo's build concurrency. The orchestrator job runs on the
-`ai-orchestrator` pool and polls the children's comments: every issue-mode
-`/build` panel ends in a hidden outcome trailer (`<!-- ai-flow:outcome
-kind=… -->`: `pr_opened` with the PR urls, `already_open` with the PR
-already on the branch (counted as built, so dependents stack on it),
-`nothing_to_build`, `busy`, `failed`, `held` — the issue gained an
-assignee after the run read it, so the node is a human's step ✋), and a
-comment without one is a run still going. When every member has reported, the next wave is posted with
-its `--base` computed from the children's actual PRs. The checklist has
-one writer — this job — and is re-rendered after every wave posted and
-every poll: a running child is ⏳, a failed one ❌ (its dependents turn ⛔
-at once; the rest of the plan proceeds). The orchestrator's own run page
-mirrors this: its job log narrates the run (one group per wave; each child
-posted, its run found, its outcome) and its step summary is the latest
-checklist.
-
-Two valued flags exist for this, on `/build` itself:
-
-| Flag | Meaning |
-|---|---|
-| `--base=<pr url>[,<pr url>…]` | The dependency PRs to stack on (see *Stacked PRs*), fully qualified; absent, the build forks from the default branch. |
-| `--for=<login>` | The human whose run this is: PR "Requested by", assignee, commit credit. Honored only on a comment the App itself performed — on a human's comment the flag is inert. |
-
-The workflow's Bot guard admits a comment performed via *this* App (its
-id against the `AI_FLOW_APP_ID` secret) and no other bot's; only the
-dispatcher holds the App key, so only an orchestrator can author a child.
-Children are never `--split`, and panels edit comments in place, so the
-fan-out cannot loop. Without the App (`allow_token_fallback`) there is no
-identity to post children as, and `/build --split` refuses:
-
-> /build --split fans out as /build comments posted by the ai-flow App, and this run has no App (allow_token_fallback) — register the App to use it.
-
-Concurrency is the runner layer's: the whole wave is posted and GitHub
-queues what no visible slot can take; every build slot goes to children.
-The orchestrator is the one command that is not agent work — API calls and
-sleep for the plan's critical path — so the authorize scan routes it to
-**`ai-orchestrator`** instead of `ai-build`: a label for an always-on thin
-host with many cheap slots (`dev runner register --role
-d3mlabs/ai-flow:orchestrator --slots N` from any directory; nothing of
-the agent identity), never an
-agent slot (one child of parallelism lost, dies with the laptop) nor the
-hosted lane (bills build-shaped time). Its job timeout is six hours where
-an agent run's is two; a plan that cannot finish inside it leaves the
-checklist showing which children were still running — they land their
-own PRs regardless — and a human's `/build --split` on the parent is the
-resume. A `--split` with no `ai-orchestrator` runner online queues
-silently (GitHub shows the requested labels and *Waiting for a runner*,
-then cancels at 24 h); see the README's adoption step 3 for the check.
-
-A created integration sub-issue declares its `Target repos:` — the
-parent's own line when the plan declares one, else the sub-issues'
-distinct repos when they differ from the parent's. Its build therefore
-checks out the code the siblings actually landed in (a plans-repo
-integration issue gets a real code-repo workspace, not a code-less
-planning checkout), stacked on every sibling head.
-
-Nodes the orchestrator does not drive keep their row, with the reason,
-and their dependents are ⛔ until those issues close. No silent skips. Two
-kinds:
-
-- **Intended-repo fallbacks** (⚠️): sub-issues whose body carries
-  `Intended repo:` (created on the parent's repo because the App wasn't
-  installed where the work must land).
-- **Human-held steps** (✋): a sub-issue with an assignee — the champion
-  `/split` put there for a `manual:` entry, or a human who assigned
-  themself a shard (which makes it theirs; the orchestrator never
-  dispatches an agent onto a shard someone is working). A human's by
-  design, not a failure. The row lists the step's own open blockers, so
-  the human sees when it is ready. The run leaves the sub-issue open; once
-  the human closes it, it drops out of the open set and the next
-  `/build --split` builds its dependents.
-
-An adopted issue is this plan's — reparented at apply — and is built like
-a created sub-issue. An issue another plan owns is never a sub-issue here;
-it appears only as a blocker, read off the edge: open, it blocks its
-dependents; closed, it is satisfied.
-
-### Stacked PRs
-
-Dependent sub-issues build as **stacked PRs**: a sub-issue's branch is cut
-from its dependencies' PR heads (not the default branch), and its PR opens
-against that head. Each PR is therefore authored against the state its
-dependencies actually produced, its diff shows only its own delta for its
-whole life, and the integration sub-issue — which depends on every sibling
-— builds on their combined state by construction.
-
-Mechanics, per target repo of the dependent:
-
-- **One dependency PR in the repo**: the checkout starts from that PR's
-  head; the new PR opens against it.
-- **Several (fan-in)**: the checkout starts from the first head and merges
-  the rest (dependency order), so the pass sees the combined state; the PR
-  opens against the last head. Until the earlier siblings merge, such a
-  PR's diff transiently shows their commits too — bounded to actual fan-in
-  nodes, in practice mostly the integration sub-issue, which merges last
-  anyway.
-- **None** — the dependency produced no changes, is a satisfied external,
-  or lives in another repo (a branch cannot be based across repos): the
-  checkout forks from the default branch, as before.
-- **A dependency PR that has merged** — before the build was dispatched or
-  while it ran — has no head branch left to stack on or open against. The
-  build re-reads every base at dispatch and again when it opens its PR:
-  a merged dependency is skipped for stacking (its work is on its base
-  branch already) and the PR opens against that base branch.
-
-A stacked PR's marker records the commit its branch was cut from (`<!--
-ai-flow:build #n base:<sha> -->`). The stacked branch holds the
-dependency's commits by sha, and the dependency's own `/build` rebase
-rewrites them; the recorded sha is what lets the stacked PR's later
-rebases replay only its own commits (see *On a PR — iterate* under
-`/build`).
-
-Merging is meant to follow the dependency order, and GitHub makes that
-mechanical: when a base branch is deleted on merge, GitHub retargets the
-PRs stacked on it to the default branch. Enable **delete branch on merge**
-(or delete merged `ai/*` branches promptly) so stacked PRs never sit on a
-stale base.
-
-Refusals, verbatim:
-
-> /build --split runs on plan issues, not pull requests.
-
-> no open sub-issues — run /split first
-
-> dependency cycle among sub-issues: …
 
 ## /learn
 
@@ -789,6 +538,23 @@ second opinion. Rationale and the follow-up statistical form:
 `docs/paper.md` §6.2 and §15.
 
 ## Cross-cutting behavior
+
+- **Every agent pass is `dev agent run`.** `/build` on a PR, `/ask`,
+  `/edit`, `/review`, `/learn` and `/split`'s drafting all shell out to
+  `dev agent run <prompt> --cwd <checkout> --json [--model <id>]` and
+  render its `session/update` stream; ai-flow launches no agent of its own
+  and names no vendor. The model is `models.<command>` in
+  `.github/ai-flow.yml` (else `models.default`, else the provider's
+  default), passed as `--model`; `DEV_AGENT_MODEL` in the job's
+  environment is dev's override. `AI_FLOW_MODEL` is deprecated in its
+  favour: a run that finds it set emits one notice naming `DEV_AGENT_MODEL`
+  and honours it for one release. The MCP allowlist is `agent: mcp:
+  allow:` in the repo's `dev.yml`, read by dev; an `mcp.allow` (or
+  `mcp.session`, `workspace`) key left in `.github/ai-flow.yml` is ignored
+  with one notice naming the new key. ai-flow requires a dev that has the
+  verb and refuses with the install line otherwise:
+
+  > ai-flow runs every agent pass through `dev agent run`, which this runner's dev lacks (…) — install a dev release that has it: `brew install d3mlabs/d3mlabs/dev` (or `brew upgrade d3mlabs/d3mlabs/dev`)
 
 - **Permission gate**: only users with effective write access run commands
   (payload `author_association` first, collaborator-permission API as the
