@@ -54,6 +54,29 @@ class AiFlow::ResultWriterTest < Minitest::Test
     nil
   end
 
+  # dev#1181: `dev plan apply-workflows` reads the fenced diff off the raw
+  # comment body at line start; a `> ` in front would hide it.
+  test "a result's workflow-patch block rides outside the blockquote, verbatim from marker to end marker; the blockquote resumes after it" do
+    Given "a /build result whose last blocks are the patch note and a trailing line, with a blank context line in the diff"
+    body = "/build tweak CI"
+    segments = AiFlow::CommentParser.new.parse(body)
+    writer = AiFlow::ResultWriter.new(github: FakeGitHub.new)
+    patch = AiFlow::WorkflowsPatch.new(diff: "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n+on: push\n \n")
+    result = "✅ **/build** — committed.\n\n⚠️ left out of the commit:\n\n#{patch.section}\n\n⚠️ labelling failed."
+
+    When "rendering with a run url"
+    updated = writer.render(body, [[segments.fetch(0), result]], run_url: "https://github.com/d3mlabs/demo/actions/runs/9")
+
+    Then "the lines before the block are quoted, the block is not, the line after and the footer are"
+    updated == "/build tweak CI\n\n> ✅ **/build** — committed.\n>\n> ⚠️ left out of the commit:\n>\n" \
+               "#{patch.section}\n>\n> ⚠️ labelling failed.\n\n---\n\n" \
+               "> ⚙️ [workflow run](https://github.com/d3mlabs/demo/actions/runs/9)"
+    updated.include?("\n```diff\ndiff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n+on: push\n \n```\n")
+
+    Cleanup
+    nil
+  end
+
   test "the running line names the run — the dispatcher's first write on a command comment" do
     Expect
     AiFlow::ResultWriter.running_line("https://github.com/d3mlabs/demo/actions/runs/9") ==

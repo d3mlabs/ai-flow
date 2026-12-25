@@ -287,8 +287,9 @@ installation tokens, and its own token is downscoped to read-only — every
 GitHub write (push, PR, comment) is the dispatcher's, so the agent's token
 covers discovery reads across the installation and nothing else. Because
 the App lacks the `workflows` scope, `/build`
-excludes `.github/workflows/**` from its commits and panels the diff as a
-suggested patch for a human — with a human's credential — to apply.
+excludes `.github/workflows/**` from its commits, labels the PR
+`workflows-patch`, and panels the diff in a marked block for a human —
+with a human's credential — to apply: `dev plan apply-workflows <pr>`.
 
 Attribution model (who authors what, and why): see
 [docs/attribution.md](docs/attribution.md). Short form — local Cursor work is

@@ -78,6 +78,18 @@ module AiFlow
     sig { returns(String) }
     attr_reader :base_head
 
+    # The branch's head as the rebase found it: the commits above the fork
+    # point up to it are what the squash folded and the rebase replayed,
+    # and they are still readable by sha after both.
+    sig { returns(String) }
+    attr_reader :head_before
+
+    # The commit everything above is the branch's own, as resolved: the
+    # recorded upstream, or the merge-base, lifted over the leading commits
+    # whose patch the base already holds.
+    sig { returns(String) }
+    attr_reader :fork_point
+
     # The recorded upstream the branch no longer holds, when the rebase
     # fell back to the merge-base for its fork point; nil when the
     # upstream was used, or none was given.
@@ -124,6 +136,8 @@ module AiFlow
       @identity = identity
       @upstream = upstream
       @base_head = T.let("", String)
+      @head_before = T.let("", String)
+      @fork_point = T.let("", String)
       @unreachable_upstream = T.let(nil, T.nilable(String))
       @conflicts = T.let([], T::Array[String])
       @squashed = T.let(0, Integer)
@@ -198,9 +212,10 @@ module AiFlow
     def start!
       run!("git", "fetch", "origin", @base)
       @base_head = capture!("git", "rev-parse", "origin/#{@base}").strip
-      fork_point = resolve_fork_point
-      squash!(fork_point)
-      _out, err, ok = git("rebase", "--onto", "origin/#{@base}", fork_point)
+      @head_before = capture!("git", "rev-parse", "HEAD").strip
+      @fork_point = resolve_fork_point
+      squash!(@fork_point)
+      _out, err, ok = git("rebase", "--onto", "origin/#{@base}", @fork_point)
       return if ok
 
       conflicts = unmerged_paths
@@ -279,16 +294,15 @@ module AiFlow
       messages = branch_messages(fork_point)
       return if messages.size < 2
 
-      head = capture!("git", "rev-parse", "HEAD").strip
       run!("git", "reset", "--soft", fork_point)
       _out, err, ok = git("commit", "-m", CommitIdentity.squashed_message(messages))
       unless ok
-        run!("git", "reset", "--soft", head)
+        run!("git", "reset", "--soft", @head_before)
         raise FailedError, "git commit of the squashed branch failed: #{err.strip}"
       end
 
       @squashed = messages.size
-      @head_before_squash = head
+      @head_before_squash = @head_before
     end
 
     # @param fork_point [String] the sha everything above is the branch's own

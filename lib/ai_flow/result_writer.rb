@@ -157,11 +157,28 @@ module AiFlow
       end
     end
 
+    # Each line quote-prefixed — except a workflow-patch block, delivered
+    # verbatim: `dev plan apply-workflows` reads the fenced diff off the
+    # comment's raw body at line start, and a `> ` prefix would hide the
+    # fence from it and put two characters in front of every patch line.
+    # The block's markers bound the region, so the blockquote closes on
+    # the line before it and reopens on the line after.
+    #
     # @param text [String]
-    # @return [Array<String>] the text's lines, each quote-prefixed
+    # @return [Array<String>] the text's lines
     sig { params(text: String).returns(T::Array[String]) }
     def blockquote(text)
-      text.split("\n", -1).map { |line| line.empty? ? ">" : "> #{line}" }
+      verbatim = T.let(false, T::Boolean)
+      text.split("\n", -1).map do |line|
+        verbatim = true if line == WorkflowsPatch::MARKER
+        rendered =
+          if verbatim then line
+          elsif line.empty? then ">"
+          else "> #{line}"
+          end
+        verbatim = false if line == WorkflowsPatch::END_MARKER
+        rendered
+      end
     end
 
     # Deliver the results: edit the command comment in place, or upsert the

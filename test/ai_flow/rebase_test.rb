@@ -67,16 +67,19 @@ class AiFlow::RebaseTest < Minitest::Test
     When "starting the rebase"
     rebase = onto(executor)
 
-    Then "fetch, the base head read, the fork point found and checked against the base's patches, the branch's commits read, then rebase with the identity flags and GIT_EDITOR=true; the value reads clean"
+    Then "fetch, the base head and the head read, the fork point found and checked against the base's patches, the branch's commits read, then rebase with the identity flags and GIT_EDITOR=true; the value reads clean and names what it read"
     executor.command_lines.fetch(0) == "git fetch origin main"
     executor.command_lines.fetch(1) == "git rev-parse origin/main"
-    executor.command_lines.fetch(2) == "git merge-base origin/main HEAD"
-    executor.command_lines.fetch(3) == "git cherry origin/main HEAD #{MERGE_BASE}"
-    executor.command_lines.fetch(4) == "git log -z --reverse --format=%B #{MERGE_BASE}..HEAD"
-    executor.command_lines.fetch(5) == "#{REBASE} #{MERGE_BASE}"
-    executor.envs.fetch(5) == { "GIT_EDITOR" => "true" }
+    executor.command_lines.fetch(2) == "git rev-parse HEAD"
+    executor.command_lines.fetch(3) == "git merge-base origin/main HEAD"
+    executor.command_lines.fetch(4) == "git cherry origin/main HEAD #{MERGE_BASE}"
+    executor.command_lines.fetch(5) == "git log -z --reverse --format=%B #{MERGE_BASE}..HEAD"
+    executor.command_lines.fetch(6) == "#{REBASE} #{MERGE_BASE}"
+    executor.envs.fetch(6) == { "GIT_EDITOR" => "true" }
     rebase.base == "main"
     rebase.base_head == BASE_HEAD
+    rebase.head_before == HEAD
+    rebase.fork_point == MERGE_BASE
     rebase.conflicts.empty?
     !rebase.in_progress?
   end
@@ -135,13 +138,14 @@ class AiFlow::RebaseTest < Minitest::Test
     When "starting the rebase"
     rebase = onto(executor)
 
-    Then "the last commit the base holds is the fork point: the log, the reset and the rebase all take it, and the squash holds the branch's own commits only"
+    Then "the last commit the base holds is the fork point: the log, the reset and the rebase all take it, the value names it, and the squash holds the branch's own commits only"
     lines = executor.command_lines
     lines.include?("git cherry origin/main HEAD #{MERGE_BASE}")
     lines.include?("git log -z --reverse --format=%B dddd0002..HEAD")
     lines.include?("git reset --soft dddd0002")
     lines.include?("#{REBASE} dddd0002")
     lines.none? { |line| line.include?("#{MERGE_BASE}..HEAD") || line == "#{REBASE} #{MERGE_BASE}" }
+    rebase.fork_point == "dddd0002"
     rebase.squashed == 2
   end
 

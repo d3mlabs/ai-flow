@@ -39,12 +39,19 @@ class AiFlow::Commands::BuildTest < Minitest::Test
     # `branch_commits` are the messages of the PR branch's commits since its
     # merge-base with the base, oldest first — one by default, so no rebase
     # squashes unless a test says the branch holds several.
+    # `workflow_commits` are the shas of the branch's commits that touched
+    # `.github/workflows` (the `git log -- .github/workflows` listing a
+    # rebase reads), and `carried_patch` is what the rebased head differs
+    # from the base head by under that directory.
     def initialize(dirty: true, workflows_patch: "", capture_patch: "", capture_staged: [], fail_on: [],
-      conflicts: [], branch_commits: ["ai-flow /build: the feature"], stream_stderr: "simulated stream failure")
+      conflicts: [], branch_commits: ["ai-flow /build: the feature"], workflow_commits: [], carried_patch: "",
+      stream_stderr: "simulated stream failure")
       @dirty = dirty
       @stream_stderr = stream_stderr
       @conflicts = conflicts
       @branch_commits = branch_commits
+      @workflow_commits = workflow_commits
+      @carried_patch = carried_patch
       @conflicts_listed = false
       @workflows_patch = workflows_patch
       @capture_patch = capture_patch
@@ -82,6 +89,10 @@ class AiFlow::Commands::BuildTest < Minitest::Test
       out =
         if argv.join(" ").start_with?("git diff --cached -- .github/workflows")
           @workflows_patch
+        elsif argv.join(" ").start_with?("git diff #{BASE_SHA} HEAD -- .github/workflows")
+          @carried_patch
+        elsif argv.take(3) == %w[git log --reverse] && argv.last == ".github/workflows"
+          @workflow_commits.map { |sha| "#{sha}\n" }.join
         elsif argv.join(" ").start_with?("git diff --cached --binary -- .cursor/")
           @capture_patch
         elsif argv.take(4) == %w[git diff --cached --name-only]
@@ -914,24 +925,169 @@ class AiFlow::Commands::BuildTest < Minitest::Test
     nil
   end
 
-  test "PR iteration excludes workflow files the same way" do
+  # The workflows wall (docs/attribution.md): the App cannot push a workflow
+  # file, so the pass leaves the diff out of the commit and hands it to an
+  # operator two ways — the marked block `dev plan apply-workflows` reads
+  # (dev#1181) under the `workflows-patch` label, and, for one release
+  # beside it, the paste command.
+  WORKFLOW_PATCH = "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n" \
+    "--- a/.github/workflows/ci.yml\n+++ b/.github/workflows/ci.yml\n@@ -1,2 +1,3 @@\n on: push\n \n+    extra: step\n"
+
+  test "a PR iteration that excluded a workflow diff labels the PR `workflows-patch` and wraps the patch in dev's marker, outside the blockquote" do
     Given "a PR iteration whose agent touched a workflow file"
     github = FakeGitHub.new
     context = ContextBuilder.issue_comment(number: 7, body: "/build tweak CI", pull_request: true)
-    patch = "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n+    extra: step\n"
-    executor = RecordingExecutor.new(workflows_patch: patch)
+    executor = RecordingExecutor.new(workflows_patch: WORKFLOW_PATCH)
     agent = FakeAgent.new(["<<<AI-FLOW:SEGMENT 1>>>\nDone."])
 
     When "iterating"
     run_build(github: github, executor: executor, body: "/build tweak CI", context: context, agent: agent)
+    panel = github.comment_edits.fetch(55)
 
-    Then "the commit excludes workflows and the panel's apply command targets the PR under iteration"
+    Then "the commit excludes workflows; the label is on the PR; the panel says so, carries the paste command and the marked block verbatim, the diff whole"
     executor.command_lines.include?("git reset -q HEAD -- .github/workflows")
     executor.command_lines.any? { |line| line.include?(" commit -m ") }
-    github.comment_edits.fetch(55).include?("✅ **/build** — committed")
-    github.comment_edits.fetch(55).include?("no `workflows` permission")
-    github.comment_edits.fetch(55).include?("gh pr checkout https://github.com/#{REPO}/pull/7 && base64 -d <<'B64' | git apply --index")
-    github.comment_edits.fetch(55).include?("extra: step")
+    github.calls.include?([:add_labels, REPO, 7, ["workflows-patch"]])
+    github.labels(REPO, 7) == ["workflows-patch"]
+    panel.include?("✅ **/build** — committed")
+    panel.include?("> ⚠️ The agent proposed changes under `.github/workflows/`")
+    panel.include?("no `workflows` permission")
+    panel.include?("carries the `workflows-patch` label until an operator pushes them: `dev plan apply-workflows https://github.com/#{REPO}/pull/7`")
+    panel.include?("> gh pr checkout https://github.com/#{REPO}/pull/7 && base64 -d <<'B64' | git apply --index")
+    panel.end_with?("\n<!-- dev-plan:workflows-patch -->\n<details><summary>the patch</summary>\n\n```diff\n#{WORKFLOW_PATCH}```\n\n</details>\n<!-- /dev-plan:workflows-patch -->")
+    !panel.include?("⚠️ labelling")
+
+    Cleanup
+    nil
+  end
+
+  test "a PR iteration that excluded nothing writes no marker and no label" do
+    Given "a PR iteration whose agent touched no workflow file"
+    github = FakeGitHub.new
+    context = ContextBuilder.issue_comment(number: 7, body: "/build tweak the README", pull_request: true)
+    executor = RecordingExecutor.new
+    agent = FakeAgent.new(["<<<AI-FLOW:SEGMENT 1>>>\nDone."])
+
+    When "iterating"
+    run_build(github: github, executor: executor, body: "/build tweak the README", context: context, agent: agent)
+    panel = github.comment_edits.fetch(55)
+
+    Then
+    panel.include?("✅ **/build** — committed")
+    !panel.include?("dev-plan:workflows-patch")
+    !panel.include?("workflows-patch")
+    github.calls.map(&:first).none? { |kind| kind == :add_labels }
+    executor.command_lines.none? { |line| line.include?("reset -q HEAD -- .github/workflows") }
+
+    Cleanup
+    nil
+  end
+
+  test "a label write GitHub refuses or swallows is said on the panel beside the marked block, never a failed pass" do
+    Given "two PR iterations with a workflow diff: one whose label call errors, one whose write lands nothing"
+    refusing = Class.new(FakeGitHub) do
+      def add_labels(_owner_repo, _number, _labels)
+        raise AiFlow::GitHub::Error, "gh api repos/d3mlabs/demo/issues/7/labels failed: HTTP 403"
+      end
+    end.new
+    swallowing = FakeGitHub.new
+    swallowing.stick_labels!
+    context = ContextBuilder.issue_comment(number: 7, body: "/build tweak CI", pull_request: true)
+
+    When "iterating both"
+    run_build(github: refusing, executor: RecordingExecutor.new(workflows_patch: WORKFLOW_PATCH), body: "/build tweak CI",
+      context: context, agent: FakeAgent.new(["<<<AI-FLOW:SEGMENT 1>>>\nDone."]))
+    run_build(github: swallowing, executor: RecordingExecutor.new(workflows_patch: WORKFLOW_PATCH), body: "/build tweak CI",
+      context: context, agent: FakeAgent.new(["<<<AI-FLOW:SEGMENT 1>>>\nDone."]))
+
+    Then "each panel carries the marked block and names the failure"
+    refusing.comment_edits.fetch(55).include?("<!-- dev-plan:workflows-patch -->")
+    refusing.comment_edits.fetch(55).include?("⚠️ labelling the PR `workflows-patch` failed: gh api repos/d3mlabs/demo/issues/7/labels failed: HTTP 403 — add it by hand.")
+    swallowing.comment_edits.fetch(55).include?("<!-- dev-plan:workflows-patch -->")
+    swallowing.comment_edits.fetch(55).include?("⚠️ labelling the PR `workflows-patch` failed: the label did not read back after the write — add it by hand.")
+
+    Cleanup
+    nil
+  end
+
+  # dev#1174: a human had applied the pass's workflow patch on the branch;
+  # the next /build squashed their commit into the App's, the exclusion
+  # read the staging against the base head and took the workflow file out,
+  # and the panel re-proposed it as "changes the agent proposed". A rebase
+  # rewrites every commit above the fork point, so the App's push of the
+  # result cannot carry a workflow change whoever pushed it: it is left out
+  # of the rewritten commit, labelled, and credited to the commits it came from.
+  test "a clean rebase of a branch carrying a human's workflow commit amends the change out of the rebased commit, labels the PR, and credits the commit — not the agent" do
+    Given "a bare /build on a CONFLICTING PR whose branch holds the App's commit and a human's applying the workflow patch; the rebase applies cleanly"
+    github = FakeGitHub.new
+    github.seed_permission("jpduchesne", "write")
+    github.seed_pull_request_state(REPO, 7, mergeable: false, base_ref: "main")
+    github.seed_commit_author(REPO, "c0ffee0000000000000000000000000000000001", "jpduchesne")
+    context = ContextBuilder.issue_comment(number: 7, body: "/build", pull_request: true)
+    executor = RecordingExecutor.new(
+      dirty: false, branch_commits: ["ai-flow /build: the feature", "Apply ai-flow's proposed workflow changes"],
+      workflow_commits: ["c0ffee0000000000000000000000000000000001"], carried_patch: WORKFLOW_PATCH,
+    )
+
+    When "iterating"
+    run_build(github: github, executor: executor, body: "/build", context: context, agent: FakeAgent.new([]))
+    lines = executor.command_lines
+    panel = github.comment_edits.fetch(55)
+
+    Then "the commits touching workflows are read between the fork point and the head as found, their author asked of GitHub; " \
+         "after the rebase the directory is reset to the base head and the commit amended as the bot, before the force push; " \
+         "the PR is labelled and the panel credits the branch's commit, carrying the marked block"
+    lines.include?("git log --reverse --format=%H #{BASE_SHA}..abc1234def5678 -- .github/workflows")
+    github.calls.include?([:commit_author, REPO, "c0ffee0000000000000000000000000000000001"])
+    reset_at = T.must(lines.index("git reset -q #{BASE_SHA} -- .github/workflows"))
+    amend_at = T.must(lines.index { |line| line.start_with?("git -c user.name=ai-flow[bot]") && line.end_with?(" commit --amend --no-edit") })
+    T.must(lines.index { |line| line.include?(" rebase --onto origin/main") }) < reset_at
+    reset_at < amend_at
+    amend_at < T.must(lines.index("git push --force-with-lease"))
+    lines.none? { |line| line.include?(" commit -m ") && !line.include?("ai-flow /build: the feature") }
+    github.labels(REPO, 7) == ["workflows-patch"]
+    panel.include?("squashed 2 iteration commits, rebased onto `main`")
+    panel.include?("the branch carried workflow changes (from `c0ffee0` by `jpduchesne`) the App cannot carry across a rebase; they are left out and re-proposed below")
+    !panel.include?("The agent proposed changes")
+    panel.end_with?("\n<!-- dev-plan:workflows-patch -->\n<details><summary>the patch</summary>\n\n```diff\n#{WORKFLOW_PATCH}```\n\n</details>\n<!-- /dev-plan:workflows-patch -->")
+
+    Cleanup
+    nil
+  end
+
+  test "a rebase that stops on conflicts takes the carried workflow change out of the staging the agent resolved, crediting its commit; a clean rebase of a branch carrying none amends nothing" do
+    Given "a CONFLICTING PR whose rebase stops, the human's workflow commit among the squashed; and a clean one whose branch never touched workflows"
+    github = FakeGitHub.new
+    github.seed_permission("jpduchesne", "write")
+    github.seed_pull_request_state(REPO, 7, mergeable: false, base_ref: "main")
+    github.seed_commit_author(REPO, "c0ffee0000000000000000000000000000000002", "alice")
+    context = ContextBuilder.issue_comment(number: 7, body: "/build", pull_request: true)
+    stopped = RecordingExecutor.new(
+      fail_on: ["rebase --onto origin/main"], conflicts: ["lib/thing.rb"],
+      branch_commits: ["ai-flow /build: the feature", "Apply the workflow patch"],
+      workflow_commits: ["c0ffee0000000000000000000000000000000002"], workflows_patch: WORKFLOW_PATCH,
+    )
+    clean = RecordingExecutor.new
+
+    When "iterating both"
+    run_build(github: github, executor: stopped, body: "/build", context: context, agent: FakeAgent.new(["<<<AI-FLOW:SEGMENT 1>>>\nResolved."]))
+    stopped_panel = github.comment_edits.fetch(55)
+    run_build(github: github, executor: clean, body: "/build", context: context, agent: FakeAgent.new([]))
+    clean_panel = github.comment_edits.fetch(55)
+
+    Then "the stopped rebase reads no carried diff of its own (the staging is against the base head already), excludes after the agent, " \
+         "continues, and credits alice; the clean rebase read the carried diff, found none, amended nothing and labelled nothing more"
+    stopped.command_lines.none? { |line| line.start_with?("git diff #{BASE_SHA} HEAD") }
+    stopped.command_lines.none? { |line| line.include?("--amend") }
+    T.must(stopped.command_lines.index("git reset -q HEAD -- .github/workflows")) <
+      T.must(stopped.command_lines.index { |line| line.include?(" rebase --continue") })
+    stopped_panel.include?("the branch carried workflow changes (from `c0ffee0` by `alice`) the App cannot carry across a rebase")
+    stopped_panel.include?("<!-- dev-plan:workflows-patch -->")
+    github.labels(REPO, 7) == ["workflows-patch"]
+    clean.command_lines.include?("git diff #{BASE_SHA} HEAD -- .github/workflows")
+    clean.command_lines.none? { |line| line.include?("--amend") }
+    !clean_panel.include?("dev-plan:workflows-patch")
+    github.calls.map(&:first).count(:add_labels) == 1
 
     Cleanup
     nil

@@ -117,10 +117,20 @@ self-hosted runner fleet. The human merge gate — the checkpoint where a
 session's outputs are inert artifacts until reviewed — does not cover that
 window; denying the scope does. `/build` therefore excludes workflow files
 from every commit and surfaces the excluded diff in its result panel as a
-suggested patch. Applying it is a human act with a human credential: a
-user's push carries the `workflows` scope, the App's never will. The
-distinction is not who authors the YAML (the same model writes it either
-way) — it is whose credential pushes it.
+patch. The PR is labelled `workflows-patch` and the patch sits in a block
+the panel opens with `<!-- dev-plan:workflows-patch -->`; an operator
+applies it with `dev plan apply-workflows <pr>`, which pushes it under
+their own credential and lifts the label. Applying it is a human act with
+a human credential: a user's push carries the `workflows` scope, the
+App's never will. The distinction is not who authors the YAML (the same
+model writes it either way) — it is whose credential pushes it.
+
+The same wall holds across a rebase. Every commit a rebase rewrites is a
+new push from the App, so a workflow change already on the branch — a
+human's earlier application of the patch included — cannot ride the
+rebased head. `/build` leaves it out of the rewritten commit, labels the
+PR, and re-proposes it in the same marked block, crediting the commits it
+came from rather than the agent.
 
 ### Signing, phased
 
