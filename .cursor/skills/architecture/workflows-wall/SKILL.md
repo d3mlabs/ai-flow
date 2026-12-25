@@ -19,11 +19,23 @@ The ai-flow App deliberately lacks the `workflows` permission
 
 Consequences, and the pattern to preserve:
 
-- **`Commands::Build` excludes `.github/workflows` from every commit**
+- **`Commands::Build` excludes `WorkflowsPatch::DIR` from every commit**
   (`extract_workflows_patch`): the staged workflow diff is captured, then
-  unstaged and reverted, and surfaces in the result panel as a collapsed
-  suggested patch plus a `::group::` block in the run log. Apply it by
-  hand if wanted.
+  unstaged and reverted, and surfaces in the result panel plus a
+  `::group::` block in the run log. `WorkflowsPatch` is the one type that
+  spells the contract dev reads (dev#1181): the `workflows-patch` label
+  (`LABEL`), the `<!-- dev-plan:workflows-patch -->` block (`section`)
+  that `dev plan apply-workflows <pr>` applies under an operator's
+  credential. `Build#workflows_notes` writes both halves — a label
+  without a block or a block without a label is drift. `ResultWriter`
+  lands the block outside its `> ` blockquote so the fence reads at line
+  start.
+- **A rebase re-proposes the branch's own workflow changes.** Every
+  rewritten commit is the App's push, so `withhold_carried_workflows`
+  strips the directory from the rebased commit (diff against the base
+  head *after* the rebase, never before) and `workflow_commits` credits
+  the commits that carried it — a human who applied an earlier patch is
+  named, not the agent.
 - **Caller-workflow rollout is human work by construction.** Changes to
   adopting repos' `.github/workflows/ai-commands.yml` callers (new event
   types, filters, labels) ride a human-pushed credential — plan for a
@@ -39,12 +51,14 @@ Consequences, and the pattern to preserve:
   tomorrow's YAML against today's locked dispatcher.
 
 Wrong: teaching /build to commit workflow files when the diff "looks
-safe". Right: keep the exclusion absolute; the suggested-patch panel is
-the only channel.
+safe", or letting a rebase carry a human's workflow commit because a
+human wrote it. Right: keep the exclusion absolute; the labelled, marked
+patch block is the only channel.
 
-Depth: docs/attribution.md (App permissions), lib/ai_flow/commands/build.rb
-(`WORKFLOWS_DIR` handling).
+Depth: docs/attribution.md (App permissions), lib/ai_flow/workflows_patch.rb
+(the contract), lib/ai_flow/commands/build.rb (`extract_workflows_patch`,
+`withhold_carried_workflows`, `workflows_notes`).
 
 origin: seeded by ai-flow#13; callers moved from `@main` to the series
-tag by ai-flow#186
+tag by ai-flow#186; label, marker and rebase attribution by ai-flow#268
 date: 2026-11-25

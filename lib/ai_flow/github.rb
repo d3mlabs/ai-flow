@@ -672,6 +672,34 @@ module AiFlow
       to_pull_request(api("repos/#{owner_repo}/pulls/#{number}"))
     end
 
+    # Add labels to an issue or PR (one REST namespace for both). GitHub
+    # creates a label the repo lacks, and re-adding one it has is a no-op,
+    # so the call is idempotent; the labels read back are the verdict.
+    #
+    # @param owner_repo [String]
+    # @param number [Integer]
+    # @param labels [Array<String>] the names to add
+    # @return [Array<String>] the names the issue carries after the write
+    sig { params(owner_repo: String, number: Integer, labels: T::Array[String]).returns(T::Array[String]) }
+    def add_labels(owner_repo, number, labels)
+      list = api("repos/#{owner_repo}/issues/#{number}/labels", method: "POST", payload: { labels: labels }) || []
+      list.map { |label| label.fetch("name").to_s }
+    end
+
+    # Who authored a commit, as GitHub names them: the login GitHub links
+    # the author email to, else the git author name — the same fallback
+    # GitHub's own commit listing shows.
+    #
+    # @param owner_repo [String]
+    # @param sha [String]
+    # @return [String]
+    sig { params(owner_repo: String, sha: String).returns(String) }
+    def commit_author(owner_repo, sha)
+      data = api("repos/#{owner_repo}/commits/#{sha}")
+      # dig: an email GitHub links to no account surfaces as a null author.
+      (data.dig("author", "login") || data.fetch("commit").fetch("author").fetch("name")).to_s
+    end
+
     # @return [String] the user's effective permission on the repo:
     #   "admin", "write", "read", or "none"
     sig { params(owner_repo: String, login: String).returns(String) }

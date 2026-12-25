@@ -345,6 +345,28 @@ headline carries the rebase, and the squash when there was one:
 A bare `/build` on a conflicting PR with nothing else outstanding pushes a
 clean rebase without launching an agent.
 
+**Workflow files.** The App cannot push `.github/workflows/**`
+([docs/attribution.md](attribution.md)), so a pass whose commit would
+touch that directory leaves those files out and hands the diff to an
+operator: the PR gets the `workflows-patch` label, and the panel carries
+the patch in a block opening with `<!-- dev-plan:workflows-patch -->`
+that `dev plan apply-workflows <pr>` reads, applies under the operator's
+credential, and unlabels. The block rides outside the panel's blockquote
+so the diff is byte-exact; a paste command beside it does the same by
+hand. Both halves are written together: a labelled PR always carries a
+block, and a block always has its label (a label write GitHub refuses is
+said on the panel, next to the block, for the operator to add by hand).
+
+A rebase rewrites the branch's commits, so a workflow change already on
+the branch — a human's application of an earlier patch included — would
+be the App's push too. The rebased commit is stripped of it, and the
+panel re-proposes it in the same block, credited to where it came from:
+
+> ⚠️ Rebased as the App — the ai-flow App has no `workflows` permission (by design; see d3mlabs/ai-flow docs/attribution.md): the branch carried workflow changes (from `c0ffee0` by `jane`) the App cannot carry across a rebase; they are left out and re-proposed below.
+
+The patch is always the difference against the base head after the
+rebase, never a diff of the branch before it.
+
 ### In a review thread — refused
 
 `/build` is PR-scoped (the sweep), so firing it from one thread would look

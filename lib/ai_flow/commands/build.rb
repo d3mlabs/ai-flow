@@ -20,9 +20,27 @@ module AiFlow
       # The App deliberately lacks the `workflows` permission (see
       # docs/attribution.md): GitHub rejects any App push touching workflow
       # files wholesale, and a workflow pushed to a branch could execute on
-      # pull_request events before any human merges it. Excluded from every
-      # commit; the diff surfaces in the result panel as a suggested patch.
-      WORKFLOWS_DIR = ".github/workflows"
+      # pull_request events before any human merges it. Every commit this
+      # pass makes or rewrites leaves `WorkflowsPatch::DIR` as the base has
+      # it; the diff surfaces in the result panel as a `WorkflowsPatch` —
+      # the marked block `dev plan apply-workflows` pushes as an operator —
+      # and the PR carries `WorkflowsPatch::LABEL` until it is pushed.
+      #
+      # A rebase rewrites every commit above the fork point, the ones a
+      # human pushed included (dev#1174: a human had applied the patch, and
+      # the next rebase folded their commit into the App's). So after a
+      # rebase the exclusion is read against the base, not against the
+      # agent's staging: whatever the branch carried under the directory is
+      # left out of the rewritten commit, re-proposed as the patch, and
+      # named as the branch's — never as the agent's proposal.
+
+      # A commit of the branch that touched a workflow file before the
+      # rebase rewrote it: the sha as it was on the PR, and its author as
+      # GitHub names them. What the panel credits the re-proposed patch to.
+      class WorkflowCommit < T::Struct
+        const :sha, String
+        const :author, String
+      end
 
       # What the pass runs before the work counts as done: the suite and
       # `dev coverage`, the two verbs the CI test job runs in that order
@@ -202,6 +220,8 @@ module AiFlow
         @provisioner.provision(@context.owner_repo, @workdir)
         @org_invariants.read!
         rebase = rebase_onto_base
+        carried = rebase ? workflow_commits(rebase) : []
+        carried_patch = rebase ? withhold_carried_workflows(rebase) : nil
         threads = sweepable_threads
         comments = fresh_conversation_comments
         if segment.instruction.empty? && threads.empty? && comments.empty?
@@ -219,7 +239,8 @@ module AiFlow
             sha = commit_and_push(segment, rebased: true)
             record_fork_point(rebase)
             headline = "✅ **/build** — #{rebase_note(rebase)}; head is #{commit_link(T.must(sha))}. Nothing else to address."
-            @result_writer.write(@context, [[segment, ([headline] + rebase_warnings(rebase)).join("\n\n")]])
+            blocks = [headline] + rebase_warnings(rebase) + workflows_notes(carried_patch, carried)
+            @result_writer.write(@context, [[segment, blocks.join("\n\n")]])
             return
           end
         end
@@ -246,6 +267,10 @@ module AiFlow
         @executor.refresh_auth!
         run!(["git", "add", "-A"], chdir: @workdir)
         @learn.extract_capture(@workdir) if capture
+        # After a rebase the staging holds the branch's carried workflow
+        # changes too (a stopped rebase stages them against the base head;
+        # a clean one left them in the tree for the agent), so this one
+        # diff is the whole patch the branch owes an operator.
         workflows_patch = extract_workflows_patch(@workdir)
         rebase.continue! if rebase&.in_progress?
         sha = commit_and_push(segment, rebased: !rebase.nil?)
@@ -254,7 +279,7 @@ module AiFlow
         reply_to_threads(threads, parsed, sha)
         @result_writer.write(
           @context,
-          [[segment, iteration_result(parsed, threads, sha, capture_notes, workflows_patch, rebase: rebase)]],
+          [[segment, iteration_result(parsed, threads, sha, capture_notes, workflows_patch, carried, rebase: rebase)]],
         )
       end
 
@@ -608,6 +633,8 @@ module AiFlow
         end
       end
 
+      # @param workflows_patch [WorkflowsPatch, nil] the workflow diff left out of the commit
+      # @param carried [Array<WorkflowCommit>] the branch's commits a rebase rewrote that touched workflows
       # @return [String]
       sig do
         params(
@@ -615,11 +642,12 @@ module AiFlow
           threads: T::Array[GitHub::ReviewThread],
           sha: T.nilable(String),
           capture_notes: T::Array[String],
-          workflows_patch: T.nilable(String),
+          workflows_patch: T.nilable(WorkflowsPatch),
+          carried: T::Array[WorkflowCommit],
           rebase: T.nilable(Rebase),
         ).returns(String)
       end
-      def iteration_result(parsed, threads, sha, capture_notes, workflows_patch, rebase: nil)
+      def iteration_result(parsed, threads, sha, capture_notes, workflows_patch, carried, rebase: nil)
         # The agent may not have emitted its summary segment — then the
         # panel simply carries no summary block.
         summary = parsed.segments[threads.size + 1]
@@ -631,11 +659,37 @@ module AiFlow
           else
             "⚠️ **/build** — the agent made no changes."
           end
-        # This mode always iterates an existing PR, so a patch always gets
-        # the apply-command form.
-        patch_notes = workflows_patch ? [workflows_apply_note(pull_request_url, workflows_patch)] : []
         warnings = rebase ? rebase_warnings(rebase) : []
-        ([headline] + (summary ? [summary] : []) + warnings + capture_notes + patch_notes).join("\n\n")
+        ([headline] + (summary ? [summary] : []) + warnings + capture_notes + workflows_notes(workflows_patch, carried)).join("\n\n")
+      end
+
+      # The panel's blocks for a workflow patch, and the label that goes
+      # with it: both or neither, from this one place. The label is written
+      # first; a write GitHub refused or swallowed is said on the panel
+      # rather than failing a pass whose commit is already pushed — the
+      # patch below is still what `dev plan apply-workflows` reads.
+      #
+      # @param patch [WorkflowsPatch, nil] nil when nothing was left out
+      # @param carried [Array<WorkflowCommit>]
+      # @return [Array<String>] empty without a patch
+      sig { params(patch: T.nilable(WorkflowsPatch), carried: T::Array[WorkflowCommit]).returns(T::Array[String]) }
+      def workflows_notes(patch, carried)
+        return [] unless patch
+
+        label_notes = label_workflows_patch
+        [workflows_apply_note(pull_request_url, patch, carried)] + label_notes
+      end
+
+      # @return [Array<String>] zero or one warning blocks
+      sig { returns(T::Array[String]) }
+      def label_workflows_patch
+        label = WorkflowsPatch::LABEL
+        after = @github.add_labels(@context.owner_repo, @context.number, [label])
+        return [] if after.include?(label)
+
+        ["⚠️ labelling the PR `#{label}` failed: the label did not read back after the write — add it by hand."]
+      rescue GitHub::Error => e
+        ["⚠️ labelling the PR `#{label}` failed: #{e.message} — add it by hand."]
       end
 
       # @return [String] the PR under iteration — this mode only runs on PR
@@ -659,74 +713,138 @@ module AiFlow
 
       # ---- Workflow-file exclusion ----
 
-      # Capture the staged #{WORKFLOWS_DIR} diff, then unstage and revert
-      # those files so the commit never carries them. Ordered checkout-last:
-      # the diff must be read before the working tree is restored.
+      # Capture the staged `WorkflowsPatch::DIR` diff, then unstage and
+      # revert those files so the commit never carries them. Ordered
+      # checkout-last: the diff must be read before the working tree is
+      # restored.
       #
-      # @return [String, nil] the excluded patch, nil when the agent never
-      #   touched workflow files
-      sig { params(dir: String).returns(T.nilable(String)) }
+      # @return [WorkflowsPatch, nil] the excluded patch, nil when the
+      #   staging touched no workflow file
+      sig { params(dir: String).returns(T.nilable(WorkflowsPatch)) }
       def extract_workflows_patch(dir)
         patch, = @executor.capture(
-          "git", "diff", "--cached", "--", WORKFLOWS_DIR, chdir: dir,
+          "git", "diff", "--cached", "--", WorkflowsPatch::DIR, chdir: dir,
         )
         return nil if patch.strip.empty?
 
-        # In the run log too: the log is the surface that survives every
-        # later edit of the comment.
-        $stdout.puts "::group::ai-flow: excluded workflow changes (App has no workflows permission)"
-        $stdout.puts patch
-        $stdout.puts "::endgroup::"
-        run!(["git", "reset", "-q", "HEAD", "--", WORKFLOWS_DIR], chdir: dir)
+        log_workflows_patch(patch)
+        run!(["git", "reset", "-q", "HEAD", "--", WorkflowsPatch::DIR], chdir: dir)
         # Working-tree restore is hygiene (the commit reads the index only)
         # and best-effort: checkout errors when the agent only *added*
         # workflow files (no tracked paths match), which clean covers.
-        @executor.capture("git", "checkout", "-q", "--", WORKFLOWS_DIR, chdir: dir)
-        @executor.capture("git", "clean", "-fdq", "--", WORKFLOWS_DIR, chdir: dir)
-        patch
+        @executor.capture("git", "checkout", "-q", "--", WorkflowsPatch::DIR, chdir: dir)
+        @executor.capture("git", "clean", "-fdq", "--", WorkflowsPatch::DIR, chdir: dir)
+        WorkflowsPatch.new(diff: patch)
       end
 
-      # A copy-paste command that lands the patch on the PR branch under the
-      # human's own credentials — the workflows restriction is on who pushes,
-      # not whose PR it is. The patch travels base64-encoded: a unified diff
-      # is whitespace-exact (a blank line in the file is a context line of
-      # one space), and the note is a blockquoted comment that GitHub's
-      # renderer and a copy-paste both trim, which left `git apply` with a
-      # corrupt patch whenever a hunk touched a blank line (ai-flow#179).
-      # The readable diff sits beside it for review. --index stages new
-      # files too, which `commit -a` would miss.
+      # The branch's commits the rebase rewrote that touched a workflow
+      # file — read by sha after the squash folded them, since the objects
+      # outlive their refs — each with its author as GitHub names them,
+      # asked while the shas are still the PR's.
       #
+      # @param rebase [Rebase]
+      # @return [Array<WorkflowCommit>] oldest first; empty when none did
+      sig { params(rebase: Rebase).returns(T::Array[WorkflowCommit]) }
+      def workflow_commits(rebase)
+        out, = @executor.capture(
+          "git", "log", "--reverse", "--format=%H", "#{rebase.fork_point}..#{rebase.head_before}", "--", WorkflowsPatch::DIR,
+          chdir: @workdir,
+        )
+        out.split("\n").map(&:strip).reject(&:empty?).map do |sha|
+          WorkflowCommit.new(sha: sha, author: @github.commit_author(@context.owner_repo, sha))
+        end
+      end
+
+      # After a clean rebase the replayed commit may carry the branch's
+      # workflow changes, which the App's push of a rewritten commit is
+      # refused for: the commit is amended to hold the directory as the base
+      # head has it, and the diff it carried is the patch. The working tree
+      # keeps the files as the branch had them, so an agent that follows
+      # sees the branch's intent and its `git add -A` re-stages them into
+      # `extract_workflows_patch`'s one diff. A stopped rebase withholds
+      # nothing here: its staging is read against the base head already.
+      #
+      # @param rebase [Rebase]
+      # @return [WorkflowsPatch, nil] nil when the rebased commit carries no
+      #   workflow change, or the rebase is still in progress
+      sig { params(rebase: Rebase).returns(T.nilable(WorkflowsPatch)) }
+      def withhold_carried_workflows(rebase)
+        return nil if rebase.in_progress?
+
+        patch, = @executor.capture("git", "diff", rebase.base_head, "HEAD", "--", WorkflowsPatch::DIR, chdir: @workdir)
+        return nil if patch.strip.empty?
+
+        log_workflows_patch(patch)
+        run!(["git", "reset", "-q", rebase.base_head, "--", WorkflowsPatch::DIR], chdir: @workdir)
+        run!(["git", *CommitIdentity.git_flags(@github), "commit", "--amend", "--no-edit"], chdir: @workdir)
+        WorkflowsPatch.new(diff: patch)
+      end
+
+      # In the run log too: the log is the surface that survives every
+      # later edit of the comment.
+      #
+      # @param patch [String]
+      # @return [void]
+      sig { params(patch: String).void }
+      def log_workflows_patch(patch)
+        $stdout.puts "::group::ai-flow: excluded workflow changes (App has no workflows permission)"
+        $stdout.puts patch
+        $stdout.puts "::endgroup::"
+      end
+
+      # The patch as the panel carries it: what it is and how it lands,
+      # the copy-paste command, then the marked block `dev plan
+      # apply-workflows` reads (`WorkflowsPatch#section`). The paste
+      # command stays one release beside the verb: it lands the patch on
+      # the PR branch under the human's own credentials — the workflows
+      # restriction is on who pushes, not whose PR it is. Its patch travels
+      # base64-encoded: a unified diff is whitespace-exact (a blank line in
+      # the file is a context line of one space), and a blockquoted panel
+      # is what GitHub's renderer and a copy-paste both trim, which left
+      # `git apply` with a corrupt patch whenever a hunk touched a blank
+      # line (ai-flow#179). --index stages new files too, which `commit -a`
+      # would miss. The marked block is delivered outside the blockquote
+      # (ResultWriter) for the same reason, read by a tool instead of a
+      # paste.
+      #
+      # @param pr_url [String]
+      # @param patch [WorkflowsPatch]
+      # @param carried [Array<WorkflowCommit>] the rewritten commits the patch came from, if any
       # @return [String]
-      sig { params(pr_url: String, patch: String).returns(String) }
-      def workflows_apply_note(pr_url, patch)
+      sig { params(pr_url: String, patch: WorkflowsPatch, carried: T::Array[WorkflowCommit]).returns(String) }
+      def workflows_apply_note(pr_url, patch, carried)
         <<~NOTE.strip
-          #{workflows_intro} Paste this in your clone to apply them onto the PR under your own credentials:
+          #{workflows_intro(carried)} The PR carries the `#{WorkflowsPatch::LABEL}` label until an operator pushes them: `dev plan apply-workflows #{pr_url}`, or paste this in your clone to apply them onto the PR under your own credentials:
 
           <details><summary>apply the workflow patch (one paste)</summary>
 
           ```bash
           gh pr checkout #{pr_url} && base64 -d <<'B64' | git apply --index && git commit -m "Apply ai-flow's proposed workflow changes" && git push
-          #{[patch].pack("m").strip}
+          #{[patch.diff].pack("m").strip}
           B64
           ```
 
           </details>
 
-          <details><summary>the patch</summary>
-
-          ```diff
-          #{patch.strip}
-          ```
-
-          </details>
+          #{patch.section}
         NOTE
       end
 
+      # Whose change the patch is: the agent's proposal, or — after a
+      # rebase rewrote commits that carried it — the branch's, credited to
+      # the commits it came from (dev#1174: a human's applied patch was
+      # re-proposed as the agent's).
+      #
+      # @param carried [Array<WorkflowCommit>]
       # @return [String]
-      sig { returns(String) }
-      def workflows_intro
-        "⚠️ The agent proposed changes under `#{WORKFLOWS_DIR}/` — the ai-flow App has no `workflows` " \
-          "permission (by design; see d3mlabs/ai-flow docs/attribution.md), so they were left out of the commit."
+      sig { params(carried: T::Array[WorkflowCommit]).returns(String) }
+      def workflows_intro(carried)
+        wall = "the ai-flow App has no `workflows` permission (by design; see d3mlabs/ai-flow docs/attribution.md)"
+        return "⚠️ The agent proposed changes under `#{WorkflowsPatch::DIR}/` — #{wall}, so they were left out of the commit." if carried.empty?
+
+        from = carried.map { |commit| "`#{commit.sha[0, 7]}` by `#{commit.author}`" }.join(", ")
+        "⚠️ Rebased as the App — #{wall}: the branch carried workflow changes (from #{from}) the App cannot carry " \
+          "across a rebase; they are left out and re-proposed below."
       end
 
       # @return [String]

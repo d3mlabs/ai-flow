@@ -289,6 +289,33 @@ class FakeGitHub < AiFlow::GitHub
     @calls << [:close_pull_request, owner_repo, number]
   end
 
+  # Labels accumulate per issue and read back as GitHub's response does;
+  # `label_stuck` makes the write land nothing, as one GitHub swallowed.
+  def add_labels(owner_repo, number, labels)
+    @calls << [:add_labels, owner_repo, number, labels]
+    @labels ||= Hash.new { |hash, key| hash[key] = [] }
+    @labels[[owner_repo, number]] |= labels unless @label_stuck
+    @labels[[owner_repo, number]].dup
+  end
+
+  def labels(owner_repo, number)
+    (@labels || {}).fetch([owner_repo, number], [])
+  end
+
+  def stick_labels!
+    @label_stuck = true
+  end
+
+  def seed_commit_author(owner_repo, sha, author)
+    @commit_authors ||= {}
+    @commit_authors[[owner_repo, sha]] = author
+  end
+
+  def commit_author(owner_repo, sha)
+    @calls << [:commit_author, owner_repo, sha]
+    (@commit_authors || {}).fetch([owner_repo, sha])
+  end
+
   def default_branch(owner_repo)
     "main"
   end

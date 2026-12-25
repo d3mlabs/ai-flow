@@ -221,6 +221,37 @@ class AiFlow::GitHubTest < Minitest::Test
     nil
   end
 
+  test "add_labels POSTs the names to the issues namespace and reads back what the issue carries" do
+    Given "an API answering the issue's labels after the write"
+    executor = CannedExecutor.new(out: JSON.generate([{ "name" => "enhancement" }, { "name" => "workflows-patch" }]))
+    github = AiFlow::GitHub.new(executor: executor)
+
+    When "labelling a PR"
+    after = github.add_labels("d3mlabs/demo", 7, ["workflows-patch"])
+
+    Then "one POST with the names in the body, the names read back"
+    executor.command_lines.first == "gh api -X POST --input - repos/d3mlabs/demo/issues/7/labels"
+    executor.stdins.first == JSON.generate({ labels: ["workflows-patch"] })
+    after == ["enhancement", "workflows-patch"]
+
+    Cleanup
+    nil
+  end
+
+  test "commit_author is the login GitHub links the author to, else the git author name" do
+    Given "a commit GitHub links to an account, and one it does not"
+    linked = AiFlow::GitHub.new(executor: CannedExecutor.new(out: JSON.generate({
+      "author" => { "login" => "jpduchesne" }, "commit" => { "author" => { "name" => "Jean-Philippe Duchesne" } },
+    })))
+    unlinked_executor = CannedExecutor.new(out: JSON.generate({ "author" => nil, "commit" => { "author" => { "name" => "Someone" } } }))
+    unlinked = AiFlow::GitHub.new(executor: unlinked_executor)
+
+    Expect
+    linked.commit_author("d3mlabs/demo", "c0ffee01") == "jpduchesne"
+    unlinked.commit_author("d3mlabs/demo", "c0ffee02") == "Someone"
+    unlinked_executor.command_lines.first == "gh api repos/d3mlabs/demo/commits/c0ffee02"
+  end
+
   test "Comment#with_body returns a copy, leaving the original untouched" do
     Given "a comment whose body carries noise to strip"
     comment = AiFlow::GitHub::Comment.new(
