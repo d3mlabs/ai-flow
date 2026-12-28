@@ -86,14 +86,18 @@ a file schema, a config key, an event, a behaviour, a release. The state of
 another document is never one — an edit to another plan is an `### Amends`
 entry below. The backticked name is the identity `graph --check` matches: a
 Consumes across a `blocked_by` edge names it, and after a split a child
-realizes its root's entry by carrying the same name. For a root plan the list
-is its deliverables and the split's acceptance test.
+realizes its root's entry by carrying the same name. The name is the entry's
+*leading* code span, followed by the dash — an entry that starts any other
+way (prose first, the code span further in) has no name and is one check
+failure naming the line. For a root plan the list is its deliverables and the
+split's acceptance test.
 
 #### Consumes
 
 What this plan takes from other issues, as `` `name` — <ref> ``: each name a
 Provides entry of the issue it names, each issue a `blocked_by` edge of this
-one. A plan that stands alone writes "Nothing".
+one; the same leading-code-span grammar as Provides. A plan that stands alone
+writes "Nothing".
 
 ### Amends
 
@@ -153,8 +157,8 @@ are written:
 2. **A human step is a step.** A release gate, an "every adopter done"
    check, a secret, a repository setting, an App install: each is its own
    subtask, never a sentence inside another one. `/split` then proposes it
-   `manual`, and `/build` holds its dependents until a human closes it
-   ([ai-flow `/build`](https://github.com/d3mlabs/ai-flow/blob/HEAD/docs/commands.md)).
+   `manual: true`, and `/build --split` holds its dependents until a human
+   closes it ([ai-flow `manual:`](https://github.com/d3mlabs/ai-flow/blob/HEAD/docs/commands.md)).
 3. **The usual shape** for a change to an artifact every checkout carries
    (the lock, `dev.yml`, a host-layer file):
    1. the feature — reads the old shape, writes the new; the old spelling

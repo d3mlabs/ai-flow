@@ -9,7 +9,7 @@
 # channel's series head — the `^0` constraint in the one syntax Actions
 # resolves — moved only by `dev deploy gh` from an immutable dev release,
 # never by a merge to main. A major bump is an edit here. The body
-# (d3mlabs/dev/.github/workflows/dev-plan.yml) is what runs: it checks out
+# (d3mlabs/dev/.github/workflows/dev-plan-body.yml) is what runs: it checks out
 # the default branch, brings dev to the tap's latest, exits *already
 # underway* when the node has an open PR or an earlier run in progress,
 # mints the App token from the secrets below, runs the verb and ends with
@@ -84,7 +84,7 @@ permissions:
 
 jobs:
   plan:
-    uses: d3mlabs/dev/.github/workflows/dev-plan.yml@v0
+    uses: d3mlabs/dev/.github/workflows/dev-plan-body.yml@v0
     with:
       plan: ${{ inputs.plan }}
       node: ${{ inputs.node }}
