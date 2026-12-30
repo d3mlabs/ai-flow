@@ -217,7 +217,8 @@ module AiFlow
     sig { returns(Commands::Split) }
     def split
       Commands::Split.new(
-        context: @context, result_writer: @result_writer, executor: @executor, workdir: @workdir, checks: plan_checks,
+        context: @context, github: @github, result_writer: @result_writer, executor: @executor, workdir: @workdir,
+        checks: plan_checks,
       )
     end
 

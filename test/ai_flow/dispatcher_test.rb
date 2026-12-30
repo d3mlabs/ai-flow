@@ -264,21 +264,21 @@ class AiFlow::DispatcherTest < Minitest::Test
     nil
   end
 
-  test "/split routes to dev's split — the retired --apply surfaces its guidance as the ⚠️ panel" do
-    Given "a plan and the second verb of the old grammar"
+  test "/split routes to dev's split — the retired --dry surfaces the two spellings as the ⚠️ panel" do
+    Given "a plan and the stage's old spelling"
     github = FakeGitHub.new
     github.seed_issue(REPO, 7, title: "Plan", body: "# Plan\n")
-    context = ContextBuilder.issue_comment(body: "/split --apply", env: ACTIONS_ENV)
+    context = ContextBuilder.issue_comment(body: "/split --dry", env: ACTIONS_ENV)
     executor = FakeDevExecutor.new(graph: PLAN_GRAPH)
 
     When "dispatching"
     result = build_dispatcher(github: github, agent: FakeAgent.new([]), context: context, executor: executor).run
 
-    Then "the dispatch reports failure, the comment carries the guidance, dev never ran, the ⏳ line named no model"
+    Then "the dispatch reports failure, the comment names `/split` and `/split --apply`, dev never ran, the ⏳ line named no model"
     result == false
-    github.comment_edits.fetch(55).include?("bare /split applies the staged split")
+    github.comment_edits.fetch(55).include?("`/split` stages the proposal in the plan's `## Subtasks`, and `/split --apply` applies it")
     executor.streams.empty?
-    github.comment_edit_history.first == "/split --apply\n\n> ⏳ ai-flow is running — [follow the run](#{RUN_URL})"
+    github.comment_edit_history.first == "/split --dry\n\n> ⏳ ai-flow is running — [follow the run](#{RUN_URL})"
 
     Cleanup
     nil

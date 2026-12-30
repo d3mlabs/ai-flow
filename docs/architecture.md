@@ -231,10 +231,11 @@ Routing rules (in `Dispatcher#route`): a comment whose segments are all
 `/build` are lifecycle operations and must be a comment's only command
 (enforced by `CommentParser#validate!`). `/build` on an issue routes to
 `Commands::PlanBuild` (`--split` is accepted as an alias and ignored); on
-a PR to `Commands::Build`. `/split`'s `--dry` and `--model` are resolved
-inside `Commands::Split`; `--apply` is refused (dev's stage is applied by
-the bare verb). Both plan commands take no instruction: the body is the
-spec.
+a PR to `Commands::Build`. `/split`'s `--apply` and `--model` are
+resolved inside `Commands::Split`, which reads the plan's `## Subtasks`
+back off the issue (`PlanSubtasks`) for its reply; `--dry` is refused
+(the bare verb stages). Both plan commands take no instruction: the body
+is the spec.
 
 The command-surface consistency rule: `/ask` and `/edit` always operate on
 the document — the issue body or the PR description (the issues API covers

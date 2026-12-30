@@ -23,7 +23,7 @@ anchor — the remote cmd+L.
 
 Flags select **machine-actionable mode only** — the tokens the dispatcher
 acts on before launching anything (which evidence to assemble, which run
-cost to expect): `/split --dry` picks a phase, `/learn --scan`/`--promote`
+cost to expect): `/split --apply` picks a phase, `/learn --scan`/`--promote`
 pick an input mode, `--model <id>` names the model a pass runs on.
 Everything after the flags — the rest of the line, following lines, the
 quoted block above — is **content the agent judges**: statements, targets,
@@ -50,7 +50,7 @@ rubric-judged content under this same principle, not a mode.
 |---|---|---|---|---|
 | `/ask` | ✅ answers on the plan | ✅ answers on the description | ✅ answers threaded, line anchor as scope | ✅ answers on the review panel |
 | `/edit` | ✅ edits the plan body | ✅ edits the description | ✅ edits the description, anchor as focus | ✅ edits the description |
-| `/split` | ✅ `dev plan split`: dry / bare | — | — | — |
+| `/split` | ✅ `dev plan split`: stage / `--apply` | — | — | — |
 | `/build` | ✅ `dev plan build`: the plan's subtree, panel in place | ✅ iterates the head branch | ℹ️ refused, sweep picks the thread up | ✅ iterates the head branch |
 | `/learn` | ✅ sweeps body + discussion | ✅ sweeps the PR | ✅ sweeps the PR | ✅ sweeps the PR |
 | `/learn <statement>` | ✅ dictated, any surface | ✅ dictated | ✅ dictated | ✅ dictated |
@@ -119,40 +119,80 @@ If the body moved while the batch ran, nothing is written:
 ## /split
 
 `/split` on an issue runs `dev plan split <owner/repo#n>` in the job's
-checkout and renders what it printed. The decomposition is dev's: the
-agent proposes the nodes from the plan's body, dev stages the drafts under
-the checkout's `.cursor/plans/split/`, applies them as sub-issues with
-their `blocked_by` edges (a human's step labelled `manual` and assigned to
-the champion), and checks the result. What a split produces, how the
-stage is edited between the phases and what each node's body carries are
-dev's contract — `dev plan split --help` and the dev-plan skill.
+checkout, in one of its two phases, and renders what the plan's issue
+says afterwards. The decomposition is dev's, and its stage is the plan's
+own `## Subtasks` section: the agent proposes the nodes from the plan's
+body and dev writes the proposal into the section, marked `staged`, one
+line per node; `--apply` creates the staged nodes as sub-issues with
+their `blocked_by` edges (a human's step labelled `manual` and assigned
+to the champion) and rewrites the section, marked `applied`, as the map
+of each node's slug to its issue. What a line of the section says, what
+each node's body carries and how a re-run reconciles by slug are dev's
+contract — `dev plan split --help` and the dev-plan skill.
 
 | Invocation | What runs |
 |---|---|
-| `/split --dry` | `dev plan split <ref> --dry`: proposes and stages, applies nothing. |
-| `/split` (bare) | `dev plan split <ref>`: applies a stage it finds, or proposes and applies in one run. |
+| `/split` (bare) | `dev plan split <ref>`: proposes and stages the proposal in the plan's `## Subtasks`; creates nothing. |
+| `/split --apply` | `dev plan split <ref> --apply`: creates the staged nodes and rewrites the section as the map. |
 | `/split --model <id>` | The proposal's model, passed as `dev plan split --model`. |
 
-The result comment carries dev's transcript collapsed under a `<details>`
-block, then the **plan checks** (below). A split that fails quotes the
-last lines of dev's output on the ⚠️ panel; the whole stream is in the
-job log.
+The result comment reads the section back off the issue once dev is
+done — the job's checkout is thrown away, the issue is what the reader
+has — and links the issue, never a checkout path. A bare `/split` says
+how many nodes it staged and lists the section's lines, so the proposal
+is read where it sits; review it there (a correction is a body edit,
+`dev plan pull` / `dev plan push`), then `/split --apply`:
+
+> ✅ **/split** — `dev plan split owner/repo#n` staged 3 nodes in [owner/repo#n](…)'s `## Subtasks` — review the section there, then `/split --apply`.
+>
+> - base: The base — repo owner/repo
+> - …
+
+`/split --apply` lists the map — every node of the plan by its slug and
+its ref, the ones this apply created included:
+
+> ✅ **/split** — `dev plan split owner/repo#n --apply` applied [owner/repo#n](…)'s `## Subtasks` — 3 nodes:
+>
+> - base: owner/repo#12 — The base
+> - …
+
+Under either, dev's transcript rides collapsed in a `<details>` block;
+after an apply the **plan checks** (below) follow. A stage ends on no
+checks: dev judged the staged plan by `graph --check` before writing the
+section, and the issue as staged fails the check by design until it is
+applied. A split that fails quotes the last lines of dev's output on the
+⚠️ panel; the whole stream is in the job log. A split that ends well but
+leaves the section in a state other than its phase's — absent, or
+`staged` after an apply — is a failure too, naming both states.
+
+**The hold.** A plan is `held` from its creation, so the nodes of its
+first apply wait behind that hold until `/build` lifts it. A re-run on a
+plan that has been built at least once has no such gate, so
+`dev plan split --apply` puts `held` back on a plan it finds unheld
+before creating the first node and says so in its transcript — a driver
+ticking on that plan would otherwise dispatch a node the moment it
+exists, before anyone has read its spec. `/build` on the plan lifts it
+as it always did. The policy is dev's `plan.split_hold` setting
+(`DEV_PLAN_SPLIT_HOLD`, the user file, the system file; `true` unset;
+`false` leaves the plan as it stands), read on the runner — never a
+checkout's `dev.yml`.
 
 `/split` takes no content. The body is the spec the split reads, so an
 instruction or a quote on the command is refused:
 
 > /split takes no instruction — the plan's body is the spec the split reads. Edit the body (`dev plan pull` / `dev plan push`), then `/split` again.
 
-`--apply` was the second verb of an earlier two-phase grammar; dev's
-stage is applied by the bare verb, and the flag is refused naming it:
+`--dry` was the stage's spelling when the stage was a directory of the
+checkout; the bare verb stages now, and the flag is refused naming the
+two spellings that stand — no dev verb runs:
 
-> /split --apply is gone: bare /split applies the staged split, or proposes and applies one.
+> /split --dry is gone: `/split` stages the proposal in the plan's `## Subtasks`, and `/split --apply` applies it.
 
 ### Plan checks
 
-`/split` and `/edit` on an issue end by running `dev plan graph <ref>
---check --json` — a split or a body edit may have broken one of the
-plan's contracts — and render its findings from that one JSON on two
+`/split --apply` and `/edit` on an issue end by running `dev plan graph
+<ref> --check --json` — an apply or a body edit may have broken one of
+the plan's contracts — and render its findings from that one JSON on two
 surfaces: a **Plan checks (`dev plan graph --check`)** section at the
 bottom of the result comment, and the same text in the run's job summary
 (`GITHUB_STEP_SUMMARY`). Each failure is a ❌ line, each notice an ℹ️
@@ -161,7 +201,8 @@ line, the ref then dev's message, the refs as dev writes them
 clean graph renders no section. The checks are dev's — what they cover is
 `dev plan graph --help` — and `/build` on a plan refuses on the same
 failures (below). An `/edit` on a pull request description runs none:
-there is no plan to check.
+there is no plan to check. A bare `/split` runs none either: a staged
+plan fails the check by design.
 
 ## /build
 
@@ -195,9 +236,10 @@ as a plan whatever it is called), and `/build --model <id>` is passed as
 `dev plan build --model`.
 
 **A plan is held from creation until its first `/build`.** `dev plan
-split` creates a plan's nodes `held`, and `dev plan build <n>` lifts the
-`held` label as it starts — so `/build` on a plan is what releases it,
-and `dev plan hold <n>` pauses it again. The panel renders a held node or
+new` and `link` create a plan `held`, `dev plan split --apply` re-holds
+one it finds unheld before adding nodes to it, and `dev plan build <n>`
+lifts the `held` label as it starts — so `/build` on a plan is what
+releases it, and `dev plan hold <n>` pauses it again. The panel renders a held node or
 sub-plan as ⏸️, and a node blocked by one as `⛔ … held by owner/repo#n`.
 
 **The checks gate the build.** The first read is `dev plan graph <ref>

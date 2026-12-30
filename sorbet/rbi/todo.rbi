@@ -149,6 +149,10 @@ module AiFlow::PlanGraphTest::Expect; end
 module AiFlow::PlanGraphTest::Then; end
 module AiFlow::PlanGraphTest::Where; end
 module AiFlow::PlanPanelTest::Expect; end
+module AiFlow::PlanSubtasksTest::Cleanup; end
+module AiFlow::PlanSubtasksTest::Expect; end
+module AiFlow::PlanSubtasksTest::Then; end
+module AiFlow::PlanSubtasksTest::Where; end
 module AiFlow::ProposalChecksTest::Cleanup; end
 module AiFlow::ProvenanceTest::Cleanup; end
 module AiFlow::ProvenanceTest::Expect; end

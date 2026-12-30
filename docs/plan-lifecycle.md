@@ -32,10 +32,9 @@ stateDiagram-v2
 
     authoring --> canonical: dev plan new / link
     canonical --> canonical: /ask, /edit (refine the body; checks run)
-    canonical --> staged: /split --dry
-    staged --> staged: human edits the stage
-    staged --> held: /split (applies the stage)
-    canonical --> held: /split (bare, one shot)
+    canonical --> staged: /split (stages in the plan's ## Subtasks)
+    staged --> staged: human edits the body (dev plan pull / push)
+    staged --> held: /split --apply
     held --> building: /build on the plan (lifts held, dispatches the subtree)
     building --> held: dev plan hold
     building --> building: /build on a PR (iterate, sweep feedback)
@@ -59,14 +58,16 @@ stateDiagram-v2
    ends by running `dev plan graph <ref> --check` and renders its
    findings on the result comment and the job summary, so a body edit
    that breaks one of the plan's contracts is seen where it was made.
-4. **Split.** `/split --dry` runs `dev plan split <ref> --dry`: the agent
-   proposes the decomposition from the plan's body and dev stages the
-   drafts under the checkout's `.cursor/plans/split/` for review. Bare
-   `/split` applies a stage it finds, or proposes and applies in one run:
-   the nodes are created as sub-issues with their `blocked_by` edges, a
-   human's step is labelled `manual` and assigned to the champion, and
-   the checks run on the result. What a node's body carries, how the
-   stage is edited and what each label means are dev's contract.
+4. **Split.** `/split` runs `dev plan split <ref>`: the agent proposes
+   the decomposition from the plan's body and dev stages it in the plan's
+   own `## Subtasks` section, one line per node, where the team reads it
+   on the issue; the reply links the issue and lists the section. `/split
+   --apply` runs `dev plan split <ref> --apply`: the staged nodes are
+   created as sub-issues with their `blocked_by` edges, a human's step is
+   labelled `manual` and assigned to the champion, the section becomes
+   the map of slugs to issues, and the checks run on the result. What a
+   node's body carries, how a re-run reconciles and what each label means
+   are dev's contract.
 5. **Hold, until the first build.** A plan is `held` from its creation:
    its nodes exist, nothing dispatches. `/build` on the plan is what lifts
    the hold — it is `dev plan build <n>`, which lifts the `held` label as
@@ -104,12 +105,14 @@ correction is a body edit, never a comment.
 |---|---|---|---|
 | `Target repos: owner/a, owner/b` | plan body | human (or `dev plan new --org` scaffold) | `dev plan split` and `dev plan build` (where a node's work lands) |
 | `Champion: login` (under `## Team`) | plan body | human (plan template) | `dev plan split` (the assignee of a `manual` node) |
+| `## Subtasks` under `<!-- dev-plan:subtasks staged \| applied -->` | plan body | `dev plan split` (the staged proposal, one line per node; the map of slugs to issues once applied) | `dev plan split --apply` and its re-runs; `dev plan graph --check` (a staged section fails until applied); `/split`'s reply |
 | `<!-- ai-flow:build #n base:<sha> -->` | PR body | `/build` (the sha on a stacked build: the dependency head the branch was cut from; rewritten with the base head after each `/build` rebase) | Projects automation, humans; `/build` on the PR (the sha is its rebases' fork point) |
 
-The decomposition is not in any body. It is GitHub facts dev writes at
-split and reads at build — the sub-issue relationship, the *blocked by*
-edge, the `held` and `manual` labels, the assignee — derived into a graph
-by `dev plan graph` and rendered by the panel and by `dev plan pull`.
+The decomposition's edges are not in any body. They are GitHub facts dev
+writes at apply and reads at build — the sub-issue relationship, the
+*blocked by* edge, the `held` and `manual` labels, the assignee —
+derived into a graph by `dev plan graph` and rendered by the panel and by
+`dev plan pull`; the `## Subtasks` map names the nodes, nothing more.
 
 ## Where commands run — adoption vs. routing
 

@@ -324,7 +324,7 @@ class AiFlow::ResultWriterTest < Minitest::Test
   end
 
   test "no agent pass leaves the footer run-link-only" do
-    Given "an agent that never launched (e.g. /split --apply)"
+    Given "an agent that never launched (e.g. a refused /split --dry)"
     agent = FakeAgent.new([])
     writer = AiFlow::ResultWriter.new(github: FakeGitHub.new, agent: agent)
 

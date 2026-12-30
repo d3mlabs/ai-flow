@@ -62,7 +62,7 @@ module AiFlow
     # One quote+command pair. `quote` is the anchor text (de-quoted, nil when
     # unscoped); `instruction` is the command line's remainder plus the free
     # text it owns (a prop: parsing appends owned lines as it walks); `flags`
-    # are leading --options (e.g. /split --dry); `end_line` is the 0-based
+    # are leading --options (e.g. /split --apply); `end_line` is the 0-based
     # index of the last line the segment owns — the insertion point for its
     # interleaved result.
     class Segment < T::Struct

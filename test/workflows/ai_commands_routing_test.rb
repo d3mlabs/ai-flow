@@ -34,7 +34,7 @@ class AiCommandsRoutingTest < Minitest::Test
     "/build address the review"                 | ""     | false | "ai-build"        | "dispatch"
     "/ask what would /build do here?"           | ""     | true  | "ai-orchestrator" | "plan"
     "/ask what would /build do here?"           | ""     | false | "ai-build"        | "dispatch"
-    "/split --dry"                              | ""     | true  | "ai-split"        | "dispatch"
+    "/split --apply"                            | ""     | true  | "ai-split"        | "dispatch"
     "/edit tighten"                             | ""     | true  | "ai-edit"         | "dispatch"
   end
 
