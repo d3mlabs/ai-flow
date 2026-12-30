@@ -96,7 +96,7 @@ module AiFlow
     # edit is present), and inner passes inherit the request's policy (#49).
     # Distinct values list out rather than hide each other — uniq works
     # because ModelSelection carries value equality. nil for an empty hash
-    # (no agent pass: failure before launch, /split --apply) so the
+    # (no agent pass: failure before launch, a refused /split --dry) so the
     # caller's line stays run-link-only. A class method so the
     # dispatcher's ⏳ status line renders its pre-launch prediction with
     # the same grammar as the footer.
