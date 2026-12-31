@@ -12,8 +12,8 @@ module AiFlow
     # sweep as context. Each swept thread gets a threaded reply with its
     # disposition and the commit link; resolving stays with the human.
     #
-    # /build on an issue is PlanBuild: the build itself is `dev plan build`,
-    # and this class has nothing of it.
+    # /build on an issue is PlanBuild — the one line naming the assignment
+    # that hands a plan to its driver — and this class has nothing of it.
     class Build
       extend T::Sig
 

@@ -79,8 +79,7 @@ module AiFlow
       warn "ai-flow: one or more segments failed — see the command comment."
       false
     rescue CommentParser::ParseError, GitHub::Error, Agent::Error, RepoConfig::Error,
-           WorkspaceProvisioner::ProvisionError, PlanGraphReader::ReadError,
-           Commands::PlanBuild::Error, Commands::Split::Error => e
+           WorkspaceProvisioner::ProvisionError, PlanGraphReader::ReadError, Commands::Split::Error => e
       report_failure(segments, e)
       false
     end
@@ -150,8 +149,8 @@ module AiFlow
     # @return [Hash{AiFlow::Command => Array<AiFlow::ModelSelection>}] the
     #   effective command => its selection (same shape as Agent#models_used,
     #   which will hold exactly this entry after the pass); empty for a
-    #   command that runs no agent of its own (`/build` on an issue and
-    #   `/split` are dev's — its node passes resolve their own models)
+    #   command that runs no agent of its own (`/split` is dev's, and
+    #   `/build` on an issue answers with the assignment to make)
     sig { params(segments: T::Array[CommentParser::Segment]).returns(T::Hash[Command, T::Array[ModelSelection]]) }
     def predicted_models(segments)
       command = effective_command(segments)
@@ -194,8 +193,8 @@ module AiFlow
       when Command::Learn
         learn.run(segment)
       when Command::Build
-        # A PR is iterated here; an issue — a plan or a node — is built by
-        # dev, and PlanBuild is the surface over its stream.
+        # A PR is iterated here; an issue — a plan or a node — is driven by
+        # whoever it is assigned to, and PlanBuild says so (plans#139).
         @context.pull_request? ? build.run(segment) : plan_build.run(segment)
       else
         T.absurd(command)
@@ -225,10 +224,7 @@ module AiFlow
     # @return [Commands::PlanBuild]
     sig { returns(Commands::PlanBuild) }
     def plan_build
-      Commands::PlanBuild.new(
-        context: @context, github: @github, result_writer: @result_writer, executor: @executor,
-        workdir: @workdir, summary_path: @summary_path,
-      )
+      Commands::PlanBuild.new(context: @context, result_writer: @result_writer)
     end
 
     # @return [AiFlow::PlanChecks] the `graph --check` rendering `/edit`

@@ -70,7 +70,7 @@ require "ai_flow/cli/gate"
 require "ai_flow/cli/adopt"
 
 # ai-flow: GitHub-side slash commands (/ask, /edit, /split, /build, /learn)
-# on self-hosted runners — every agent pass through `dev agent run`, every
-# plan build through `dev plan build`. See README.md.
+# on self-hosted runners — every agent pass through `dev agent run`, the
+# plans driven by dev for whoever they are assigned to. See README.md.
 module AiFlow
 end

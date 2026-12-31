@@ -15,10 +15,12 @@ decomposition; PRs are the plan's output. dev owns every transition of a
 plan: `dev plan split` decomposes it, `dev plan graph` derives what each
 node's state is and checks the plan's contracts, `dev plan build`
 dispatches the nodes and drives them to a tally. The slash commands are
-the remote controls over those verbs: `/split` is `dev plan split`,
-`/build` on an issue is `dev plan build`, and `/ask`, `/edit` and
-`/build` on a PR run an agent pass through `dev agent run` — all without
-leaving GitHub.
+the remote controls over those verbs: `/split` is `dev plan split`, and
+`/ask`, `/edit` and `/build` on a PR run an agent pass through `dev
+agent run` — all without leaving GitHub. Driving is not a command: a
+plan is driven by the identity it is assigned to, and assigning
+`@d3mlabs-buildhost` hands it to the org's relays; `/build` on an issue
+answers with that assignment and builds nothing.
 
 ```mermaid
 stateDiagram-v2
@@ -35,7 +37,7 @@ stateDiagram-v2
     canonical --> staged: /split (stages in the plan's ## Subtasks)
     staged --> staged: human edits the body (dev plan pull / push)
     staged --> held: /split --apply
-    held --> building: /build on the plan (lifts held, dispatches the subtree)
+    held --> building: assign @d3mlabs-buildhost; dev plan build (lifts held, dispatches the subtree)
     building --> held: dev plan hold
     building --> building: /build on a PR (iterate, sweep feedback)
     building --> closed: PRs merge, Closes owner/repo#n
@@ -69,24 +71,28 @@ stateDiagram-v2
    node's body carries, how a re-run reconciles and what each label means
    are dev's contract.
 5. **Hold, until the first build.** A plan is `held` from its creation:
-   its nodes exist, nothing dispatches. `/build` on the plan is what lifts
-   the hold — it is `dev plan build <n>`, which lifts the `held` label as
-   it starts — and `dev plan hold <n>` pauses it again. A held node or
-   sub-plan renders ⏸️ on the panel, and a node blocked by one ⛔ with
-   `held by owner/repo#n`.
-6. **Build.** `/build` on the plan builds its **subtree** — every node
-   under it, sub-plans included — and nothing above it: dev derives the
-   graph, dispatches what is ready as one job per node on the node's own
-   repo's runners, stacks each dependent's PR on its dependencies' heads,
-   and stays until the subtree is done. A blocker outside the plan is
-   waited on, not built, and the panel names the plan it belongs to; the
-   upstream closure is `dev plan build <ref> --reach` from a laptop. The
-   panel on the command comment is edited in place from dev's stream and
-   pings nobody; when dev's tally arrives, one comment under it tells the
-   requester how the build ended. `/build` on a single node renders a
-   one-row panel and returns once the node is dispatched. A plan's
-   checks gate its build: a failure of `dev plan graph --check` refuses
-   it, quoted.
+   its nodes exist, nothing dispatches. `dev plan build <n>` lifts the
+   `held` label as it starts and `dev plan resume <n>` lifts it alone;
+   `dev plan hold <n>` pauses it again. `/build` on the plan lifts
+   nothing (next step). `dev plan graph <n>` shows a held node or
+   sub-plan as ⏸️, and a node blocked by one as ⛔ `held by owner/repo#n`.
+6. **Hand the plan to its driver.** A plan is driven by the identity it
+   is assigned to ([plans#139](https://github.com/d3mlabs/plans/issues/139#key-decisions),
+   *the driver is the assignee*): assign `@d3mlabs-buildhost`, the org's
+   build user — in the web UI, with `gh issue edit <n> --add-assignee
+   d3mlabs-buildhost`, or through `dev plan open` — and a relay of the
+   org's, a `dev plan build` driving as that identity, drives it: the
+   plan's **subtree** — every node under it, sub-plans included — and
+   nothing above it, dev deriving the graph, dispatching what is ready as
+   one job per node on the node's own repo's runners and stacking each
+   dependent's PR on its dependencies' heads. Assign yourself instead and
+   your laptop's `dev plan build <n>` or `dev plan open <n>` drives it;
+   an unassigned plan is not driven. `/build` on the plan builds nothing
+   and answers with the assignment to make — `assign @d3mlabs-buildhost
+   to drive this plan` — in place on the command comment, writing nothing
+   else ([commands.md](commands.md#on-an-issue--the-assignment-to-make)).
+   The build's checks, its `--reach` into other plans and its tally are
+   dev's: `dev plan build --help` and the dev-plan skill.
 7. **Iterate.** On each PR, review feedback accumulates as threads and
    comments; `/build` on the PR sweeps and addresses it, replying in each
    thread with its disposition and the commit link. Humans resolve threads
@@ -106,7 +112,7 @@ correction is a body edit, never a comment.
 | `Target repos: owner/a, owner/b` | plan body | human (or `dev plan new --org` scaffold) | `dev plan split` and `dev plan build` (where a node's work lands) |
 | `Champion: login` (under `## Team`) | plan body | human (plan template) | `dev plan split` (the assignee of a `manual` node) |
 | `## Subtasks` under `<!-- dev-plan:subtasks staged \| applied -->` | plan body | `dev plan split` (the staged proposal, one line per node; the map of slugs to issues once applied) | `dev plan split --apply` and its re-runs; `dev plan graph --check` (a staged section fails until applied); `/split`'s reply |
-| `<!-- ai-flow:build #n base:<sha> -->` | PR body | `/build` (the sha on a stacked build: the dependency head the branch was cut from; rewritten with the base head after each `/build` rebase) | Projects automation, humans; `/build` on the PR (the sha is its rebases' fork point) |
+| `<!-- ai-flow:build #n base:<sha> -->` | PR body | `dev plan build-node`, opening the PR (the sha on a stacked build: the dependency head the branch was cut from); `/build` on the PR rewrites the sha with the base head after each rebase | Projects automation, humans; `/build` on the PR (the sha is its rebases' fork point) |
 
 The decomposition's edges are not in any body. They are GitHub facts dev
 writes at apply and reads at build — the sub-issue relationship, the

@@ -101,7 +101,7 @@ module AiFlow::Commands::BuildTest::Cleanup; end
 module AiFlow::Commands::BuildTest::Expect; end
 module AiFlow::Commands::BuildTest::Then; end
 module AiFlow::Commands::LearnTest::Cleanup; end
-module AiFlow::Commands::PlanBuildTest::Cleanup; end
+module AiFlow::Commands::PlanBuildTest::Expect; end
 module AiFlow::Commands::PlanBuildTest::Then; end
 module AiFlow::Commands::PlanBuildTest::Where; end
 module AiFlow::Commands::SplitTest::Cleanup; end
