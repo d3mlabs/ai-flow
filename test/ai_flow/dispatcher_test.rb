@@ -284,63 +284,32 @@ class AiFlow::DispatcherTest < Minitest::Test
     nil
   end
 
-  test "/build on an issue routes to dev's plan build: the panel from the graph, the driver's stream, no agent of ai-flow's" do
-    Given "a plan whose driver dispatches its one node"
+  # plans#139, *`/build` leaves the issue surface*: the act that hands a
+  # plan to the org's relays is assigning the build user, so `/build` on
+  # an issue — a plan or a node — answers with that one line and runs
+  # nothing: no dev verb, no agent, no write but the reply. What the
+  # command carries (`--split`, an instruction) is the command's test.
+  test "/build on an issue is answered with the assignment to make: no dev verb, no agent, no other write, the run green" do
+    Given "a plan issue, inside Actions"
     github = FakeGitHub.new
     github.seed_issue(REPO, 7, title: "Plan", body: "# Plan\n")
     context = ContextBuilder.issue_comment(body: "/build", env: ACTIONS_ENV)
     agent = FakeAgent.new([])
-    executor = FakeDevExecutor.new(graph: PLAN_GRAPH, stream_lines: [
-      '{"schema":"dev-plan-build/1","event":"dispatch","ref":"d3mlabs/demo#8","run":"https://github.com/d3mlabs/demo/actions/runs/9"}',
-    ])
+    executor = FakeDevExecutor.new(graph: PLAN_GRAPH)
 
     When "dispatching"
     result = build_dispatcher(github: github, agent: agent, context: context, executor: executor).run
 
-    Then "the ⏳ line predicted no model; the driver ran watched; the panel shows the node ⏳; no agent launch"
+    Then "the ⏳ line named no model, the reply replaced it under the footer; the ack and the two edits are every GitHub call"
     result == true
-    github.comment_edit_history.first == "/build\n\n> ⏳ ai-flow is running — [follow the run](#{RUN_URL})"
-    executor.streamed_commands == ["dev plan build d3mlabs/demo#7 --json --watch"]
-    github.comment_edits.fetch(55).include?("> - ⏳ – d3mlabs/demo#8 – ⚙️ [workflow run](https://github.com/d3mlabs/demo/actions/runs/9)")
-    agent.launches.empty?
-
-    Cleanup
-    nil
-  end
-
-  test "/build on an issue refuses on a check failure, quoted in the ⚠️ panel, before the driver runs" do
-    Given "a plan whose checks fail"
-    github = FakeGitHub.new
-    github.seed_issue(REPO, 7, title: "Plan", body: "# Plan\n")
-    context = ContextBuilder.issue_comment(body: "/build")
-    graph = PLAN_GRAPH.sub('"checks":[]', '"checks":[{"level":"failure","ref":"d3mlabs/demo#8","message":"body lacks Provides"}]')
-    executor = FakeDevExecutor.new(graph: graph, graph_ok: false)
-
-    When "dispatching"
-    result = build_dispatcher(github: github, agent: FakeAgent.new([]), context: context, executor: executor).run
-
-    Then
-    result == false
-    github.comment_edits.fetch(55).include?("- d3mlabs/demo#8 body lacks Provides")
+    github.comment_edit_history == [
+      "/build\n\n> ⏳ ai-flow is running — [follow the run](#{RUN_URL})",
+      "/build\n\n> ℹ️ **/build** — assign @d3mlabs-buildhost to drive this plan\n\n---\n\n> ⚙️ [workflow run](#{RUN_URL})",
+    ]
+    github.calls == [[:react_to_comment, 55, "eyes"], [:update_issue_comment, REPO, 55], [:update_issue_comment, REPO, 55]]
+    executor.captures.empty?
     executor.streams.empty?
-
-    Cleanup
-    nil
-  end
-
-  test "a graph dev cannot read is the ⚠️ panel, not a crash" do
-    Given "an older dev without the verb"
-    github = FakeGitHub.new
-    github.seed_issue(REPO, 7, title: "Plan", body: "# Plan\n")
-    context = ContextBuilder.issue_comment(body: "/build")
-    executor = FakeDevExecutor.new(graph: "dev: Command 'plan graph' not found\n")
-
-    When "dispatching"
-    result = build_dispatcher(github: github, agent: FakeAgent.new([]), context: context, executor: executor).run
-
-    Then
-    result == false
-    github.comment_edits.fetch(55).include?("printed no graph")
+    agent.launches.empty?
 
     Cleanup
     nil

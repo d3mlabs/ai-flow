@@ -10,9 +10,10 @@ internals live in [architecture.md](architecture.md).
 ## The consistency rule
 
 `/ask` and `/edit` always operate on the **document** — the issue body or
-the PR description. `/build` always operates on **code** — open a PR from
-an issue, iterate on the head branch from a PR. `/split` operates on the
-plan's **decomposition** — its native sub-issues. `/learn` operates on the
+the PR description. `/build` operates on **code**, and is a PR command:
+it iterates on the head branch; on an issue it names the assignment that
+drives the plan instead. `/split` operates on the plan's
+**decomposition** — its native sub-issues. `/learn` operates on the
 repo's **learnings** — the always-on index and its detail skills.
 
 Commands are recognized only at the start of a comment line (prose mentions
@@ -32,11 +33,12 @@ handling` parses one flag (`--scan`) and hands the rest to the agent
 verbatim. A valued flag is spelled either way, `--model=claude-4` or
 `--model claude-4`.
 
-The two commands that act on an **issue as a plan** — `/split`, and
-`/build` on an issue — take no content at all: the issue's body is the
-spec, and a correction to it is a body edit (`dev plan pull` / `dev plan
-push`), never a comment. An instruction or a quote on either is refused
-(the messages are under each command).
+`/split`, the command that acts on an **issue as a plan**, takes no
+content at all: the issue's body is the spec, and a correction to it is a
+body edit (`dev plan pull` / `dev plan push`), never a comment. An
+instruction or a quote on it is refused (the message is under the
+command). `/build` on an issue reads nothing it carries — flags, an
+instruction, a quote — and answers the same one line (below).
 
 Two flags `/learn` deliberately does *not* get: no `--dry`, because every
 capture form already **is** two-phase — the proposal PR is the staged
@@ -51,7 +53,7 @@ rubric-judged content under this same principle, not a mode.
 | `/ask` | ✅ answers on the plan | ✅ answers on the description | ✅ answers threaded, line anchor as scope | ✅ answers on the review panel |
 | `/edit` | ✅ edits the plan body | ✅ edits the description | ✅ edits the description, anchor as focus | ✅ edits the description |
 | `/split` | ✅ `dev plan split`: stage / `--apply` | — | — | — |
-| `/build` | ✅ `dev plan build`: the plan's subtree, panel in place | ✅ iterates the head branch | ℹ️ refused, sweep picks the thread up | ✅ iterates the head branch |
+| `/build` | ℹ️ answers with the assignment to make — `assign @d3mlabs-buildhost to drive this plan` | ✅ iterates the head branch | ℹ️ refused, sweep picks the thread up | ✅ iterates the head branch |
 | `/learn` | ✅ sweeps body + discussion | ✅ sweeps the PR | ✅ sweeps the PR | ✅ sweeps the PR |
 | `/learn <statement>` | ✅ dictated, any surface | ✅ dictated | ✅ dictated | ✅ dictated |
 | `/learn --scan` | ✅ surveys the repo | ✅ surveys | ✅ surveys | ✅ surveys |
@@ -171,8 +173,9 @@ plan that has been built at least once has no such gate, so
 `dev plan split --apply` puts `held` back on a plan it finds unheld
 before creating the first node and says so in its transcript — a driver
 ticking on that plan would otherwise dispatch a node the moment it
-exists, before anyone has read its spec. `/build` on the plan lifts it
-as it always did. The policy is dev's `plan.split_hold` setting
+exists, before anyone has read its spec. `dev plan build <ref>` or `dev
+plan resume <ref>` lifts it; `/build` on the plan does not (below). The
+policy is dev's `plan.split_hold` setting
 (`DEV_PLAN_SPLIT_HOLD`, the user file, the system file; `true` unset;
 `false` leaves the plan as it stands), read on the runner — never a
 checkout's `dev.yml`.
@@ -199,123 +202,44 @@ bottom of the result comment, and the same text in the run's job summary
 line, the ref then dev's message, the refs as dev writes them
 (`owner/repo#n`). A
 clean graph renders no section. The checks are dev's — what they cover is
-`dev plan graph --help` — and `/build` on a plan refuses on the same
-failures (below). An `/edit` on a pull request description runs none:
+`dev plan graph --help`, and `dev plan build` refuses on the same
+failures. An `/edit` on a pull request description runs none:
 there is no plan to check. A bare `/split` runs none either: a staged
 plan fails the check by design.
 
 ## /build
 
-### On an issue — the plan's subtree, built by dev
+### On an issue — the assignment to make
 
-`/build` on an issue is `dev plan build <owner/repo#n>`. The issue may be
-a plan, a sub-plan or a single node; dev derives the graph, dispatches
-what is ready — one plan job per node, each on the node's own repo's
-runners — and, on a plan, stays until the subtree is done. ai-flow is the
-GitHub surface over that run: the panel on the command comment, edited in
-place from dev's stream, and one notification when it ends. Nothing of
-the build — which nodes are ready, what each job does, how a PR is cut
-and stacked, what `manual` and `held` mean — is ai-flow's; the contract is
-`dev plan build --help` and the dev-plan skill.
+`/build` is a PR command. On an issue — a plan, a sub-plan or a single
+node — it builds nothing and answers with one line, in place on the
+command comment:
 
-**The body is the spec, and issue comments are not context.** A node's
-job reads the issue's body and nothing posted under it, so a correction
-is a body edit (`dev plan pull` / `dev plan push`), never a comment, and
-`/build` takes no content: an instruction or a quote on the command is
-refused, verbatim —
+> ℹ️ **/build** — assign @d3mlabs-buildhost to drive this plan
 
-> /build takes no instruction — the issue's body is the spec, and issue comments are not context. Edit the body (`dev plan pull` / `dev plan push`), then `/build` again.
+A plan is driven by the identity it is assigned to (dev's rule, under
+[plans#139](https://github.com/d3mlabs/plans/issues/139#key-decisions)):
+`@d3mlabs-buildhost` is the org's build user, the identity the org's
+relays drive as, so assigning it — in the web UI, with `gh issue edit
+<n> --add-assignee d3mlabs-buildhost`, or through `dev plan open` — is
+what hands the plan to them, every node under it at any depth; a
+developer's own login is what their laptop's `dev plan build <ref>`
+drives as; an unassigned plan is not driven. How a node's driver is read
+from its assignees and inherited down the tree, which leaves a driver
+starts, and what `held` and `manual` mean are dev's contract — `dev plan
+build --help` and the dev-plan skill. The login is the one ai-flow names
+for the org's build user; the sentence is otherwise fixed.
 
-**`/build` builds the subtree** — the issue and every node under it,
-sub-plans included — and nothing above it: it is the bare verb, never
-`--reach`. A blocker outside the subtree is waited on, not built; the
-upstream closure is `dev plan build <ref> --reach` from a laptop, the
-one place a build may cross plans. `/build --split` is accepted as an
-alias of `/build` (the flag the orchestrator once took; a plan is built
-as a plan whatever it is called), and `/build --model <id>` is passed as
-`dev plan build --model`.
-
-**A plan is held from creation until its first `/build`.** `dev plan
-new` and `link` create a plan `held`, `dev plan split --apply` re-holds
-one it finds unheld before adding nodes to it, and `dev plan build <n>`
-lifts the `held` label as it starts — so `/build` on a plan is what
-releases it, and `dev plan hold <n>` pauses it again. The panel renders a held node or
-sub-plan as ⏸️, and a node blocked by one as `⛔ … held by owner/repo#n`.
-
-**The checks gate the build.** The first read is `dev plan graph <ref>
---json --deep --check` — the snapshot and the checks in one call; a
-failure refuses the build with the failures quoted, one per line, as dev
-wrote them:
-
-> `dev plan graph owner/repo#n --check` found 2 failures — the plan does not build until fixed:
->
-> - owner/repo#12 …
-> - owner/repo#14 …
-
-Notices do not refuse; they render at the top of the panel under
-*Notices from `dev plan graph --check`*.
-
-### The panel
-
-The first render is `dev plan graph <ref> --json --deep`: the whole
-subtree, a sub-plan's descendants indented under their sub-plan's row
-(from each node's `plan` field). Every event of `dev plan build --json`
-is then applied to that snapshot and the panel re-rendered in place on
-the command comment — an edit, never a new comment, so the panel pings
-nobody. The renderer keeps nothing across events but its last render;
-the same text is the run's job summary.
-
-```markdown
-> 🔄 **/build** — d3mlabs/plans#104 · 6 nodes · built 2 · processing 1 · needs you 1 (d3mlabs/ai-flow#256) · blocked 2
->
-> - ✅ – d3mlabs/ai-flow#251 – [PR](…)
-> - ⏳ – d3mlabs/ai-flow#255 – ⚙️ [workflow run](…)
-> - ❌ – d3mlabs/ai-flow#256 – ⚙️ [workflow run](…)
-> - ⛔ – d3mlabs/ai-flow#257
->   - blocked by d3mlabs/ai-flow#252 (d3mlabs/plans#105)
-> - ⏸️ – d3mlabs/dev#1105
->   - held — `/build` lifts it
->   - ✅ – d3mlabs/dev#1106 – [PR](…)
->   - ⛔ – d3mlabs/dev#1107
->     - held by d3mlabs/dev#1105
-```
-
-A row is the node's glyph — dev's, carried on the snapshot and every
-`state` event — then the node as a bare `owner/repo#n`, which GitHub
-renders as the issue's title with its live open/closed icon, then its
-links: `[PR](…)` once one is open, `⚙️ [workflow run](…)` once a job is.
-Under the row, one line per thing the reader must know: each open
-blocker — `blocked by owner/repo#n`, with the blocker's **plan in
-parentheses when it lies outside this one**, so the reader knows which
-plan to look at, or `held by owner/repo#n` when the blocker is held — a
-held node's own `held — /build lifts it`, a manual node's `a human's
-step; close it when done`, or the reason dev derived. Every ref the panel
-writes is the full `owner/repo#n` dev derived; the renderer shortens
-nothing (GitHub autolinks `owner/repo#n`; `repo#n` it does not).
-
-The headline counts the nodes by what they ask of the reader: *built*
-(done, a PR to review, or nothing to do), *processing* (ready, queued,
-running), *needs you* (a failure, a human's step, a busy workspace, a
-placeholder — each named, since each is an action), *blocked* (downstream
-of one of those, of a held node, or of an open issue outside the plan).
-Zero counts are omitted. The headline is 🔄 while anything is processing,
-⚠️ when the run ended with a *needs you* or *blocked* count, ✅ when
-everything built.
-
-**The one notification.** On the stream's `tally` event the surface
-posts one new comment under the panel, addressed to the requester —
-
-> @jane build of d3mlabs/plans#104 finished: 11 built, 1 failed (d3mlabs/dev#1077)
-
-— and that is the only comment a build adds. dev is not told where the
-panel is; the panel is ai-flow's edit of the command comment.
-
-**`/build` on a leaf** — a node with nothing under it — renders a
-one-row panel, ⏳ with the node's run link, and the command job ends
-when the driver exits after dispatch: dev does not stay for a single
-node. The row is not edited afterwards; the node's terminal mark —
-its PR, its close — completes it, and the job's own run page is where
-its progress shows.
+Nothing else is written: no driver runs, nothing is dispatched, no
+`held` label is lifted, no comment is posted — the line replaces the ⏳
+status on the command comment, and the run is green. Whatever rides on
+the command gets the same answer: `/build --split` (the flag the
+orchestrator once took), `/build --model <id>`, an instruction, a quote.
+Assigning is the one act that hands a plan over, available in the web
+UI, `gh` and `dev plan open`; a comment that performed it would be a
+second spelling of the same thing, and a comment the plan's view would
+then have to find itself under
+([plans#139, *`/build` leaves the issue surface*](https://github.com/d3mlabs/plans/issues/139#decision-build-leaves-the-issue-surface)).
 
 ### On a PR (top-level conversation comment) — iterate
 

@@ -32,7 +32,7 @@ flowchart LR
 
     subgraph runnerZone [Self-hosted runners]
         dispatcher["ai-flow dispatch (exe/ai-flow + lib/ai_flow)<br/>(Ruby; the release the adopter declared,<br/>installed by the job's own dev up)"]
-        agentCli["dev agent run / dev plan build<br/>(dev's agent; CURSOR_API_KEY is dev's to read)"]
+        agentCli["dev agent run<br/>(dev's agent; CURSOR_API_KEY is dev's to read)"]
     end
 
     planFile <--> devPlan
@@ -134,11 +134,12 @@ it `plan` and the `build` job runs it: no adopter checkout, no project
 release at this shell's series (`gh "ai-flow", "^<SHELL_SERIES>"` in a
 scratch `dependencies.rb`, the release install standing in for the
 series check the `dispatch` route makes after `dev up`), mints the App
-token and runs the dispatcher, which runs `dev plan build`. Only the node
-jobs dev dispatches converge the project. The job's concurrency group is
-`plan-<owner/repo>#<issue>` — the name of the plan stub dev's own
-dispatch uses — so a `/build` serialises with a parent plan's build of
-the same issue; every other command keeps `ai-flow-<repo>-<issue>`.
+token and runs the dispatcher, which answers with the assignment that
+drives the plan (*The /build flow*, below) — the job that ran `dev plan
+build` here now runs no dev verb, and the route outlives it. The job's
+concurrency group is `plan-<owner/repo>#<issue>` — the name of the plan
+stub dev's own dispatch uses; every other command keeps
+`ai-flow-<repo>-<issue>`.
 
 Three deliberate layers of filtering: the workflow-level `if` is a coarse
 `contains()` check (plus a Bot-type guard, so the bot's own replies never
@@ -192,7 +193,7 @@ flowchart TD
     disp --> batchCmd["Commands::Batch<br/>(/ask + /edit)"]
     disp --> splitCmd["Commands::Split<br/>(dev plan split)"]
     disp --> buildCmd["Commands::Build<br/>(/build on a PR)"]
-    disp --> planBuildCmd["Commands::PlanBuild<br/>(/build on an issue: dev plan build --json)"]
+    disp --> planBuildCmd["Commands::PlanBuild<br/>(/build on an issue: the assignment to make)"]
 
     batchCmd --> planBody["PlanBody<br/>(body normalization, quote anchors)"]
     batchCmd --> richDiff["RichDiff<br/>(collapsed Word diff + Source diff,<br/>text-fragment backlink)"]
@@ -230,21 +231,23 @@ Routing rules (in `Dispatcher#route`): a comment whose segments are all
 `/ask`//`/edit` runs as one `Batch` — the review work unit. `/split` and
 `/build` are lifecycle operations and must be a comment's only command
 (enforced by `CommentParser#validate!`). `/build` on an issue routes to
-`Commands::PlanBuild` (`--split` is accepted as an alias and ignored); on
-a PR to `Commands::Build`. `/split`'s `--apply` and `--model` are
-resolved inside `Commands::Split`, which reads the plan's `## Subtasks`
-back off the issue (`PlanSubtasks`) for its reply; `--dry` is refused
-(the bare verb stages). Both plan commands take no instruction: the body
-is the spec.
+`Commands::PlanBuild`, which answers with the assignment that drives the
+plan whatever the command carries (`--split`, `--model`, an instruction,
+a quote); on a PR to `Commands::Build`. `/split`'s `--apply` and
+`--model` are resolved inside `Commands::Split`, which reads the plan's
+`## Subtasks` back off the issue (`PlanSubtasks`) for its reply; `--dry`
+is refused (the bare verb stages). `/split` takes no instruction: the
+body is the spec.
 
 The command-surface consistency rule: `/ask` and `/edit` always operate on
 the document — the issue body or the PR description (the issues API covers
-both, so `Batch` has one flow). `/build` always operates on code: on an
-issue it is `dev plan build` over the plan's subtree; on a PR (top-level
-comments only) it iterates on the head branch, sweeping unresolved review
-threads and fresh conversation comments as its scope and replying in each
-swept thread with a disposition and the commit link. A `/build` posted
-inside a review thread is refused with a pointer to the conversation.
+both, so `Batch` has one flow). `/build` operates on code, on a PR
+(top-level comments only): it iterates on the head branch, sweeping
+unresolved review threads and fresh conversation comments as its scope
+and replying in each swept thread with a disposition and the commit
+link. A `/build` posted inside a review thread is refused with a pointer
+to the conversation; one posted on an issue builds nothing and names the
+assignment that drives the plan.
 
 ## The batch two-phase flow
 
@@ -269,70 +272,32 @@ flowchart TD
 
 ## The /build flow
 
-On an issue, `/build` is a delegation: the build is dev's (`dev plan
-build`, the plan stub workflow it dispatches, the node job that runs the
-agent and opens the PR), and ai-flow is the GitHub surface over its
-stream. `Commands::PlanBuild` runs in the thin `build` job, in a scratch
-directory it makes a git repository with the issue's repo as `origin`
-(dev resolves `owner/repo#n` through the checkout it runs in):
+On an issue, `/build` builds nothing. A plan is driven by the identity it
+is assigned to (plans#139, *the driver is the assignee*): assigning the
+org's build user hands it to the org's relays, and that act is available
+in the web UI, with `gh` and through `dev plan open` — a comment that
+performed it would be a second spelling, and a comment the plan's view
+would then have to find itself under. `Commands::PlanBuild` answers with
+the one line naming the assignment, `ℹ️ **/build** — assign
+@d3mlabs-buildhost to drive this plan`, as the in-place edit of the
+command comment every result is (`ResultWriter`), and writes nothing
+else: no dev verb runs, nothing is dispatched, no label moves, no
+comment is posted. The login is `PlanBuild::BUILD_USER_LOGIN`, the one
+place ai-flow names the org's build user — a constant, as dev's
+`Dev::Plan::DriverIdentity::BUILD_USER_LOGIN` is, since a deployment
+driving as another identity still hands work to the org's agent. The
+command reads nothing it carries: `--split`, `--model`, an instruction
+and a quote all get the same answer, so `Dispatcher#predicted_models`
+names no model on its ⏳ line. Every GitHub write of a build — the
+sub-issue relationship, the *blocked by* edge, the labels, the assignee,
+the PR cut and stacked on its dependencies' heads — is dev's, made by
+the driver and the node jobs it dispatches.
 
-```mermaid
-sequenceDiagram
-    participant H as human
-    participant S as /build (build job, ai-orchestrator pool)
-    participant D as dev plan build --json [--watch]
-    participant GH as GitHub
-    H->>GH: /build on the plan
-    GH->>S: dispatch (route: plan)
-    S->>S: dev plan graph <ref> --json --deep --check → PlanGraph
-    alt a check failed
-        S->>GH: ⚠️ panel quoting the failures; nothing dispatched
-    else
-        S->>GH: edit the command comment: PlanPanel of the snapshot
-        S->>D: spawn (DEV_PLAN_REQUESTER = the commenter)
-        loop each NDJSON event
-            D-->>S: check / state / dispatch / tally
-            S->>S: PlanGraph#apply; PlanPanel#render
-            S->>GH: edit the command comment in place (and the job summary)
-        end
-        D-->>S: tally
-        S->>GH: one new comment: "@h build of <plan> finished: N built, M failed (refs)"
-    end
-```
-
-The first render is `dev plan graph <ref> --json --deep --check`: one
-call yields the snapshot (the whole subtree, sub-plan descendants carrying
-their sub-plan as `plan`) and the checks; a failure refuses the build
-quoted (`PlanBuild::CheckFailureError`), a notice renders at the panel's
-top. `PlanGraph` holds that snapshot and applies each event of `dev plan
-build --json` — `check`, `state` (a node's glyph, state, reason, PR, run),
-`dispatch` (the node turns ⏳ with its run), `tally` — answering whether
-the graph changed; `PlanPanel` renders the graph, keeping nothing across
-events but the graph itself. Every ref is the full `owner/repo#n` dev
-derived; the renderer shortens nothing, because GitHub autolinks
-`owner/repo#n` but not `repo#n`. A blocker outside the plan is a row dev
-marks `external` with its own `plan`, and the panel names that plan after
-the ref (`blocked by d3mlabs/ai-flow#252 (d3mlabs/plans#105)`); a held
-blocker reads `held by …`. The panel is always an in-place edit of the
-command comment and pings nobody; dev is not told where it is. The one
-notification is the comment posted on the `tally` event, addressed to the
-requester, whose login rides to dev as `DEV_PLAN_REQUESTER` (the job's
-token is the App's and cannot ask GitHub who asked).
-
-On a plan, dev is run with `--watch` and the job lives until the tally
-(six hours' timeout, on the `ai-orchestrator` pool — API calls and sleep
-for the plan's critical path, never an agent slot). On a leaf, dev exits
-after dispatch: the panel is one row, ⏳ with the node's run link, never
-edited afterwards — the node's own terminal mark completes it. `--model`
-rides to `dev plan build --model`; `/build` is the bare verb and never
-passes `--reach`, `--subtree` or `--yes`.
-
-The node jobs dev dispatches are where the agent runs, the PR is cut and
-stacked on its dependencies' heads, and the `held` label is lifted; what
-`manual`, `held`, `busy` and `placeholder` mean is dev's derivation,
-rendered here from the glyph and state it sends. None of the build's
-GitHub writes are ai-flow's: the sub-issue relationship, the *blocked by*
-edge, the labels and the assignee are read and written by dev.
+`PlanGraph` keeps the snapshot half of that surface for `PlanChecks`
+(`dev plan graph --check --json`, rendered after `/edit` and `/split
+--apply`); its application of `dev plan build --json` events and
+`PlanPanel`'s render of the graph have no caller until a panel over an
+assigned plan is built.
 
 On a PR, `/build` iterates on the head branch in the job checkout:
 
@@ -488,7 +453,7 @@ Resolution per command (blank values are unset at every link):
 `DEV_AGENT_MODEL` env on the runner (dev's own override, the highest
 rung) > `models.<command>` > `models.default` > the provider's default,
 as dev applies it. The resolved name is passed to `dev agent run --model`
-(and, for a plan, `dev plan build --model`); valid names are whatever dev's
+(and, by `/split`, to `dev plan split --model`); valid names are whatever dev's
 agent accepts, and a name dev cannot resolve fails the pass with dev's
 error in the run. `AI_FLOW_MODEL`, the earlier name of the override, still
 selects for one release with a `::notice::` naming `DEV_AGENT_MODEL`. The

@@ -66,8 +66,9 @@ gate is the paper, [docs/paper.md](docs/paper.md).
 Commands are recognized only at the start of a comment line. Quote-reply
 (select rendered text, press `r`) is the section anchor — the remote cmd+L.
 The consistency rule: `/ask` and `/edit` always operate on the document (the
-issue body or the PR description); `/build` always operates on code (open a
-PR from an issue, iterate on the branch from a PR); `/learn` always operates
+issue body or the PR description); `/build` operates on code, on a PR
+(iterate on the branch — on an issue it names the assignment that drives
+the plan); `/learn` always operates
 on memory (learning proposal PRs), never the surface's code.
 
 
@@ -76,7 +77,7 @@ on memory (learning proposal PRs), never the surface's code.
 | `/ask <question>`           | Read-only Q&A against the document + repo; standalone gets a reply, in a batch it lands in place.                                                                                                                    |
 | `/edit <instruction>`       | Edits the document as a file through one agent pass and one guarded PATCH, with interleaved results and a collapsed diff.                                                                                            |
 | `/split [--apply]`          | `dev plan split`: the agent proposes the plan's nodes from its body and dev stages them in the plan's `## Subtasks`; `--apply` creates them as sub-issues with their edges and ends on the plan checks.              |
-| `/build` (issue)            | `dev plan build`: builds the plan's subtree — every node under it — and renders dev's stream as a panel edited in place; one comment to the requester when the tally lands. A leaf gets a one-row panel.              |
+| `/build` (issue)            | Builds nothing: answers `assign @d3mlabs-buildhost to drive this plan` — a plan is driven by the identity it is assigned to, and assigning the org's build user is what hands it to the org's relays.               |
 | `/build [instruction]` (PR) | Iterates on the head branch, sweeping unresolved threads + fresh comments; replies per thread with disposition + commit link.                                                                                        |
 | `/learn [statement]`        | Captures durable learnings into a proposal PR — dictated, or a bare sweep of the surface's threads; never touches the surface's code.                                                                                |
 | `/learn --scan [context…]`  | Surveys the codebase + docs instead of a discussion: seeds/refreshes architecture digests and distills visible practices.                                                                                            |
@@ -425,14 +426,15 @@ never overwritten — rotate with `gh secret set`). The by-hand equivalents:
    exports no gem or bundler key of its own. A `/learn` that finds its
    persistent workspace held anyway reports busy and exits clean (re-run
    when free).
-   `/build` on an issue is `dev plan build`: dev dispatches one job per
-   node of the plan, each in the node's own repo on whatever runners that
-   repo can see, and the command job itself is API calls and sleep for
-   the plan's whole critical path, so it routes to **`ai-orchestrator`**
-   — a pool for an always-on thin box, many slots per host, no agent, no
-   agent user, no adopter checkout; what it needs is what every dev
-   runner host has (dev, shadowenv, `gh`, brew on the runner user's PATH)
-   — and gets a six-hour job timeout where an agent run gets two. Without
+   `/build` on an issue routes to **`ai-orchestrator`** — a pool for an
+   always-on thin box, many slots per host, no agent, no agent user, no
+   adopter checkout; what it needs is what every dev runner host has
+   (dev, shadowenv, `gh`, brew on the runner user's PATH) — and gets a
+   six-hour job timeout where an agent run gets two. The job there once
+   ran `dev plan build` for the plan's whole critical path; it now
+   answers the command with the assignment that drives the plan (`assign
+   @d3mlabs-buildhost to drive this plan` — the driver is dev's, a relay
+   driving as the org's build user, never a command's job). Without
    such a runner a `/build` on an issue queues until one appears: GitHub
    shows only `Requested labels: self-hosted, ai-orchestrator` and
    *Waiting for a runner to pick up this job…* — the same lines whether
