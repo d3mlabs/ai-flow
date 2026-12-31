@@ -439,13 +439,11 @@ and something ai-flow can derive or act on:
   readable with the adopter's login, so the finding carries the install
   link (`/apps/<slug>/installations/new`). Installing is a click with the
   owner's own session either way; there is no write.
-- `DevLines` handles dev's two lines. The `ai-flow` pin is checked as
-  `dev deps path ai-flow` in the checkout (installed by `dev up` or not —
-  no parsing of `dependencies.rb`) and reported when absent. The `agent`
-  runner role is read from `dev.yml`'s `runner_roles`: a file declaring
-  no roles gains `runner_roles: agent: { from: d3mlabs/ai-flow }`,
-  appended after its last line; a file with roles of its own, or an
-  `agent` role pointing elsewhere, is reported with the line to add.
+- `DependencyPin` handles dev's one line. The `ai-flow` pin is checked
+  as `dev deps path ai-flow` in the checkout (installed by `dev up` or
+  not — no parsing of `dependencies.rb`) and reported when absent. The
+  adopter's `dev.yml` is neither read nor written: nothing about runners
+  is the adopter's to declare.
 
 `Adoption::SECRETS` is the documented literal for the three names the
 reusable workflow declares under `workflow_call.secrets` and the caller
@@ -459,13 +457,16 @@ choice: which group it sits in says which hosts hold ai-flow. Installing
 the dispatcher on the adopter's hosts is therefore the adopter's own
 dependency declaration, read by its `dev up` like any tool it installs;
 which release that is the job checks at run time (below, *Deployment*).
-The role has one spelling, a reference to this repo's declaration, so
-adopt writes it; appending a block keeps the adopter's comments and
-layout as they were, and a file that already declares roles is left to
-the adopter. Runner access is dev's, read from that line: `dev runner
-grant` from the checkout admits the repo to the `agent` role's org pool,
-`dev runner register --role agent --slots N` on the agent host enrolls a
-lane of the repo's own.
+Runner access is not written because it is not the adopter's: the pool
+that serves a repo is declared by the owner of the machines, in the
+owner's fleet repo (`<owner>/fleet`) — the repo's name in an org pool's
+`repos:`, or a lane under the repo's key — and shipped by `dev deploy
+runners` there ([plans#105](https://github.com/d3mlabs/plans/issues/105);
+the mechanics are dev's, [docs/runners.md, *The
+fleet*](https://github.com/d3mlabs/dev/blob/HEAD/docs/runners.md#the-fleet)).
+`dev ci lint` in the adopter's checkout reads the fleet's deploy record
+and says which pool serves each job's labels, naming the fleet and the
+pool to ask for when none does.
 
 ## Per-repo config: .github/ai-flow.yml
 
@@ -627,7 +628,7 @@ serve ai-flow is read from this repo's `dev.yml`, `dependencies.rb` and
 | `deploy: gh` | `dev.yml` `commands:` | `dev deploy gh --release <v>` moves the series tag `v<major>` (and the latest designation when the series is the newest) to that release; `--dry-run` reports heads and candidate |
 | role `agent` — five command labels, group `ai-flow`, the two reusable workflows, `confined: true` | `dev.yml` `runner_roles:` | the role's address is `d3mlabs/ai-flow:agent`, read at the series tag from any directory. `dev runner up` converges the host and the confined identity under the name the host gives it (`ai-agent`; the declaration never carries the name); `dev runner register --role d3mlabs/ai-flow:agent --slots N` enrolls N slots at the org, in the group pinned to the workflows at `v<major>`; `dev runner grant <owner/repo> --role d3mlabs/ai-flow:agent` admits a repo to the group. A host records no version of ai-flow |
 | role `orchestrator` — `ai-orchestrator`, its own group open to every repo | `dev.yml` `runner_roles:` | `dev runner register --role d3mlabs/ai-flow:orchestrator --slots N` enrolls the thin pool `/build` on an issue runs on the same way; its group admits every repo, so nothing is granted |
-| `runner_roles: agent: { from: d3mlabs/ai-flow }` | each adopter's `dev.yml`, written by `ai-flow adopt` | the adopter's jobs run on the `agent` role: bare `dev runner grant` from the checkout admits the repo to the pool, `dev runner register --role agent --slots N` from it enrolls a repo-scoped lane in the role's shape, `dev runner status` reports which is in effect |
+| nothing about runners | each adopter's `dev.yml` — `ai-flow adopt` writes no `runner_roles:` | the adopter's workflows' `runs-on` is the fact; where it is served is the fleet owner's pools file (`<owner>/fleet`): the repo in the agent pool's `repos:`, or a lane under the repo's key, shipped by `dev deploy runners`. `dev ci lint` in the adopter's checkout reads the deploy record and names the fleet and pool to ask for when no pool serves a job |
 | the `ai-flow` target's `exports: []` | `dev.yml` `targets:`, `dependencies.rb` | ai-flow names no vendor: the agent provider is dev's (`dev agent run`), so an adopter's `gh "d3mlabs/ai-flow"` row brings the dispatcher alone; the Ruby and gem pins the released tree ships are what it installs self-contained |
 
 The reusable workflows are a shell whose contract holds across a major:
@@ -716,11 +717,15 @@ sudoers edge; the container is the identity. ai-flow reads nothing from
 the host or the lock to decide.
 
 Because the fact is the checkout's, an image-built repo on a Linux host
-is served by a lane registered from its own checkout (`dev runner
-register --role agent --slots N`, with the `from:` reference in its
-`dev.yml`). The org pool's slots — `dev runner register --role
-d3mlabs/ai-flow:agent` — are `HostUser` slots, and an image-built repo's
-agent landing on one has no engine for its first `dev` command.
+is served by a lane of its own — a pool under the repo's key in its
+owner's fleet, registered from the repo's checkout on the host. The org
+pool's slots — the pool under the org's key, registered by the role's
+address — are `HostUser` slots, and an image-built repo's agent landing
+on one has no engine for its first `dev` command. Which pools a host
+carries, and which repos each serves, is the fleet's pools file
+([dev's docs/runners.md, *The
+fleet*](https://github.com/d3mlabs/dev/blob/HEAD/docs/runners.md#the-fleet));
+nothing in an adopter's `dev.yml` says.
 
 ### The host facts
 

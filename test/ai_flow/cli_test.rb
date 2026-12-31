@@ -218,8 +218,6 @@ class AiFlow::CliTest < Minitest::Test
                  → add the repository at https://github.com/organizations/acme/settings/installations/55
         finding  dependencies.rb ai-flow pin: dev does not have ai-flow installed here (dev: 'ai-flow' names no locked target — run dev deps update)
                  → add `gh "d3mlabs/ai-flow", "^1", assets: "ai-flow-[0-9]*.zip"` to dependencies.rb, in the group the agent host holds, then dev deps update ai-flow && dev up
-        finding  dev.yml agent role: no dev.yml
-                 → the repo is not dev-managed; ai-flow's jobs run dev up
       #{AiFlow::Cli::Adopt::HOST_SIDE}
     REPORT
 
@@ -248,9 +246,9 @@ class AiFlow::CliTest < Minitest::Test
   end
 
   test "adopt exits 0 once every step is settled" do
-    Given "a repo adopted in full: files present, secrets shared, App on it, dev's two lines in place"
+    Given "a repo adopted in full: files present, secrets shared, App on it, dev's pin in place"
     checkout = Dir.mktmpdir("ai-flow-adopt-")
-    File.write(File.join(checkout, "dev.yml"), DEV_YML_WITH_AGENT_ROLE)
+    File.write(File.join(checkout, "dev.yml"), DEV_YML)
     github = seeded_github
     github.seed_app_installation("acme", id: 56, app_slug: "acme-ai-flow", repository_selection: "all")
     cli, stdout, _stderr = build_cli(github: github, executor: AdoptionExecutor.new)
@@ -263,15 +261,15 @@ class AiFlow::CliTest < Minitest::Test
 
     Then
     status == 0
-    stdout.string.lines.count { |line| line.include?("  settled  ") } == 8
+    stdout.string.lines.count { |line| line.include?("  settled  ") } == 7
     !stdout.string.include?("finding")
 
     Cleanup
     FileUtils.rm_rf(checkout)
   end
 
-  test "adopt on a user account's repo reads as: App from the store, repo secrets set, one install click, the role appended" do
-    Given "a checkout with no dev.yml role, the owner's App and Cursor key in the store"
+  test "adopt on a user account's repo reads as: App from the store, repo secrets set, one install click, dev.yml untouched" do
+    Given "a dev-managed checkout, the owner's App and Cursor key in the store"
     checkout = Dir.mktmpdir("ai-flow-adopt-")
     File.write(File.join(checkout, "dev.yml"), "name: snappy\n")
     github = FakeGitHub.new
@@ -298,34 +296,9 @@ class AiFlow::CliTest < Minitest::Test
         finding  ai-flow-jp App: whether it is installed on jp/snappy cannot be read with a user account's gh login
                  → install it on jp/snappy (one click): https://github.com/apps/ai-flow-jp/installations/new
         settled  dependencies.rb ai-flow pin: installed by dev up at /Users/Shared/dev/gh/d3mlabs/ai-flow/v1.1.2
-        changed  dev.yml agent role: runner_roles: agent: { from: d3mlabs/ai-flow } appended — commit and push it
       #{AiFlow::Cli::Adopt::HOST_SIDE}
     REPORT
-    File.read(File.join(checkout, "dev.yml")) == "name: snappy\n\n#{AiFlow::Adoption::DevLines::ROLE_BLOCK}"
-
-    Cleanup
-    FileUtils.rm_rf(checkout)
-  end
-
-  test "adopt reports a role the repo pointed at another project and leaves the file alone" do
-    Given "a dev.yml whose agent role points at another project"
-    checkout = Dir.mktmpdir("ai-flow-adopt-")
-    File.write(File.join(checkout, "dev.yml"), "name: snappy\nrunner_roles:\n  agent: { from: x/y }\n")
-    github = seeded_github
-    github.seed_app_installation("acme", id: 56, app_slug: "acme-ai-flow", repository_selection: "all")
-    cli, stdout, _stderr = build_cli(github: github, executor: AdoptionExecutor.new)
-
-    When
-    status = cli.run(["adopt", "acme/widgets", "--checkout", checkout, "--app", "acme-ai-flow"])
-
-    Then "the finding's remedy sits under it, the file is untouched"
-    status == 1
-    stdout.string.end_with?(<<~REPORT)
-        finding  dev.yml agent role: agent role referenced from x/y, not d3mlabs/ai-flow
-                 → set `from: d3mlabs/ai-flow` on it — adopt never rewrites a role the repo declared
-      #{AiFlow::Cli::Adopt::HOST_SIDE}
-    REPORT
-    File.read(File.join(checkout, "dev.yml")) == "name: snappy\nrunner_roles:\n  agent: { from: x/y }\n"
+    File.read(File.join(checkout, "dev.yml")) == "name: snappy\n"
 
     Cleanup
     FileUtils.rm_rf(checkout)

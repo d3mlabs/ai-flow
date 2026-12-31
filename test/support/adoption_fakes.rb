@@ -40,8 +40,9 @@ class AdoptionExecutor < AiFlow::Executor
   end
 end
 
-# The dev.yml of a repo whose agent role is declared.
-DEV_YML_WITH_AGENT_ROLE = "name: widgets\nrunner_roles:\n  agent: { from: d3mlabs/ai-flow }\n"
+# The dev.yml of a dev-managed repo as an adopter writes it: nothing about
+# runners, which are the fleet owner's to declare.
+DEV_YML = "name: widgets\ncommands:\n  test:\n    run: rake test\n"
 
 # The credential store as a hash: what was fetched and stored is readable.
 class FakeCredentialStore < AiFlow::Adoption::CredentialStore

@@ -32,15 +32,13 @@ module AiFlow
   # - AppInstallation — whether the App is installed on the repo: a
   #   finding for a user account by construction (the one click adopt
   #   cannot make), a read for an organization.
-  # - DevLines — the `ai-flow` pin in `dependencies.rb`, reported with its
-  #   text and never written (its placement is the adopter's), and the
-  #   `agent` role in `dev.yml`, `agent: { from: d3mlabs/ai-flow }`:
-  #   appended to a dev.yml declaring no roles, reported otherwise.
+  # - DependencyPin — the `ai-flow` pin in `dependencies.rb`, reported
+  #   with its text and never written (its placement is the adopter's).
   #
-  # Runner access is not a step because it is dev's, read from that role:
-  # `dev runner grant` from the repo's checkout admits it to ai-flow's
-  # agent pool, `dev runner register --role agent` on the agent host
-  # enrols slots of its own. The job itself checks that the dispatcher
+  # Runner access is not a step because nothing of it is the adopter's to
+  # write: the pool that serves a repo is a line in its owner's fleet
+  # repo, where the fleet's owner names the repo in the pool's `repos:`
+  # and deploys (plans#105). The job itself checks that the dispatcher
   # the adopter installed is the series this shell is.
   class Adoption
     extend T::Sig
@@ -212,7 +210,7 @@ module AiFlow
       @secret_access = T.let(SecretAccess.new(github: github), SecretAccess)
       @repo_secrets = T.let(RepoSecrets.new(github: github), RepoSecrets)
       @app_installation = T.let(AppInstallation.new(github: github), AppInstallation)
-      @dev_lines = T.let(DevLines.new(executor: executor), DevLines)
+      @dependency_pin = T.let(DependencyPin.new(executor: executor), DependencyPin)
     end
 
     # Run every step once, files first, and report each. The repository is
@@ -253,7 +251,7 @@ module AiFlow
         SECRETS.each { |name| outcomes << @secret_access.converge(repository, name) }
       end
       outcomes << @app_installation.converge(repository, app_slug || app&.slug)
-      outcomes.concat(@dev_lines.converge(checkout))
+      outcomes << @dependency_pin.converge(checkout)
       outcomes
     end
   end
