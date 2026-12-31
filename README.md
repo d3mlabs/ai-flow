@@ -299,12 +299,12 @@ requesting human, whose accountability lives on the PR (`Requested by @login`, P
 
 ## Adoption checklist (per repo)
 
-Adoption is one commit, two commands and two clicks. The commit is the
-repo's `ai-flow` pin in `dependencies.rb` (step 1 below), followed by
-`dev deps update ai-flow && dev up`, which installs ai-flow and puts
-`ai-flow adopt` on the repo's PATH. The first command, from the checkout,
-with a gh login that administers the owner (`repo` scope for a user
-account):
+Adoption is one commit, one command, two clicks and one line in the
+owner's fleet. The commit is the repo's `ai-flow` pin in
+`dependencies.rb` (step 1 below), followed by `dev deps update ai-flow
+&& dev up`, which installs ai-flow and puts `ai-flow adopt` on the
+repo's PATH. The command, from the checkout, with a gh login that
+administers the owner (`repo` scope for a user account):
 
 ```sh
 cd ~/src/my-repo
@@ -315,12 +315,12 @@ It prints one line per step — `changed`, `settled`, or `finding` with the
 remedy under it — and exits 1 while any finding remains. It writes the
 caller workflow when absent and re-pins a caller that calls the same
 workflow at another ref (`@main`, an old series, a sha) to `@v1`, writes
-`.github/ai-flow.yml` when absent, appends the `agent` runner role
-(`runner_roles: agent: { from: d3mlabs/ai-flow }`) to a `dev.yml` that
-declares no roles (commit and push the written files yourself), and
-reports the `ai-flow` pin when it is missing rather than choosing its
-placement. What it does for the identity depends on who owns the repo,
-read from GitHub:
+`.github/ai-flow.yml` when absent (commit and push the written files
+yourself), and reports the `ai-flow` pin when it is missing rather than
+choosing its placement. It writes nothing about runners: the repo's
+`dev.yml` carries no `runner_roles:` for ai-flow, since the pool that
+serves a repo is its owner's fleet's line (below). What it does for the
+identity depends on who owns the repo, read from GitHub:
 
 - **An organization.** The repo goes on each org secret's
   selected-repositories list. A secret the org lacks is reported with the
@@ -341,14 +341,17 @@ read from GitHub:
   install link (click two). The second repo under the same owner asks
   nothing: the store answers.
 
-The second command gives the repo runners, once the role line `adopt`
-appended to `dev.yml` is committed. In an organization, `dev runner
-grant` from the checkout admits the repo to the org's agent pool (from
-anywhere: `dev runner grant <owner/repo> --role d3mlabs/ai-flow:agent`).
-A repo that wants slots of its own, and every repo under a user account,
-registers a lane instead: `dev runner register --role agent --slots N`
-from the checkout on the agent host. *Choosing your runner setup*, below,
-says which applies.
+The line in the fleet gives the repo runners. The repo declares nothing
+about them — its workflows' `runs-on` is the fact — and the owner of the
+machines declares where they land, in the owner's fleet repo
+(`<owner>/fleet`: `d3mlabs/fleet` for a d3mlabs repo). Ask the fleet's
+owner for the repo's name in the `repos:` of the pool carrying the agent
+labels, or for a lane of the repo's own under its key, and a `dev deploy
+runners` there; `dev ci lint` from the checkout then says which pools
+reach the repo and names the fleet and the pool to ask for when none
+does. *Choosing your runner setup*, below, says which applies; the fleet
+itself is dev's
+([dev's docs/runners.md, *The fleet*](https://github.com/d3mlabs/dev/blob/main/docs/runners.md#the-fleet)).
 
 Re-running is safe; every step settles once done (a present secret is
 never overwritten — rotate with `gh secret set`). The by-hand equivalents:
@@ -440,7 +443,9 @@ never overwritten — rotate with `gh secret set`). The by-hand equivalents:
    ([plans#53](https://github.com/d3mlabs/plans/issues/53)). That group
    is the pool's own, open to every repo in the org (dev creates it at
    `register`) — unlike the `ai-flow` group of the agent slots, which
-   admits a repo only through `dev runner grant`.
+   admits a repo only when the fleet's pool names it in its `repos:`
+   (`dev runner grant` is the primitive the fleet's deploy writes it
+   with).
 4. Make sure `dev` and shadowenv are on the runner service's PATH. The
    agent is dev's: every agent pass runs through `dev agent run`, whose
    provider and install are dev's own (`brew install d3mlabs/d3mlabs/dev`
@@ -498,12 +503,11 @@ never overwritten — rotate with `gh secret set`). The by-hand equivalents:
      of the host: no docker socket, no sudo, no runner home. No OS user
      and no sudoers rule are created for such a slot; register writes
      `AI_FLOW_AGENT_SPAWN=container`, `AI_FLOW_AGENT_GROUP` and
-     `AI_FLOW_RUNNER_SLOT`. Such a slot is a lane registered from the
-     repo's own checkout (`dev runner register --role agent --slots N`,
-     with `runner_roles: agent: { from: d3mlabs/ai-flow }` in its
-     `dev.yml`), since the image is the checkout's fact; `/learn`'s
-     capture workspace is a persistent clone there, and `/learn --promote`
-     is refused.
+     `AI_FLOW_RUNNER_SLOT`. Such a slot is a lane of the repo's own —
+     declared under the repo's key in its owner's fleet, registered from
+     the repo's checkout on the host — since the image is the checkout's
+     fact; `/learn`'s capture workspace is a persistent clone there, and
+     `/learn --promote` is refused.
 
    The two are the same for the dispatcher — token minting, git, the PR
    and the panel stay on the host — and the agent is told which wall it
@@ -579,73 +583,86 @@ public. Self-hosted runners on a public repo need a workflow pin, and
 only org runner groups carry one; see
 [docs/security.md](docs/security.md) for what each control protects.
 
-Every adopter's `dev.yml` carries the same line, written by `ai-flow
-adopt`:
+The way in is the fleet owner's pool. An adopter declares nothing about
+runners: its workflows' `runs-on` — the agent labels the reusable
+workflow routes on at `@v1` — is the fact, and where those labels are
+served is declared once, by the owner of the machines, in the owner's
+**fleet repo** (`<owner>/fleet`). Its pools file names each pool's
+role, the hosts that carry it and, for an org's pool, the `repos:` it
+serves; `dev deploy runners` there writes the runner group and enrolls
+the slots. The line an adopter needs is one of two, and both are the
+fleet owner's to write:
 
 ```yaml
-runner_roles:
-  agent: { from: d3mlabs/ai-flow }
+d3mlabs:
+  ai-flow:
+    agent:
+      role: ai-flow:agent                       # ai-flow's agent role, from the pinned roles archive
+      repos: [d3mlabs/dev, d3mlabs/my-repo]     # ← the org pool: ask for your repo here
+      hosts: { JPSFF: 3 }
+d3mlabs/my-repo:                                # ← or a lane of the repo's own, under its key
+  agent:
+    role: ai-flow:agent
+    hosts: { jpd-mbp: 1 }
 ```
 
-It says the repo's jobs run on ai-flow's `agent` role, and dev's verbs
-read it from the checkout: `dev runner grant` admits the repo to the
-role's org pool, `dev runner register --role agent --slots N` enrolls
-slots of the repo's own (a *lane*), and `dev runner status` reports
-which of the two is in effect. The pool itself is enrolled by address,
-`dev runner register --role d3mlabs/ai-flow:agent --slots N`, from any
-directory on the host. The scope each command gets — org or repo, and
-the public-repo refusal — is dev's rule, stated in
-[dev's docs/runners.md, *Scope*](https://github.com/d3mlabs/dev/blob/main/docs/runners.md#scope);
+`dev ci lint` from the repo's checkout reads the fleet's last deploy and
+says, per job, which pool serves its labels — or names the fleet and the
+pool to ask for. Nothing in the repo's `dev.yml` says which; a
+`runner_roles: … from:` line from before the fleet is the adopter's to
+delete. The pools file, the deploy and the lint are dev's, stated in
+[dev's docs/runners.md, *The fleet*](https://github.com/d3mlabs/dev/blob/main/docs/runners.md#the-fleet);
 the table below says what ai-flow needs in each case.
 
 | | **Private repo** | **Public repo** |
 |---|---|---|
-| **Organization** | Access to the org pool (`dev runner grant <owner/repo> --role d3mlabs/ai-flow:agent` from anywhere, or bare `dev runner grant` from the repo's checkout), or a lane of its own (`dev runner register --role agent --slots N` from its checkout on the agent host). | Access to the org pool only; a lane is refused. The settings below are required. |
-| **User account** | A lane (`dev runner register --role agent --slots N` from the checkout on the agent host). A user account has no runner groups; none is needed for a private repo. | Self-hosted runners are not supported. Move the repo into an organization — free for public repos, and nothing else about the setup changes — or wait for hosted-runner mode ([ai-flow#142](https://github.com/d3mlabs/ai-flow/issues/142), not yet available). |
+| **Organization** | The repo in the `repos:` of the org pool carrying the agent labels, or a lane of its own under the repo's key — both in `<org>/fleet`'s pools file, deployed by its owner. | The org pool only: the repo in its `repos:`. A lane is refused (a repo-scoped runner has no workflow pin). The settings below are required. |
+| **User account** | A lane under the repo's key in `<user>/fleet`'s pools file. A user account has no runner groups; none is needed for a private repo. | Self-hosted runners are not supported. Move the repo into an organization — free for public repos, and nothing else about the setup changes — or wait for hosted-runner mode ([ai-flow#142](https://github.com/d3mlabs/ai-flow/issues/142), not yet available). |
 
 **Organization, private repo.** The org pool's slots take jobs from
-every repo granted the `ai-flow` group, through the two pinned
-workflows; the grant is how a repo gets build capacity, once per repo,
-from the operator's laptop. A lane takes that one repo's jobs through
-any of its workflows, which is fine while the repo is private.
+every repo its `repos:` names, through the workflows the group admits;
+the line in `repos:` is how a repo gets build capacity, once per repo,
+written by the fleet's owner and shipped by its deploy. A lane takes
+that one repo's jobs through any of its workflows, which is fine while
+the repo is private.
 
 **Organization, public repo.** The pinned runner group is the control
 that holds when a fork PR's workflow is approved by mistake, so a public
-repo may only reach the org pool, through the grant; `dev runner
-register --role agent` from its checkout is refused naming `grant`. See
-*Public repos* below for the three settings.
+repo may only reach the org pool, through its `repos:`; a lane under
+the repo's key is refused when the fleet builds. See *Public repos*
+below for the three settings.
 
-**User account, private repo.** Register the lane from the repo's
-checkout; the registration is the repo's whatever the role, since a user
-account has no org to register at. Jobs come from that repo through any
+**User account, private repo.** The lane is the repo's whatever the
+role, since a user account has no org to hold a group; its owner's fleet
+declares it under the repo's key. Jobs come from that repo through any
 of its workflows.
 
 **User account, public repo.** Nothing pins which workflows may reach a
 runner here, and GitHub's fork-approval policy is a human gate alone.
-`dev runner register` refuses the registration. An organization is free
-for public repos and gives you runner groups and the pin; moving the
-repo there is the recommended path. Running ai-flow on GitHub-hosted
-runners would remove the exposed host entirely and is the subject of
+The fleet refuses the lane. An organization is free for public repos
+and gives you runner groups and the pin; moving the repo there is the
+recommended path. Running ai-flow on GitHub-hosted runners would remove
+the exposed host entirely and is the subject of
 [ai-flow#142](https://github.com/d3mlabs/ai-flow/issues/142).
 
 **Where the agent runs.** The second axis is the agent host's platform
 and whether the repo's lock pins an `image`; together they decide which
-of the two spawn strategies a slot uses (step 5 above). `dev runner
-register` decides from the platform and the checkout a lane is
-registered from — the org pool, registered by address, has no checkout
-— so the choice is also a choice between the pool and a lane.
+of the two spawn strategies a slot uses (step 5 above). The choice is
+made per slot from the platform and the checkout a lane runs — the org
+pool's slots have no checkout — so it is also a choice between the pool
+and a lane.
 
 | | **Repo whose commands run on the host** | **Repo whose lock pins an `image`** |
 |---|---|---|
 | **Mac agent host** | On the host as `ai-agent`. The org pool or a lane. | On the host as `ai-agent`, building in the agent user's own colima VM. The org pool or a lane. |
-| **Linux agent host** | On the host as `ai-agent`. The org pool or a lane. | Inside the project's persistent container, as the runner's own ids. A lane only, registered from the repo's checkout — the org pool's slots spawn on the host, where such a repo's agent has no engine. |
+| **Linux agent host** | On the host as `ai-agent`. The org pool or a lane. | Inside the project's persistent container, as the runner's own ids. A lane only, under the repo's key — the org pool's slots spawn on the host, where such a repo's agent has no engine. |
 
-An org whose image-built repo lives on a Linux box therefore registers
-that repo's lane from its checkout (`dev runner register --role agent
---slots N`) and grants the repos that build on the host access to the
-org pool. One box serves both. A *public* image-built repo on a Linux
-host has no setup today: it needs the pinned runner group, which only
-the org pool carries, and those slots spawn on the host.
+An org whose image-built repo lives on a Linux box therefore declares
+that repo's lane under its key and puts the repos that build on the host
+in the org pool's `repos:`, in the same pools file. One box serves both.
+A *public* image-built repo on a Linux host has no setup today: it needs
+the pinned runner group, which only the org pool carries, and those
+slots spawn on the host.
 
 ### Public repos
 
@@ -672,11 +689,11 @@ Required settings, the adopter's half:
   `d3mlabs/ai-flow/.github/workflows/ai-commands.yml@v1` (jobs defined
   in a reusable workflow are checked against the reusable workflow's
   path/ref — the series tag callers use). An approved malicious fork
-  workflow then gets no self-hosted runner. `dev runner register --role
-  d3mlabs/ai-flow:agent` converges the group's pins from this repo's
-  `runner_roles:`; `dev runner grant <owner/repo> --role
-  d3mlabs/ai-flow:agent` writes its selection, and refuses a public repo
-  into a group without the pin.
+  workflow then gets no self-hosted runner. The fleet's `dev deploy
+  runners` writes both from its pools file — the group's pins from the
+  `workflows:` the group admits, its selection from the pool's `repos:`
+  — and refuses a public repo into a group without the pin, as `dev
+  runner grant` does for a selection written by hand.
 - **CODEOWNERS + required review on the workflow path**: the pin makes
   `ai-commands.yml@v1` the runner group's root of trust, so
   `.github/workflows/**` needs a required human review. PR authors

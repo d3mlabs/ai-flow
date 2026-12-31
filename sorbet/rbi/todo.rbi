@@ -28,11 +28,11 @@ module AiFlow::Adoption::CursorApiKeyTest::Cleanup; end
 module AiFlow::Adoption::CursorApiKeyTest::Given; end
 module AiFlow::Adoption::CursorApiKeyTest::Then; end
 module AiFlow::Adoption::CursorApiKeyTest::When; end
-module AiFlow::Adoption::DevLinesTest::Cleanup; end
-module AiFlow::Adoption::DevLinesTest::Given; end
-module AiFlow::Adoption::DevLinesTest::Then; end
-module AiFlow::Adoption::DevLinesTest::When; end
-module AiFlow::Adoption::DevLinesTest::Where; end
+module AiFlow::Adoption::DependencyPinTest::Cleanup; end
+module AiFlow::Adoption::DependencyPinTest::Given; end
+module AiFlow::Adoption::DependencyPinTest::Then; end
+module AiFlow::Adoption::DependencyPinTest::When; end
+module AiFlow::Adoption::DependencyPinTest::Where; end
 module AiFlow::Adoption::LoopbackHandoffTest::Cleanup; end
 module AiFlow::Adoption::LoopbackHandoffTest::Expect; end
 module AiFlow::Adoption::LoopbackHandoffTest::Given; end

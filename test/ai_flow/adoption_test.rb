@@ -53,15 +53,15 @@ class AiFlow::AdoptionTest < Minitest::Test
     github
   end
 
-  # A checkout with nothing of ai-flow in it — not even dev's agent role.
+  # A checkout with nothing of ai-flow in it — not even a dev.yml.
   def bare_checkout
     Dir.mktmpdir("ai-flow-adopt-")
   end
 
-  # A dev-managed checkout whose dev.yml already carries the agent role.
+  # A dev-managed checkout: a dev.yml of the repo's own.
   def dev_checkout
     checkout = bare_checkout
-    File.write(File.join(checkout, "dev.yml"), DEV_YML_WITH_AGENT_ROLE)
+    File.write(File.join(checkout, "dev.yml"), DEV_YML)
     checkout
   end
 
@@ -80,18 +80,18 @@ class AiFlow::AdoptionTest < Minitest::Test
     outcomes = adoption(github, executor: AdoptionExecutor.new(ai_flow_installed: false))
       .converge(owner_repo: "acme/widgets", checkout: checkout, knowledge_repo: "acme/knowledge")
 
-    Then "files first, then the three secrets, then the App, then dev's two lines; the repo was resolved once up front"
+    Then "files first, then the three secrets, then the App, then dev's pin; the repo was resolved once up front"
     outcomes.map(&:class) == [
       AiFlow::Adoption::Outcome::Changed, AiFlow::Adoption::Outcome::Changed,
       AiFlow::Adoption::Outcome::Changed, AiFlow::Adoption::Outcome::Changed, AiFlow::Adoption::Outcome::Changed,
       AiFlow::Adoption::Outcome::Finding,
-      AiFlow::Adoption::Outcome::Finding, AiFlow::Adoption::Outcome::Finding,
+      AiFlow::Adoption::Outcome::Finding,
     ]
     outcomes.map(&:step) == [
       ".github/workflows/ai-commands.yml", ".github/ai-flow.yml",
       "org secret CURSOR_API_KEY", "org secret AI_FLOW_APP_ID", "org secret AI_FLOW_APP_PRIVATE_KEY",
       "ai-flow App",
-      "dependencies.rb ai-flow pin", "dev.yml agent role",
+      "dependencies.rb ai-flow pin",
     ]
     github.calls.first == [:repository, "acme/widgets"]
     File.read(File.join(checkout, AiFlow::Adoption::CALLER_WORKFLOW_PATH)) == File.read(CALLER_TEMPLATE)
@@ -118,9 +118,25 @@ class AiFlow::AdoptionTest < Minitest::Test
       AiFlow::Adoption::Outcome::Settled, AiFlow::Adoption::Outcome::Settled,
       AiFlow::Adoption::Outcome::Settled, AiFlow::Adoption::Outcome::Settled, AiFlow::Adoption::Outcome::Settled,
       AiFlow::Adoption::Outcome::Finding,
-      AiFlow::Adoption::Outcome::Settled, AiFlow::Adoption::Outcome::Settled,
+      AiFlow::Adoption::Outcome::Settled,
     ]
     github.third_args(:add_org_secret_repository).size == AiFlow::Adoption::SECRETS.size
+
+    Cleanup
+    FileUtils.rm_rf(checkout)
+  end
+
+  test "adopt writes nothing about runners: a dev.yml declaring no roles is left as it was, and no step names it" do
+    Given "a dev-managed checkout whose dev.yml declares no runner_roles:"
+    checkout = dev_checkout
+
+    When "converging"
+    outcomes = adoption(converged_github).converge(owner_repo: "acme/widgets", checkout: checkout)
+
+    Then "the file is byte-for-byte the adopter's, without a runner_roles: key, and dev.yml is no step's"
+    File.read(File.join(checkout, "dev.yml")) == DEV_YML
+    !YAML.safe_load(DEV_YML).key?("runner_roles")
+    outcomes.none? { |outcome| outcome.step.include?("dev.yml") }
 
     Cleanup
     FileUtils.rm_rf(checkout)
@@ -219,7 +235,6 @@ class AiFlow::AdoptionTest < Minitest::Test
       ["Changed", "repo secret AI_FLOW_APP_PRIVATE_KEY"],
       ["Finding", "ai-flow-jp App"],
       ["Settled", "dependencies.rb ai-flow pin"],
-      ["Settled", "dev.yml agent role"],
     ]
     executor.opened == ["http://127.0.0.1:4000/"]
     executor.credentials.slice(*JP_STORE.keys.grep(/app/)) == JP_STORE.except("ai-flow cursor_api_key")
@@ -254,7 +269,6 @@ class AiFlow::AdoptionTest < Minitest::Test
       ["Changed", "repo secret AI_FLOW_APP_PRIVATE_KEY"],
       ["Finding", "ai-flow-jp App"],
       ["Settled", "dependencies.rb ai-flow pin"],
-      ["Settled", "dev.yml agent role"],
     ]
     github.repo_secret_value("jp/snappy", "AI_FLOW_APP_PRIVATE_KEY") == "pem"
 
@@ -272,7 +286,7 @@ class AiFlow::AdoptionTest < Minitest::Test
     outcomes = adoption.converge(owner_repo: "jp/snappy", checkout: checkout)
 
     Then
-    outcomes.map(&:class).tally == { AiFlow::Adoption::Outcome::Settled => 8, AiFlow::Adoption::Outcome::Finding => 1 }
+    outcomes.map(&:class).tally == { AiFlow::Adoption::Outcome::Settled => 7, AiFlow::Adoption::Outcome::Finding => 1 }
     outcomes.find { |outcome| outcome.is_a?(AiFlow::Adoption::Outcome::Finding) }&.step == "ai-flow-jp App"
 
     Cleanup
