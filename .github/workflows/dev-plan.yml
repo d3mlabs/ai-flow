@@ -1,10 +1,11 @@
 # mirrored from dev share/workflows/dev-plan.yml — do not hand-edit; run `dev plan init` to update
 #
 # The plan workflow stub dev ships (plans#104; dev#1076): the job a `dev
-# plan build` driver dispatches on this repo, once per node of a plan that
-# lands here, and once per sub-plan whose driver it delegates. `dev plan
-# init` writes this file beside the plan template mirror; a copy carrying
-# the marker above is dev's to update, one without it is the repo's. The
+# plan build` driver dispatches on this repo, once per leaf of a plan that
+# lands here, at any depth — one driver drives the whole tree, and a
+# sub-plan is derived, never started (plans#139). `dev plan init` writes
+# this file; a copy carrying the marker above is dev's to update, one
+# without it is the repo's. The
 # job is dev's generic plan workflow, by reference: `@v0` is dev's gh
 # channel's series head — the `^0` constraint in the one syntax Actions
 # resolves — moved only by `dev deploy gh` from an immutable dev release,
@@ -13,41 +14,56 @@
 # the default branch, brings dev to the tap's latest, exits *already
 # underway* when the node has an open PR or an earlier run in progress,
 # mints the App token from the secrets below, runs the verb and ends with
-# `dev cache gc`.
+# `dev cache gc`. `rework: true` (dev#1339) runs the verb as `build-node
+# --rework` — the pass on the node's existing PR branch, rebased onto its
+# base — for which the open PR is the input, not a sign of work underway.
+# `driver` (plans#139; dev#1293) is the identity the driver drives as —
+# its `plan.driver`, or its token's login — which the pass records in the
+# node's start comment beside the requester.
 #
 # `workflow_dispatch` returns no run id, so the run is named from the
 # inputs and the driver finds it by that name: `plan build-node <plan>
-# <node> <id>` for a node, `plan build <plan> <id>` when `node` is empty —
-# a sub-plan's driver. The concurrency group serialises two dispatches of
-# one node (`plan-node-<node>`) or two drivers of one plan (`plan-<plan>`)
-# and cancels neither: the later run's first step finds the earlier one,
-# or its PR, and exits. A surface that runs a driver in its own job
-# declares `plan-<plan>` on that job for the same reason (ai-flow#255).
+# <node> <id>` — and lists the node's runs under that name before it
+# dispatches, so one in flight is the node's run and nothing starts
+# (plans#139). Two concurrency groups stand behind that read, keyed on
+# the two things a driver works on. `plan-node-<node>`, this file's,
+# serialises two dispatches of one node and cancels neither: the later
+# run's first step finds the earlier one, or its PR, and exits — the
+# backstop for the window between a dispatch and its listing.
+# `plan-tick-<plan>` is the group a job that runs a driver's pass of the
+# plan declares — one job per tick, in the relay's own workflow (the
+# `/build` relay's today) — so two ticks of one plan queue and never
+# dispatch inside one another's window. It is not this job's group: a
+# node's pass is not a tick, and the group on it would run a plan's
+# leaves one at a time.
 #
 # The secrets are ai-flow's adoption secrets, present in every adopter; the
 # body mints the App token from them in-job. dev never holds the key.
 name: dev plan
-run-name: "${{ inputs.node != '' && format('plan build-node {0} {1} {2}', inputs.plan, inputs.node, inputs.id) || format('plan build {0} {1}', inputs.plan, inputs.id) }}"
+run-name: "${{ format('plan build-node {0} {1} {2}', inputs.plan, inputs.node, inputs.id) }}"
 
 on:
   workflow_dispatch:
     inputs:
       plan:
-        description: "the plan being built, as `owner/repo#n`"
+        description: "the plan the node is a node of, as `owner/repo#n` (the node itself for a leaf built alone)"
         required: true
         type: string
       node:
-        description: "the node to build, as `owner/repo#n`; empty dispatches the plan's own driver (a sub-plan)"
-        required: false
+        description: "the node to build, as `owner/repo#n` — a leaf, always: a dispatch without one cannot be built"
+        required: true
         type: string
-        default: ""
       bases:
-        description: "the node's base refs — its dependencies' PR heads — comma-separated; empty for a root node or a driver"
+        description: "the node's base refs — its dependencies' PR heads — comma-separated; empty for a root node"
         required: false
         type: string
         default: ""
       requester:
-        description: "login of the person who asked for the build (attribution on the PR and the node's start comment)"
+        description: "the logins the build is for, comma-separated — the node's human assignees, else its plan's, else the event's sender, else the driver — requested as reviewers on the PR (a machine user never) and named on the node's start comment"
+        required: true
+        type: string
+      driver:
+        description: "the GitHub login the driver drives as (`plan.driver`, or the token's login on a laptop), recorded in the node's start comment beside the requester"
         required: true
         type: string
       id:
@@ -68,9 +84,14 @@ on:
         description: "runner label the job demands beside self-hosted (the agent role's pool serving this repo)"
         required: true
         type: string
+      rework:
+        description: "`true` reworks the node's existing PR on its branch (`build-node --rework`); empty builds the node afresh"
+        required: false
+        type: string
+        default: ""
 
 concurrency:
-  group: "${{ inputs.node != '' && format('plan-node-{0}', inputs.node) || format('plan-{0}', inputs.plan) }}"
+  group: "${{ format('plan-node-{0}', inputs.node) }}"
   cancel-in-progress: false
 
 # The job's own token reads and writes nothing: the checkout, the open-PR
@@ -90,10 +111,12 @@ jobs:
       node: ${{ inputs.node }}
       bases: ${{ inputs.bases }}
       requester: ${{ inputs.requester }}
+      driver: ${{ inputs.driver }}
       id: ${{ inputs.id }}
       model: ${{ inputs.model }}
       driver_run: ${{ inputs.driver_run }}
       runner: ${{ inputs.runner }}
+      rework: ${{ inputs.rework }}
     secrets:
       AI_FLOW_APP_ID: ${{ secrets.AI_FLOW_APP_ID }}
       AI_FLOW_APP_PRIVATE_KEY: ${{ secrets.AI_FLOW_APP_PRIVATE_KEY }}
